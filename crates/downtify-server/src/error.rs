@@ -33,6 +33,13 @@ pub enum ApiError {
     },
     /// `413` — a selection bigger than the documented cap.
     PayloadTooLarge(String),
+    /// `429` — too many attempts; carries `Retry-After`.
+    TooManyRequests {
+        /// The human-readable message (`detail`).
+        detail: String,
+        /// Seconds the client must wait (`Retry-After`).
+        retry_after: i64,
+    },
     /// `500` — an unexpected failure.
     Internal(String),
 }
@@ -43,6 +50,14 @@ impl ApiError {
         ApiError::Conflict {
             detail: "Trash is enabled: delete through the Trash view".into(),
             code: Some("trash_confirmation_required"),
+        }
+    }
+
+    /// A `429` (`_too_many`): the same message every time, with `Retry-After`.
+    pub fn too_many(retry_after: i64) -> Self {
+        ApiError::TooManyRequests {
+            detail: "Too many attempts. Try again later.".into(),
+            retry_after,
         }
     }
 }
@@ -57,6 +72,7 @@ impl std::fmt::Display for ApiError {
             | ApiError::Internal(m)
             | ApiError::PayloadTooLarge(m) => f.write_str(m),
             ApiError::Conflict { detail, .. } => f.write_str(detail),
+            ApiError::TooManyRequests { detail, .. } => f.write_str(detail),
         }
     }
 }
@@ -84,6 +100,22 @@ impl IntoResponse for ApiError {
                 },
             ),
             ApiError::PayloadTooLarge(m) => (StatusCode::PAYLOAD_TOO_LARGE, json!({ "detail": m })),
+            ApiError::TooManyRequests {
+                detail,
+                retry_after,
+            } => {
+                let mut response = (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(json!({ "detail": detail })),
+                )
+                    .into_response();
+                if let Ok(value) = HeaderValue::from_str(&retry_after.max(0).to_string()) {
+                    response
+                        .headers_mut()
+                        .insert(axum::http::header::RETRY_AFTER, value);
+                }
+                return response;
+            }
             ApiError::Internal(m) => {
                 tracing::error!("internal error: {m}");
                 (StatusCode::INTERNAL_SERVER_ERROR, json!({ "detail": m }))
@@ -91,6 +123,12 @@ impl IntoResponse for ApiError {
         };
 
         let mut response = (status, Json(body)).into_response();
+        // A denial is never cached (`_deny` sets `no-store`), so a client that
+        // has just signed in is not served the old `401`/`403` from its cache.
+        response.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        );
         if status == StatusCode::UNAUTHORIZED {
             // A rebuild MUST send the realm on every 401 so a client knows to
             // sign in (api-contracts/01 §"Denial behaviour").

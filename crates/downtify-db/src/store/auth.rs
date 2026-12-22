@@ -195,7 +195,7 @@ impl From<sqlx::Error> for AuthError {
 }
 
 /// A user as the API shows it — never the password hash.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct PublicUser {
     /// The row id.
     pub id: i64,
@@ -214,7 +214,7 @@ pub struct PublicUser {
 }
 
 /// A paired device, as the API shows it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Device {
     /// The device id (the middle of the token).
     pub id: String,

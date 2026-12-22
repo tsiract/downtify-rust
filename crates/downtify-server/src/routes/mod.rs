@@ -6,6 +6,8 @@
 //! system one so nothing shadows the historical file paths (see
 //! `api-contracts/16-file-routes.md` §"Compatibility & deviations").
 
+pub mod accounts;
+pub mod auth;
 pub mod files;
 pub mod system;
 pub mod ws;

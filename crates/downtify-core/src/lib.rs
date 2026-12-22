@@ -13,6 +13,8 @@ pub mod env;
 pub mod error;
 pub mod paths;
 pub mod scopes;
+pub mod settings;
+pub mod sources;
 
 /// Constants generated from `config/downtify.config.json` by
 /// `scripts/gen-config.mjs`. Read them as `generated::server::DEFAULT_PORT`,

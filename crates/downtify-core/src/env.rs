@@ -7,6 +7,8 @@
 
 use std::env;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::config;
 use crate::error::{CoreError, Result};
@@ -74,12 +76,12 @@ pub fn load_dotenv() {
 }
 
 /// Which of the ordered sources chose the listen port.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PortSource {
     /// `--port` on the command line.
     Cli,
-    /// `DOWNTIFY_PORT` / `PORT`.
-    Env,
+    /// The `DOWNTIFY_PORT` / `PORT` variable that chose the port.
+    Env(String),
     /// The port saved in `Settings > Server` (`<data>/server.json`).
     Settings,
     /// The built-in default.
@@ -87,21 +89,22 @@ pub enum PortSource {
 }
 
 impl PortSource {
-    /// The label shown by `Settings > Server` for where the port came from.
-    pub fn label(&self) -> &'static str {
+    /// The label shown by `Settings > Server` for where the port came from
+    /// (the variable's name, exactly as the Python helper reports it).
+    pub fn label(&self) -> &str {
         match self {
             PortSource::Cli => "--port",
-            PortSource::Env => "env",
+            PortSource::Env(name) => name,
             PortSource::Settings => "settings",
             PortSource::Default => "default",
         }
     }
 
     /// What locks the port so `Settings` may not change it (`""` when nothing).
-    pub fn locked_by(&self) -> &'static str {
+    pub fn locked_by(&self) -> &str {
         match self {
             PortSource::Cli => "--port",
-            PortSource::Env => "env",
+            PortSource::Env(name) => name,
             PortSource::Settings | PortSource::Default => "",
         }
     }
@@ -128,14 +131,14 @@ pub fn clean_port(value: impl ToString) -> Result<u16> {
     }
 }
 
-fn env_port() -> Option<u16> {
+fn env_port() -> Option<(u16, String)> {
     for name in ["DOWNTIFY_PORT", "PORT"] {
         if let Ok(raw) = env::var(name) {
             let trimmed = raw.trim();
             if !trimmed.is_empty()
                 && let Ok(port) = trimmed.parse::<u16>()
             {
-                return Some(port);
+                return Some((port, name.to_string()));
             }
         }
     }
@@ -148,8 +151,8 @@ pub fn resolve_port(cli_port: Option<u16>, saved_port: Option<u16>) -> (u16, Por
     if let Some(port) = cli_port {
         return (port, PortSource::Cli);
     }
-    if let Some(port) = env_port() {
-        return (port, PortSource::Env);
+    if let Some((port, name)) = env_port() {
+        return (port, PortSource::Env(name));
     }
     if let Some(port) = saved_port {
         return (port, PortSource::Settings);
@@ -160,6 +163,62 @@ pub fn resolve_port(cli_port: Option<u16>, saved_port: Option<u16>) -> (u16, Por
 /// Note the port the server listens on, for `healthcheck.sh`.
 pub fn write_runtime_port(port: u16, path: &Path) {
     let _ = std::fs::write(path, port.to_string());
+}
+
+/// Whether `port` can be listened on at `host` right now (a bind probe, as
+/// `Settings > Server` does before saving a new port).
+pub fn port_available(host: &str, port: u16) -> bool {
+    let host = if host.is_empty() { "0.0.0.0" } else { host };
+    let address = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    std::net::TcpListener::bind(address).is_ok()
+}
+
+/// Whether the process runs inside a Docker container.
+pub fn in_docker() -> bool {
+    Path::new("/.dockerenv").exists()
+}
+
+/// A restart handler: stops the running server so the CLI can start it again in
+/// the same process (Docker's tini and systemd see it carry on).
+pub type RestartHandler = Arc<dyn Fn() + Send + Sync>;
+
+static RESTART: OnceLock<Mutex<Option<RestartHandler>>> = OnceLock::new();
+static RESTART_WANTED: AtomicBool = AtomicBool::new(false);
+
+fn restart_slot() -> &'static Mutex<Option<RestartHandler>> {
+    RESTART.get_or_init(|| Mutex::new(None))
+}
+
+/// Set (or clear) what stops the running server for a restart.
+pub fn set_restart_handler(handler: Option<RestartHandler>) {
+    *restart_slot().lock().expect("restart lock") = handler;
+}
+
+/// Whether the running process can restart itself in place.
+pub fn can_restart() -> bool {
+    restart_slot().lock().expect("restart lock").is_some()
+}
+
+/// Ask the running server to stop; `false` when no handler is installed.
+pub fn request_restart() -> bool {
+    let handler = restart_slot().lock().expect("restart lock").clone();
+    match handler {
+        Some(handler) => {
+            RESTART_WANTED.store(true, Ordering::SeqCst);
+            handler();
+            true
+        }
+        None => false,
+    }
+}
+
+/// Whether a restart has been requested (`downtify/cli.py` starts again then).
+pub fn restart_wanted() -> bool {
+    RESTART_WANTED.load(Ordering::SeqCst)
 }
 
 #[cfg(test)]

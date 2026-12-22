@@ -109,7 +109,7 @@ pub struct ActivityRecord {
 }
 
 /// One audit entry as returned by a page.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct ActivityEntry {
     /// The row id.
     pub id: i64,
@@ -132,7 +132,7 @@ pub struct ActivityEntry {
 }
 
 /// A page of audit entries, newest first.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct ActivityPage {
     /// The entries on this page.
     pub entries: Vec<ActivityEntry>,

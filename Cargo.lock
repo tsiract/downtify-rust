@@ -507,7 +507,10 @@ dependencies = [
  "dotenvy",
  "mime_guess",
  "regex",
+ "serde",
+ "serde_json",
  "thiserror",
+ "tracing",
 ]
 
 [[package]]
@@ -542,10 +545,12 @@ dependencies = [
  "downtify-core",
  "downtify-db",
  "futures-util",
+ "hmac",
  "lofty",
  "mime_guess",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "tokio",
  "tokio-stream",

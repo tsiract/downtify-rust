@@ -8,14 +8,19 @@
 //! part of this slice; the pieces here are the ones every other capability
 //! builds on.
 
+pub mod activity_service;
 pub mod auth;
 pub mod config;
 pub mod error;
 pub mod etag;
+pub mod identity;
 pub mod library;
 pub mod logging;
 pub mod media;
+pub mod net;
+pub mod pairing;
 pub mod routes;
+pub mod signing;
 pub mod state;
 pub mod static_files;
 pub mod traffic;
@@ -48,7 +53,13 @@ pub async fn serve(cli_port: Option<u16>, cli_host: Option<String>) -> anyhow::R
     });
     run_startup_migrations(&db).await;
 
-    let state = AppState::new(config.paths.clone(), db);
+    let mut state = AppState::new(config.paths.clone(), db);
+    state.listen_host = config.host.clone();
+    state.listen_port = config.port;
+    state.listen_source = config.port_source.label().to_string();
+    if let Err(err) = state.stores.ensure_schemas().await {
+        tracing::warn!(error = %err, "could not create the file-backend schemas");
+    }
     let backend = state.db.backend().as_str();
     let app = build_router(state);
 
@@ -129,6 +140,8 @@ pub fn build_router(state: AppState) -> Router {
 
     Router::new()
         .merge(routes::system::router())
+        .merge(routes::auth::router())
+        .merge(routes::accounts::router())
         .merge(routes::files::router())
         .merge(routes::ws::router())
         .fallback(static_files::serve_spa)

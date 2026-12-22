@@ -73,7 +73,7 @@ async fn serve(state: AppState, principal: Principal, query: WsQuery, socket: We
         client_id: client_id.clone(),
         device_id: principal.device_id.clone(),
         user_id: principal.user_id,
-        is_admin: principal.is_admin,
+        is_admin: principal.is_admin(),
         label: query.label.unwrap_or_default(),
         tx,
     });

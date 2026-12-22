@@ -1,196 +1,140 @@
 //! Authentication: resolve the principal, then enforce the route rule table.
 //!
-//! This reproduces the *mechanics* the other contracts depend on — the ranked
-//! scope model, the `401`/`403` split, the `WWW-Authenticate` realm, the
-//! same-site check on a cookie-bearing unsafe request, and the WebSocket
-//! handshake — from `downtify/auth/core.py` (see
-//! `api-contracts/01-system-health-and-conventions.md`, `authorization-model.md`).
+//! Reproduces `downtify/auth/core.py`: the ranked scope model, the way a
+//! credential (a session cookie, a device token, a signed URL, a WebSocket
+//! ticket) becomes a [`Principal`], the `401`/`403` split, the
+//! `WWW-Authenticate` realm, and the same-origin check on a cookie-bearing
+//! unsafe request (see `authorization-model.md`,
+//! `api-contracts/01-system-health-and-conventions.md`).
 //!
-//! **Scope of this slice.** The full account store (users, paired devices,
-//! signed URLs, scrypt-hashed passwords, `downtify_auth.db`) is a later slice:
-//! here a session or device token is held in memory and the one account is the
-//! configured admin. `DOWNTIFY_DISABLE_AUTH=true` turns accounts off exactly as
-//! it does in the Python app (every request becomes the first admin).
-
-use std::collections::HashMap;
-use std::env;
-use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+//! The check order is the Python one and matters: a `public` route is handed
+//! through **before** any credential is read, so a revoked device token on a
+//! public route is not turned away; a bearer token suppresses the cookie; and
+//! only after both fail are a signed URL and a WebSocket ticket considered.
 
 use axum::body::Body;
-use axum::extract::{Request, State};
-use axum::http::header::{AUTHORIZATION, COOKIE, HOST, ORIGIN};
+use axum::extract::{ConnectInfo, Request, State};
+use axum::http::HeaderName;
+use axum::http::header::{AUTHORIZATION, COOKIE, HOST, ORIGIN, REFERER};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use downtify_core::scopes::{self, SESSION_COOKIE, Scope, TOKEN_PREFIX};
+use std::net::SocketAddr;
+
+use downtify_core::config;
+use downtify_core::scopes::{self, SESSION_COOKIE, Scope};
 
 use crate::error::ApiError;
+use crate::net;
 use crate::state::AppState;
 
-/// A web session lasts 30 days after it was last used.
-pub const SESSION_TTL_SECONDS: u64 = 30 * 24 * 60 * 60;
-/// The username of the built-in account in this slice.
-pub const ADMIN_USER: &str = "admin";
+/// The `X-Forwarded-For` header (not in `axum::http::header`).
+const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
+/// The `X-Forwarded-Host` header (not in `axum::http::header`).
+const X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
+
+/// Re-exported so the routes talk about tokens the same way the core does.
+pub use downtify_db::crypto::random_token;
+
+/// The role string an account has when it may do anything.
+pub const ROLE_ADMIN: &str = "admin";
+
+/// How a principal was established; the same-origin rule and the `403` detail
+/// both depend on it (`auth/core.py`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrincipalKind {
+    /// A signed-in browser (a session cookie).
+    Session,
+    /// A paired app (a `dtfy_` device token).
+    Device,
+    /// A signed URL (only knows the device).
+    Signed,
+    /// A request without credentials while sign-in is off.
+    Open,
+}
+
+impl PrincipalKind {
+    /// The `via` string `GET /api/auth/status` returns.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PrincipalKind::Session => "session",
+            PrincipalKind::Device => "device",
+            PrincipalKind::Signed => "signed",
+            PrincipalKind::Open => "open",
+        }
+    }
+}
 
 /// Who a request is acting as.
 #[derive(Debug, Clone)]
 pub struct Principal {
-    /// The scope held (`public` when nobody is signed in).
+    /// How the credential was established.
+    pub kind: PrincipalKind,
+    /// The scope held.
     pub scope: Scope,
+    /// The paired device, when the principal is one (`''` otherwise).
+    pub device_id: String,
     /// The signed-in account, or `0`.
     pub user_id: i64,
-    /// Whether the account is an admin.
-    pub is_admin: bool,
-    /// The paired device, when the principal is one.
-    pub device_id: String,
     /// The username, or `''`.
     pub username: String,
-    /// Whether this principal was established from a cookie (worth a
-    /// same-site check on an unsafe method).
-    pub from_cookie: bool,
+    /// The role (`admin` or `user`), or `''`.
+    pub role: String,
 }
 
 impl Principal {
-    /// Nobody signed in.
+    /// Whether the account is an admin.
+    pub fn is_admin(&self) -> bool {
+        self.role == ROLE_ADMIN
+    }
+
+    /// Nobody signed in — the value a handler sees when the middleware did not
+    /// establish one.
     pub fn public() -> Self {
         Principal {
+            kind: PrincipalKind::Session,
             scope: Scope::Public,
+            device_id: String::new(),
             user_id: 0,
-            is_admin: false,
-            device_id: String::new(),
             username: String::new(),
-            from_cookie: false,
-        }
-    }
-
-    /// The first admin, used when accounts are disabled.
-    pub fn open_admin() -> Self {
-        Principal {
-            scope: Scope::Admin,
-            user_id: 1,
-            is_admin: true,
-            device_id: String::new(),
-            username: ADMIN_USER.to_string(),
-            from_cookie: false,
+            role: String::new(),
         }
     }
 }
 
-/// One live session or device credential.
-#[derive(Debug, Clone)]
-struct Session {
-    username: String,
-    is_admin: bool,
-    /// For a device: the id encoded in `dtfy_<id>_<secret>`.
-    device_id: String,
-    /// A device token holds only the `client` scope.
-    is_device: bool,
-    /// Unix seconds after which the credential is refused.
-    expires: u64,
+/// The first admin, for a request without credentials while sign-in is off
+/// (`open_principal`); `None` when accounts are on or no admin exists.
+pub async fn open_principal(state: &AppState) -> Option<Principal> {
+    if !state.auth_disabled {
+        return None;
+    }
+    let admin = state.stores.auth.first_admin().await.ok().flatten()?;
+    Some(Principal {
+        kind: PrincipalKind::Open,
+        scope: Scope::Admin,
+        device_id: String::new(),
+        user_id: admin.id,
+        username: admin.username,
+        role: admin.role,
+    })
 }
 
-/// Accounts-off flag plus the live credentials, shared through [`AppState`].
-#[derive(Clone, Debug)]
-pub struct AuthStore {
-    disabled: bool,
-    password: Arc<String>,
-    sessions: Arc<Mutex<HashMap<String, Session>>>,
+/// Whether `DOWNTIFY_DISABLE_AUTH` turns accounts and sign-in off.
+pub fn auth_disabled_from_env() -> bool {
+    flag_from_env("DOWNTIFY_DISABLE_AUTH", false)
 }
 
-impl AuthStore {
-    /// Read the environment: `DOWNTIFY_DISABLE_AUTH` and, when set,
-    /// `DOWNTIFY_ADMIN_PASSWORD`.
-    pub fn from_env() -> Self {
-        let disabled = matches!(
-            env::var("DOWNTIFY_DISABLE_AUTH").ok().as_deref(),
-            Some("1") | Some("true") | Some("yes")
-        );
-        let password = env::var("DOWNTIFY_ADMIN_PASSWORD").unwrap_or_else(|_| "admin".to_string());
-        AuthStore {
-            disabled,
-            password: Arc::new(password),
-            sessions: Arc::new(Mutex::new(HashMap::new())),
-        }
-    }
+/// Whether password sign-in is allowed (`DOWNTIFY_DISABLE_LOCAL_LOGIN`).
+pub fn local_login_enabled_from_env() -> bool {
+    !flag_from_env("DOWNTIFY_DISABLE_LOCAL_LOGIN", false)
+}
 
-    /// Whether accounts are turned off.
-    pub fn disabled(&self) -> bool {
-        self.disabled
-    }
-
-    /// Check a username/password pair (constant-time on the password).
-    pub fn verify_password(&self, username: &str, password: &str) -> bool {
-        let user_ok = constant_time_eq(username.as_bytes(), ADMIN_USER.as_bytes());
-        let pass_ok = constant_time_eq(password.as_bytes(), self.password.as_bytes());
-        user_ok & pass_ok
-    }
-
-    /// Start a browser session; returns the opaque token for the cookie.
-    pub fn create_session(&self, username: &str) -> String {
-        let token = random_token(32);
-        let session = Session {
-            username: username.to_string(),
-            is_admin: true,
-            device_id: String::new(),
-            is_device: false,
-            expires: now_unix() + SESSION_TTL_SECONDS,
-        };
-        self.sessions
-            .lock()
-            .expect("auth lock")
-            .insert(token.clone(), session);
-        token
-    }
-
-    /// Drop a session (sign-out).
-    pub fn destroy_session(&self, token: &str) {
-        self.sessions.lock().expect("auth lock").remove(token);
-    }
-
-    /// Resolve a token — a session cookie or a `dtfy_` device token — to a
-    /// principal, pruning it if expired.
-    fn resolve(&self, token: &str) -> Option<Principal> {
-        let mut map = self.sessions.lock().expect("auth lock");
-        let session = map.get(token)?;
-        if session.expires < now_unix() {
-            map.remove(token);
-            return None;
-        }
-        let session = session.clone();
-        Some(Principal {
-            scope: if session.is_device {
-                Scope::Client
-            } else if session.is_admin {
-                Scope::Admin
-            } else {
-                Scope::User
-            },
-            user_id: 1,
-            is_admin: session.is_admin && !session.is_device,
-            device_id: session.device_id.clone(),
-            username: session.username.clone(),
-            from_cookie: !token.starts_with(TOKEN_PREFIX),
-        })
-    }
-
-    /// Resolve the request's credentials, if any.
-    pub fn principal_for(&self, request: &Request<Body>) -> Option<Principal> {
-        if let Some(token) = cookie_value(request, SESSION_COOKIE)
-            && let Some(principal) = self.resolve(&token)
-        {
-            return Some(principal);
-        }
-        if let Some(bearer) = bearer_token(request)
-            && let Some(principal) = self.resolve(&bearer)
-        {
-            return Some(principal);
-        }
-        if let Some(ticket) = query_value(request, "ticket")
-            && let Some(principal) = self.resolve(&ticket)
-        {
-            return Some(principal);
-        }
-        None
+fn flag_from_env(name: &str, default: bool) -> bool {
+    match std::env::var(name) {
+        Ok(raw) => matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+        Err(_) => default,
     }
 }
 
@@ -198,49 +142,214 @@ impl AuthStore {
 /// principal to the handlers through the request extensions.
 pub async fn middleware(
     State(state): State<AppState>,
-    mut request: Request<Body>,
+    mut request: Request,
     next: Next,
 ) -> Response {
     let method = request.method().as_str().to_ascii_uppercase();
     let path = request.uri().path().to_string();
+    let is_ws = path == config::server::WS_PATH;
 
-    let principal = if state.auth.disabled() {
-        Principal::open_admin()
+    let needed = if is_ws {
+        scopes::classify("GET", &path)
     } else {
-        state
-            .auth
-            .principal_for(&request)
-            .unwrap_or_else(Principal::public)
+        scopes::classify(&method, &path)
     };
 
-    // The WebSocket route enforces its own rule so it can close with 4401
-    // before accepting (api-contracts/01 §"Denial behaviour").
-    if path != downtify_core::config::server::WS_PATH {
-        let needed = scopes::classify(&method, &path);
-        if !scopes::allows(principal.scope, needed) {
-            return denial(&principal, needed);
-        }
-        if principal.from_cookie && is_unsafe(&method) && !same_origin(&request) {
-            return ApiError::Forbidden("Cross-site request refused".into()).into_response();
-        }
+    // A route anyone may use is handed through before any credential is read
+    // (`auth/core.py` short-circuits `needed == PUBLIC`).
+    if needed == Scope::Public {
+        request.extensions_mut().insert(Principal::public());
+        return next.run(request).await;
     }
 
-    request.extensions_mut().insert(principal);
+    let ip = request_ip(&state, &request);
+    let credentials = Credentials::read(&request);
+    let (mut principal, bad_token) = authenticate(&state, &credentials, &ip, is_ws).await;
+    if principal.is_none() && !bad_token {
+        principal = open_principal(&state).await;
+    }
+
+    let stored = principal.clone().unwrap_or_else(Principal::public);
+    request.extensions_mut().insert(stored);
+
+    if is_ws {
+        // The live channel refuses by closing with code 4401 (see
+        // `routes::ws`); here only the cookie same-origin rule is applied.
+        if let Some(principal) = &principal
+            && matches!(principal.kind, PrincipalKind::Session | PrincipalKind::Open)
+            && !same_origin(&state, &request)
+        {
+            return ApiError::Forbidden("Cross-site request refused".into()).into_response();
+        }
+        return next.run(request).await;
+    }
+
+    if bad_token {
+        return ApiError::Unauthorized("Invalid or revoked token".into()).into_response();
+    }
+    let Some(principal) = principal else {
+        return ApiError::Unauthorized("Sign in required".into()).into_response();
+    };
+    if !scopes::allows(principal.scope, needed) {
+        let detail = if principal.kind == PrincipalKind::Session {
+            "This needs an admin"
+        } else {
+            "This needs a signed-in browser"
+        };
+        return ApiError::Forbidden(detail.into()).into_response();
+    }
+    // A cookie is sent by the browser on its own, to any site that asks: only
+    // this site's own pages may use it to change things.
+    if matches!(principal.kind, PrincipalKind::Session | PrincipalKind::Open)
+        && is_unsafe(&method)
+        && !same_origin(&state, &request)
+    {
+        return ApiError::Forbidden("Cross-site request refused".into()).into_response();
+    }
+
     next.run(request).await
 }
 
-/// Whether a scope below the needed one is a `401` (nobody signed in) or a
-/// `403` (signed in, but not enough).
-pub fn denial(principal: &Principal, needed: Scope) -> Response {
-    if principal.scope == Scope::Public {
-        return ApiError::Unauthorized("Authentication required".into()).into_response();
+/// The credentials a request carries, read into owned values **before** any
+/// await. `Request<Body>` is not `Sync` (its `Body` is a boxed trait object), so
+/// a `&Request` held across an `.await` would make the middleware's future
+/// non-`Send`; copying the handful of strings first keeps it `Send`.
+struct Credentials {
+    bearer: Option<String>,
+    cookie: Option<String>,
+    query: String,
+    path: String,
+    method: String,
+}
+
+impl Credentials {
+    fn read(request: &Request) -> Credentials {
+        Credentials {
+            bearer: bearer_token(request),
+            cookie: cookie_value(request, SESSION_COOKIE),
+            query: request.uri().query().unwrap_or("").to_string(),
+            path: request.uri().path().to_string(),
+            method: request.method().as_str().to_ascii_uppercase(),
+        }
     }
-    let message = if needed == Scope::Admin {
-        "This needs an admin"
+}
+
+/// Resolve the request's credentials (see `_authenticate` in `auth/core.py`).
+///
+/// Returns `(principal, bad_token)`: a `dtfy_` token that is wrong or revoked
+/// yields `(None, true)` so the caller can answer `401`; no credential yields
+/// `(None, false)`.
+async fn authenticate(
+    state: &AppState,
+    credentials: &Credentials,
+    ip: &str,
+    is_ws: bool,
+) -> (Option<Principal>, bool) {
+    // A bearer header is a device token, and it suppresses the cookie.
+    if let Some(token) = &credentials.bearer {
+        let device = state
+            .stores
+            .auth
+            .verify_device_token(token, ip)
+            .await
+            .ok()
+            .flatten();
+        return match device {
+            Some(device) => (
+                Some(Principal {
+                    kind: PrincipalKind::Device,
+                    scope: Scope::Client,
+                    device_id: device.id,
+                    user_id: device.user_id,
+                    username: device.username,
+                    role: device.role,
+                }),
+                false,
+            ),
+            None => (None, true),
+        };
+    }
+
+    if let Some(token) = &credentials.cookie
+        && let Ok(Some(user)) = state.stores.auth.session_user(token).await
+    {
+        return (Some(session_principal(user)), false);
+    }
+
+    // A signed URL: only reads, and only when the query carries `sig=`.
+    if credentials.query.contains("sig=")
+        && matches!(credentials.method.as_str(), "GET" | "HEAD")
+        && let Some(device_id) =
+            state
+                .signer
+                .verify_signed(&credentials.method, &credentials.path, &credentials.query)
+    {
+        return (
+            Some(Principal {
+                kind: PrincipalKind::Signed,
+                scope: Scope::Client,
+                device_id,
+                user_id: 0,
+                username: String::new(),
+                role: String::new(),
+            }),
+            false,
+        );
+    }
+
+    // A WebSocket ticket: single-use, and its device must still be paired.
+    if is_ws
+        && credentials.query.contains("ticket=")
+        && let Some(ticket) = query_value(&credentials.query, "ticket")
+        && let Some(principal) = state.tickets.claim(&ticket)
+    {
+        let active = principal.device_id.is_empty()
+            || state
+                .stores
+                .auth
+                .device_active(&principal.device_id)
+                .await
+                .unwrap_or(false);
+        if active {
+            return (Some(principal), false);
+        }
+    }
+
+    (None, false)
+}
+
+/// Resolve a request's credentials the way the middleware does, without
+/// enforcing the rule table (`identify`). Routes that are `public` but still
+/// need to know *who* is asking — `GET /api/auth/status` — call this, because
+/// the middleware hands a public route through before reading any credential.
+///
+/// The request is taken by value: a `&Request<Body>` cannot be held across an
+/// `.await` (its `Body` is not `Sync`, so the caller's future would not be
+/// `Send`). The handful of owned values are copied first and the request is
+/// dropped before the first await.
+pub async fn identify(state: &AppState, request: Request<Body>) -> (Option<Principal>, bool) {
+    let ip = request_ip(state, &request);
+    let credentials = Credentials::read(&request);
+    let is_ws = request.uri().path() == config::server::WS_PATH;
+    drop(request);
+    authenticate(state, &credentials, &ip, is_ws).await
+}
+
+/// A signed-in browser.
+pub fn session_principal(user: downtify_db::store::PublicUser) -> Principal {
+    let scope = if user.role == ROLE_ADMIN {
+        Scope::Admin
     } else {
-        "This needs a signed-in browser"
+        Scope::User
     };
-    ApiError::Forbidden(message.into()).into_response()
+    Principal {
+        kind: PrincipalKind::Session,
+        scope,
+        device_id: String::new(),
+        user_id: user.id,
+        username: user.username,
+        role: user.role,
+    }
 }
 
 /// The principal the middleware stashed, or nobody.
@@ -252,53 +361,99 @@ pub fn principal_of(request: &Request<Body>) -> Principal {
         .unwrap_or_else(Principal::public)
 }
 
-fn is_unsafe(method: &str) -> bool {
-    !matches!(method, "GET" | "HEAD" | "OPTIONS")
+/// The client's address: the TCP peer, or — only behind a trusted proxy — the
+/// last `X-Forwarded-For` hop that isn't one of them.
+pub fn request_ip(state: &AppState, request: &Request<Body>) -> String {
+    let peer = peer_of(request);
+    let forwarded = request
+        .headers()
+        .get(X_FORWARDED_FOR)
+        .and_then(|value| value.to_str().ok());
+    net::client_ip(&peer, forwarded, &state.trusted_proxies)
 }
 
-/// A cookie-bearing request is refused unless it came from the same origin: the
-/// `Origin` host must match `Host`.
-fn same_origin(request: &Request<Body>) -> bool {
-    let origin = match request.headers().get(ORIGIN).and_then(|v| v.to_str().ok()) {
-        Some(origin) => origin,
-        // No Origin (a same-origin fetch or a non-browser client) is allowed.
-        None => return true,
-    };
-    let host = match request.headers().get(HOST).and_then(|v| v.to_str().ok()) {
-        Some(host) => host,
-        None => return false,
-    };
-    origin_host(origin).map(|h| h == host).unwrap_or(false)
+/// The TCP peer's address, or `''` when the service was built without connect
+/// info (the unit tests).
+pub fn peer_of(request: &Request<Body>) -> String {
+    request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|info| info.0.ip().to_string())
+        .unwrap_or_default()
 }
 
-fn origin_host(origin: &str) -> Option<&str> {
-    let without_scheme = origin.split("://").nth(1).unwrap_or(origin);
-    Some(without_scheme.split('/').next().unwrap_or(without_scheme))
+/// Whether the request's `Origin` (or `Referer`) is this host.
+pub fn same_origin(state: &AppState, request: &Request<Body>) -> bool {
+    let origin = request
+        .headers()
+        .get(ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        .or_else(|| {
+            request
+                .headers()
+                .get(REFERER)
+                .and_then(|value| value.to_str().ok())
+        });
+    let host = request
+        .headers()
+        .get(HOST)
+        .and_then(|value| value.to_str().ok());
+    let forwarded_host = request
+        .headers()
+        .get(X_FORWARDED_HOST)
+        .and_then(|value| value.to_str().ok());
+    net::same_origin(
+        origin,
+        host,
+        forwarded_host,
+        &peer_of(request),
+        &state.trusted_proxies,
+    )
 }
 
-fn cookie_value(request: &Request<Body>, name: &str) -> Option<String> {
+/// The methods the same-origin rule guards (`_UNSAFE` in `auth/core.py`).
+pub fn is_unsafe(method: &str) -> bool {
+    matches!(method, "POST" | "PUT" | "PATCH" | "DELETE")
+}
+
+/// The web session cookie a request carries, or `''`.
+pub fn cookie_value(request: &Request<Body>, name: &str) -> Option<String> {
     let header = request.headers().get(COOKIE)?.to_str().ok()?;
     for part in header.split(';') {
-        let part = part.trim();
-        if let Some(value) = part.strip_prefix(&format!("{name}=")) {
+        let (key, sep, value) = partition(part.trim(), '=');
+        if sep && key.trim() == name {
+            let value = value.trim();
+            let value = value
+                .strip_prefix('"')
+                .and_then(|v| v.strip_suffix('"'))
+                .unwrap_or(value);
             return Some(value.to_string());
         }
     }
     None
 }
 
-fn bearer_token(request: &Request<Body>) -> Option<String> {
+/// The `Bearer` token a request carries, or `None`.
+pub fn bearer_token(request: &Request<Body>) -> Option<String> {
     let header = request.headers().get(AUTHORIZATION)?.to_str().ok()?;
-    let token = header
-        .strip_prefix("Bearer ")
-        .or_else(|| header.strip_prefix("bearer "))?;
-    Some(token.trim().to_string())
+    if header.len() < 7 || !header[..7].eq_ignore_ascii_case("bearer ") {
+        return None;
+    }
+    Some(header[7..].trim().to_string())
 }
 
-fn query_value(request: &Request<Body>, key: &str) -> Option<String> {
-    let query = request.uri().query()?;
+fn partition(text: &str, separator: char) -> (&str, bool, &str) {
+    match text.find(separator) {
+        Some(index) => (&text[..index], true, &text[index + separator.len_utf8()..]),
+        None => (text, false, ""),
+    }
+}
+
+/// The percent-decoded value of `key` in a raw query string.
+fn query_value(query: &str, key: &str) -> Option<String> {
     for pair in query.split('&') {
-        if let Some(value) = pair.strip_prefix(&format!("{key}=")) {
+        let (name, sep, value) = partition(pair, '=');
+        if sep && name == key {
             return Some(percent_decode(value));
         }
     }
@@ -337,88 +492,51 @@ fn percent_decode(value: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
-fn now_unix() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-/// A URL-safe random token (`secrets.token_urlsafe` equivalent), built from the
-/// OS entropy source.
-pub fn random_token(bytes: usize) -> String {
-    use std::io::Read;
-    let mut buf = vec![0u8; bytes];
-    if let Ok(mut file) = std::fs::File::open("/dev/urandom")
-        && file.read_exact(&mut buf).is_ok()
-    {
-        return base64_url(&buf);
-    }
-    // Fallback: time + a counter, still unique enough for a session key.
-    let seed = format!("{}:{}", now_unix(), std::process::id());
-    base64_url(seed.as_bytes())
-}
-
-fn base64_url(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::new();
-    for chunk in bytes.chunks(3) {
-        let b = [
-            chunk[0],
-            *chunk.get(1).unwrap_or(&0),
-            *chunk.get(2).unwrap_or(&0),
-        ];
-        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
-        out.push(ALPHABET[((n >> 18) & 63) as usize] as char);
-        out.push(ALPHABET[((n >> 12) & 63) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(ALPHABET[((n >> 6) & 63) as usize] as char);
-        }
-        if chunk.len() > 2 {
-            out.push(ALPHABET[(n & 63) as usize] as char);
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::Body;
+    use axum::http::Request as HttpRequest;
 
-    #[test]
-    fn password_check_is_exact() {
-        let store = AuthStore {
-            disabled: false,
-            password: Arc::new("secret".into()),
-            sessions: Arc::new(Mutex::new(HashMap::new())),
-        };
-        assert!(store.verify_password("admin", "secret"));
-        assert!(!store.verify_password("admin", "wrong"));
-        assert!(!store.verify_password("root", "secret"));
+    #[allow(dead_code)]
+    fn assert_futures_are_send(state: &AppState, request: &Request, ip: &str) {
+        fn assert_send<T: Send>(_: T) {}
+        let credentials = Credentials::read(request);
+        assert_send(authenticate(state, &credentials, ip, false));
+        assert_send(open_principal(state));
     }
 
     #[test]
-    fn session_round_trips() {
-        let store = AuthStore {
-            disabled: false,
-            password: Arc::new("x".into()),
-            sessions: Arc::new(Mutex::new(HashMap::new())),
-        };
-        let token = store.create_session("admin");
-        let principal = store.resolve(&token).expect("session resolves");
-        assert_eq!(principal.scope, Scope::Admin);
-        store.destroy_session(&token);
-        assert!(store.resolve(&token).is_none());
+    fn bearer_header_is_read_case_insensitively() {
+        let request = HttpRequest::builder()
+            .header(AUTHORIZATION, "bearer dtfy_abcdefghijk2_secret")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            bearer_token(&request).as_deref(),
+            Some("dtfy_abcdefghijk2_secret")
+        );
+    }
+
+    #[test]
+    fn cookies_are_read_and_unquoted() {
+        let request = HttpRequest::builder()
+            .header(COOKIE, "a=1; downtify_session=\"tok\"; b=2")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            cookie_value(&request, SESSION_COOKIE).as_deref(),
+            Some("tok")
+        );
+        assert!(cookie_value(&request, "missing").is_none());
+    }
+
+    #[test]
+    fn unsafe_is_the_pythons_short_list() {
+        assert!(is_unsafe("POST"));
+        assert!(is_unsafe("DELETE"));
+        assert!(!is_unsafe("GET"));
+        assert!(!is_unsafe("HEAD"));
+        assert!(!is_unsafe("OPTIONS"));
     }
 }

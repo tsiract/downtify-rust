@@ -84,4 +84,54 @@ impl Hub {
         let mut map = self.inner.lock().expect("hub lock");
         map.retain(|_, client| client.tx.send(text.clone()).is_ok());
     }
+
+    /// Write one already-shaped message (a `{type: ...}` frame) to a single
+    /// connection; whether it was still live.
+    pub fn send(&self, client_id: &str, value: &serde_json::Value) -> bool {
+        let text = match serde_json::to_string(value) {
+            Ok(text) => text,
+            Err(_) => return false,
+        };
+        let map = self.inner.lock().expect("hub lock");
+        match map.get(client_id) {
+            Some(client) => client.tx.send(text).is_ok(),
+            None => false,
+        }
+    }
+
+    /// Write one already-shaped message to every connection of `user_id`
+    /// (`connections.send_user`); sends to closed channels are dropped.
+    pub fn send_user(&self, user_id: i64, value: &serde_json::Value) {
+        let text = match serde_json::to_string(value) {
+            Ok(text) => text,
+            Err(_) => return,
+        };
+        let mut map = self.inner.lock().expect("hub lock");
+        map.retain(|_, client| client.user_id != user_id || client.tx.send(text.clone()).is_ok());
+    }
+
+    /// The paired device a connection acts as (`''` for a browser).
+    pub fn device_of(&self, client_id: &str) -> String {
+        self.inner
+            .lock()
+            .expect("hub lock")
+            .get(client_id)
+            .map(|client| client.device_id.clone())
+            .unwrap_or_default()
+    }
+
+    /// Drop every connection of a device (unpairing closes its sockets).
+    pub fn close_device(&self, device_id: &str) {
+        if device_id.is_empty() {
+            return;
+        }
+        let mut map = self.inner.lock().expect("hub lock");
+        map.retain(|_, client| client.device_id != device_id);
+    }
+
+    /// Drop every connection of a user (signing out closes its sockets).
+    pub fn close_user(&self, user_id: i64) {
+        let mut map = self.inner.lock().expect("hub lock");
+        map.retain(|_, client| client.user_id != user_id);
+    }
 }
