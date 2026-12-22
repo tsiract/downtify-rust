@@ -1,0 +1,763 @@
+//! YouTube Music search + the match orchestration (`RES-01`).
+//!
+//! Ports the decision half of `downtify/sources/providers.py`: `find_match`,
+//! `_find_youtube_music_match`, `_search_youtube_music_match`,
+//! `_find_match_via_youtube`, `_find_match_via_album` and the upload-title
+//! helpers. The network calls are abstracted behind two small traits,
+//! [`YtMusicSearch`] (the InnerTube YouTube Music API) and [`YoutubeSearch`]
+//! (the yt-dlp `ytsearch` path); the concrete transports live alongside the
+//! download layer so the orchestration here stays unit-testable.
+//!
+//! Contract (`RG-STEP-04`): accept a result only when its title resembles the
+//! source and it shares at least one artist; reject version variants unless the
+//! source is that version; the closest duration wins; retry the search with the
+//! words swapped; **if nothing qualifies, fail the track — never download the
+//! wrong song.**
+
+use std::collections::HashSet;
+use std::sync::LazyLock;
+
+use regex::Regex;
+use serde_json::{Value, json};
+
+use crate::error::Result;
+use crate::matching::{
+    STRONG_MATCH_MAX_DURATION_DIFF, artists_overlap, duration_diff, pick_best, text_or_empty,
+    titles_match,
+};
+
+/// A standard-YouTube match is capped at this many seconds off the source.
+const YOUTUBE_MAX_DURATION_DIFF: i64 = 30;
+/// How many `ytsearch` results the YouTube fallback inspects.
+const YOUTUBE_SEARCH_LIMIT: usize = 10;
+
+/// Which YouTube Music shelf a search targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchFilter {
+    /// The `songs` shelf.
+    Songs,
+    /// The `videos` shelf.
+    Videos,
+    /// The `albums` shelf.
+    Albums,
+}
+
+/// The search/match target, built from a resolved song dict.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SongTarget {
+    /// `name`
+    pub name: String,
+    /// `artists`
+    pub artists: Vec<String>,
+    /// `album_name`
+    pub album_name: String,
+    /// `duration` (seconds)
+    pub duration: i64,
+}
+
+impl SongTarget {
+    /// Read the target fields from a song dict, mirroring the Python
+    /// `song.get(...)` accesses.
+    pub fn from_song(song: &Value) -> Self {
+        let artists = song
+            .get("artists")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|item| text_or_empty(Some(item)))
+                    .filter(|name| !name.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            name: text_or_empty(song.get("name")),
+            artists,
+            album_name: text_or_empty(song.get("album_name")),
+            duration: int_field(song.get("duration")),
+        }
+    }
+
+    /// `"<artists> <title>"` — the artist-first query.
+    fn artist_first_query(&self) -> String {
+        format!("{} {}", self.artists.join(" "), self.name)
+            .trim()
+            .to_string()
+    }
+
+    /// `"<title> <artists>"` — the swapped-word-order retry query.
+    fn title_first_query(&self) -> String {
+        format!("{} {}", self.name, self.artists.join(" "))
+            .trim()
+            .to_string()
+    }
+}
+
+fn int_field(value: Option<&Value>) -> i64 {
+    match value {
+        Some(Value::Number(number)) => number.as_i64().unwrap_or(0),
+        Some(Value::String(text)) => text.trim().parse::<i64>().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// The YouTube Music search surface the matcher needs.
+pub trait YtMusicSearch {
+    /// Run a search. `filter = None` is the unfiltered (Top-result) search.
+    fn search(
+        &self,
+        query: &str,
+        filter: Option<SearchFilter>,
+        limit: usize,
+    ) -> impl std::future::Future<Output = Result<Vec<Value>>> + Send;
+
+    /// Fetch an album's full tracklist by browse id (the `get_album` call).
+    fn album_tracks(
+        &self,
+        browse_id: &str,
+    ) -> impl std::future::Future<Output = Result<Vec<Value>>> + Send;
+}
+
+/// The standard-YouTube search surface (the yt-dlp `ytsearch` path).
+pub trait YoutubeSearch {
+    /// `ytsearch<limit>:<query>` results as flat entries.
+    fn search(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> impl std::future::Future<Output = Result<Vec<Value>>> + Send;
+}
+
+/// `(videoId, full_result)` that best matches `song`, or `(None, None)`.
+///
+/// YouTube Music is searched first; when it finds nothing — or only a hit whose
+/// length is off by more than [`STRONG_MATCH_MAX_DURATION_DIFF`] — standard
+/// YouTube is searched too. A YouTube hit replaces a weak YouTube Music one only
+/// when its length is strictly closer.
+pub async fn find_match<S, Y>(
+    ytm: &S,
+    youtube: Option<&Y>,
+    song: &SongTarget,
+    excluded: &HashSet<String>,
+) -> (Option<String>, Option<Value>)
+where
+    S: YtMusicSearch + Sync,
+    Y: YoutubeSearch + Sync,
+{
+    let (video_id, matched) = find_youtube_music_match(ytm, song, excluded).await;
+    let ytm_diff = duration_diff(song.duration, matched.as_ref());
+    if video_id.is_some()
+        && (ytm_diff.is_none() || ytm_diff.is_some_and(|d| d <= STRONG_MATCH_MAX_DURATION_DIFF))
+    {
+        return (video_id, matched);
+    }
+
+    let Some(youtube) = youtube else {
+        return (video_id, matched);
+    };
+    let (yt_video_id, yt_diff) = find_match_via_youtube(youtube, song, excluded).await;
+    let Some(yt_video_id) = yt_video_id else {
+        return (video_id, matched);
+    };
+    if video_id.is_some() && (yt_diff.is_none() || yt_diff >= ytm_diff) {
+        tracing::info!(
+            ytm_diff = ?ytm_diff,
+            yt_diff = ?yt_diff,
+            "find_match: keeping the weak YouTube Music hit over standard YouTube"
+        );
+        return (video_id, matched);
+    }
+    (Some(yt_video_id), None)
+}
+
+/// `(videoId, result)` from the YouTube Music half of [`find_match`].
+pub async fn find_youtube_music_match<S>(
+    ytm: &S,
+    song: &SongTarget,
+    excluded: &HashSet<String>,
+) -> (Option<String>, Option<Value>)
+where
+    S: YtMusicSearch + Sync,
+{
+    let query = song.artist_first_query();
+    if query.is_empty() {
+        return (None, None);
+    }
+
+    let (video_id, result) = search_youtube_music_match(ytm, &query, song, excluded).await;
+    if video_id.is_some() {
+        return (video_id, result);
+    }
+
+    // YouTube Music's ranking depends on word order: for some tracks the
+    // artist-first query buries the right song, while "<title> <artist>"
+    // returns it first. Same stages and gates, the other order.
+    let title_first_query = song.title_first_query();
+    if !song.name.is_empty() && !song.artists.is_empty() && title_first_query != query {
+        let (video_id, result) =
+            search_youtube_music_match(ytm, &title_first_query, song, excluded).await;
+        if video_id.is_some() {
+            tracing::info!(query = %title_first_query, "YouTube Music resolved via title-first query");
+            return (video_id, result);
+        }
+    }
+
+    let (album_video_id, album_match) = find_match_via_album(ytm, song, excluded).await;
+    if album_video_id.is_some() {
+        return (album_video_id, album_match);
+    }
+    (None, None)
+}
+
+/// Best gated YouTube Music `(videoId, result)` for one query.
+async fn search_youtube_music_match<S>(
+    ytm: &S,
+    query: &str,
+    song: &SongTarget,
+    excluded: &HashSet<String>,
+) -> (Option<String>, Option<Value>)
+where
+    S: YtMusicSearch + Sync,
+{
+    let title = song.name.as_str();
+    let artists = song.artists.as_slice();
+    let album = song.album_name.as_str();
+    let duration = song.duration;
+
+    // Unfiltered search first: the only request that includes YouTube Music's
+    // own "Top result" card, which is more reliable than the `songs` shelf for
+    // tracks the filtered search omits entirely.
+    let top_results = ytm.search(query, None, 5).await.unwrap_or_default();
+    let usable_top: Vec<Value> = top_results
+        .iter()
+        .filter(|row| {
+            matches!(
+                row.get("resultType").and_then(Value::as_str),
+                Some("song" | "video")
+            )
+        })
+        .cloned()
+        .collect();
+    if let Some(best) = pick_best(&usable_top, duration, title, Some(artists), album, excluded) {
+        return (video_id_of(&best), Some(best));
+    }
+
+    let mut results = ytm
+        .search(query, Some(SearchFilter::Songs), 10)
+        .await
+        .unwrap_or_default();
+    if results.is_empty() {
+        results = ytm
+            .search(query, Some(SearchFilter::Videos), 10)
+            .await
+            .unwrap_or_default();
+    }
+    if let Some(best) = pick_best(&results, duration, title, Some(artists), album, excluded) {
+        return (video_id_of(&best), Some(best));
+    }
+
+    // Same hard title/artist requirements as `pick_best`: never fall back to
+    // "the first result" if its title doesn't resemble the source track.
+    for result in &results {
+        let video_id = video_id_of(result);
+        let Some(video_id) = video_id else {
+            continue;
+        };
+        if excluded.contains(&video_id) {
+            continue;
+        }
+        let title_ok = title.is_empty() || titles_match(Some(&json!(title)), result.get("title"));
+        if title_ok && artists_overlap(Some(artists), result) {
+            return (Some(video_id), Some(result.clone()));
+        }
+    }
+    (None, None)
+}
+
+/// Best standard-YouTube `(videoId, duration_diff)` for `song`.
+async fn find_match_via_youtube<Y>(
+    youtube: &Y,
+    song: &SongTarget,
+    excluded: &HashSet<String>,
+) -> (Option<String>, Option<i64>)
+where
+    Y: YoutubeSearch + Sync,
+{
+    let query = song.artist_first_query();
+    if query.is_empty() {
+        return (None, None);
+    }
+    let entries = match youtube.search(&query, YOUTUBE_SEARCH_LIMIT).await {
+        Ok(entries) => entries,
+        Err(error) => {
+            tracing::warn!(%error, "YouTube fallback search failed");
+            return (None, None);
+        }
+    };
+
+    let target_title_l = song.name.to_lowercase();
+    let mut candidates = Vec::new();
+    for entry in &entries {
+        let raw_title_l = text_or_empty(entry.get("title")).to_lowercase();
+        if crate::matching::NEGATIVE_KEYWORDS
+            .iter()
+            .any(|kw| raw_title_l.contains(kw) && !target_title_l.contains(kw))
+        {
+            continue;
+        }
+        let Some(result) = youtube_entry_to_result(entry) else {
+            continue;
+        };
+        let diff = duration_diff(song.duration, Some(&result));
+        if diff.is_some_and(|d| d > YOUTUBE_MAX_DURATION_DIFF) {
+            continue;
+        }
+        candidates.push(result);
+    }
+
+    let core_title = youtube_core_title(&song.name);
+    let best = pick_best(
+        &candidates,
+        song.duration,
+        &core_title,
+        Some(song.artists.as_slice()),
+        "",
+        excluded,
+    );
+    match best {
+        Some(best) => {
+            let diff = duration_diff(song.duration, Some(&best));
+            (video_id_of(&best), diff)
+        }
+        None => (None, None),
+    }
+}
+
+/// Resolve a track by scanning its album's tracklist directly.
+async fn find_match_via_album<S>(
+    ytm: &S,
+    song: &SongTarget,
+    excluded: &HashSet<String>,
+) -> (Option<String>, Option<Value>)
+where
+    S: YtMusicSearch + Sync,
+{
+    let title = song.name.as_str();
+    let album_name = song.album_name.trim();
+    if title.is_empty() || album_name.is_empty() {
+        return (None, None);
+    }
+
+    let Some(browse_id) = album_browse_id_from_search(ytm, song).await else {
+        return (None, None);
+    };
+    let tracks = ytm.album_tracks(&browse_id).await.unwrap_or_default();
+    for track in &tracks {
+        let Some(video_id) = row_video_id(track) else {
+            continue;
+        };
+        if excluded.contains(&video_id) {
+            continue;
+        }
+        if titles_match(Some(&json!(title)), track.get("title")) {
+            return (Some(video_id), Some(track.clone()));
+        }
+    }
+    (None, None)
+}
+
+/// The album browse id for `song`, found via the `albums` search shelf.
+async fn album_browse_id_from_search<S>(ytm: &S, song: &SongTarget) -> Option<String>
+where
+    S: YtMusicSearch + Sync,
+{
+    let artists = song.artists.join(" ");
+    let query = format!("{} {}", artists, song.album_name)
+        .trim()
+        .to_string();
+    if query.is_empty() {
+        return None;
+    }
+    let results = ytm
+        .search(&query, Some(SearchFilter::Albums), 10)
+        .await
+        .unwrap_or_default();
+    for row in &results {
+        let row_title = text_or_empty(row.get("title"));
+        let row_artists = row_artist_names(row);
+        let album_ok =
+            crate::matching::albums_match(Some(&json!(song.album_name)), Some(&json!(row_title)));
+        let artist_ok = song.artists.is_empty()
+            || row_artists
+                .iter()
+                .any(|name| song.artists.iter().any(|want| names_equal(name, want)));
+        if !(album_ok && artist_ok) {
+            continue;
+        }
+        if let Some(browse_id) = row
+            .get("browseId")
+            .or_else(|| row.get("browse_id"))
+            .and_then(Value::as_str)
+        {
+            return Some(browse_id.to_string());
+        }
+        // A playlist-style row carries its id on `playlistId`.
+        if let Some(id) = row.get("playlistId").and_then(Value::as_str) {
+            return Some(id.to_string());
+        }
+    }
+    None
+}
+
+fn row_artist_names(row: &Value) -> Vec<String> {
+    row.get("artists")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .map(|item| {
+                    item.get("name")
+                        .map(|name| text_or_empty(Some(name)))
+                        .unwrap_or_else(|| text_or_empty(Some(item)))
+                })
+                .filter(|name| !name.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn names_equal(a: &str, b: &str) -> bool {
+    a.trim().to_lowercase() == b.trim().to_lowercase()
+}
+
+/// A row's video id: `videoId`, else the id its thumbnail points at.
+fn row_video_id(row: &Value) -> Option<String> {
+    if let Some(id) = row.get("videoId").and_then(Value::as_str)
+        && !id.is_empty()
+    {
+        return Some(id.to_string());
+    }
+    video_id_from_thumbnails(row)
+}
+
+fn video_id_of(result: &Value) -> Option<String> {
+    result
+        .get("videoId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+}
+
+/// The video id a row's thumbnail URLs point at, if any.
+fn video_id_from_thumbnails(row: &Value) -> Option<String> {
+    let thumbs = row.get("thumbnails").and_then(Value::as_array)?;
+    for thumb in thumbs {
+        let url = text_or_empty(thumb.get("url"));
+        if let Some(captures) = THUMBNAIL_VIDEO_ID_RE.captures(&url) {
+            return captures.get(1).map(|m| m.as_str().to_string());
+        }
+    }
+    None
+}
+
+/// A yt-dlp search entry in the shape [`pick_best`] scores.
+pub fn youtube_entry_to_result(entry: &Value) -> Option<Value> {
+    let video_id = match entry.get("id").and_then(Value::as_str) {
+        Some(id) if !id.is_empty() => id.to_string(),
+        _ => return None,
+    };
+    if matches!(
+        entry.get("live_status").and_then(Value::as_str),
+        Some("is_live" | "is_upcoming" | "post_live")
+    ) {
+        return None;
+    }
+
+    let raw_title = text_or_empty(entry.get("title"));
+    let (title, credited) = split_upload_title(&raw_title, Vec::new());
+    // The artist isn't always the first segment: fan/OST uploads read
+    // "Game OST - Title - Artist", so every segment is a possible credit.
+    let stripped = TITLE_NOISE_RE.replace_all(&raw_title, "");
+    let segments: Vec<String> = stripped
+        .split(" - ")
+        .map(str::trim)
+        .filter(|segment| !segment.is_empty())
+        .map(str::to_string)
+        .collect();
+    let mut credits = credited;
+    if segments.len() > 1 {
+        credits.extend(segments);
+    }
+    let mut artists: Vec<String> = Vec::new();
+    for credit in &credits {
+        artists.push(credit.clone());
+        for part in ARTIST_CREDIT_SPLIT_RE.split(credit) {
+            if !part.is_empty() {
+                artists.push(part.to_string());
+            }
+        }
+    }
+    let channel_raw = text_or_empty(entry.get("channel").or_else(|| entry.get("uploader")));
+    let channel = YOUTUBE_CHANNEL_SUFFIX_RE
+        .replace(&channel_raw, "")
+        .trim()
+        .to_string();
+    if !channel.is_empty() {
+        artists.push(channel);
+    }
+    let mut unique: Vec<String> = Vec::new();
+    for artist in artists {
+        if !unique
+            .iter()
+            .any(|existing| existing.to_lowercase() == artist.to_lowercase())
+        {
+            unique.push(artist);
+        }
+    }
+    let duration = int_field(entry.get("duration"));
+    Some(json!({
+        "videoId": video_id,
+        "title": youtube_core_title(&title),
+        "artists": unique.into_iter().map(|name| json!({"name": name})).collect::<Vec<_>>(),
+        "duration_seconds": duration,
+        "resultType": "video",
+    }))
+}
+
+/// `title` without featured-artist credits, for cross-site matching.
+pub fn youtube_core_title(title: &str) -> String {
+    let value = title.replace('\u{2019}', "'");
+    let stripped = YOUTUBE_TITLE_FEATURING_RE.replace_all(&value, "");
+    WHITESPACE_RE.replace_all(&stripped, " ").trim().to_string()
+}
+
+/// `(title, artists)` for an upload whose title reads "Artist - Title".
+fn split_upload_title(title: &str, artists: Vec<String>) -> (String, Vec<String>) {
+    let clean = TITLE_NOISE_RE.replace_all(title, "").trim().to_string();
+    let Some((head, tail)) = clean.split_once(" - ") else {
+        return (clean, artists);
+    };
+    if head.trim().is_empty() || tail.trim().is_empty() {
+        return (clean, artists);
+    }
+    if TITLE_VERSION_SUFFIX_RE.is_match(tail.trim()) {
+        return (clean, artists);
+    }
+    let credited = head
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(str::to_string)
+        .collect();
+    (tail.trim().to_string(), credited)
+}
+
+static WHITESPACE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").unwrap());
+
+/// Channel-name decorations that aren't part of the artist's name.
+static YOUTUBE_CHANNEL_SUFFIX_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\s*(?:-\s*topic|vevo|official)\s*$").unwrap());
+
+/// Separators between artists in one credit string.
+static ARTIST_CREDIT_SPLIT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\s*(?:,|&|\+|\bx\b|\bvs\.?|\band\b|\bfeat\.?|\bft\.?|\bfeaturing\b)\s*")
+        .unwrap()
+});
+
+/// A featured-artist credit anywhere in a title.
+static YOUTUBE_TITLE_FEATURING_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\s*(?:[\(\[]\s*(?:feat\.?|ft\.?|featuring|with)\s+[^\)\]]*[\)\]]|\b(?:feat\.?|ft\.?|featuring)\s+.*$)",
+    )
+    .unwrap()
+});
+
+/// `(...)`/`[...]` noise such as "(Official Audio)".
+static TITLE_NOISE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\s*[\(\[](?:[^\)\]]*)\b(?:official|lyrics?|visuali[sz]er|audio|video|hd|hq|4k|mv)\b[^\)\]]*[\)\]]",
+    )
+    .unwrap()
+});
+
+/// The part after " - " naming a version of the song, not the artist.
+static TITLE_VERSION_SUFFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
+    let quals = crate::matching::VERSION_QUALIFIER_WORDS.join("|");
+    Regex::new(&format!(
+        r"(?i)^(?:{quals}|ao vivo|en vivo|remaster\w*|radio edit|extended|edit|version|mix)\b"
+    ))
+    .unwrap()
+});
+
+/// A video's thumbnail lives at `.../vi/<11-char id>/...` (`vi_webp` too).
+static THUMBNAIL_VIDEO_ID_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"/vi(?:_webp)?/([A-Za-z0-9_-]{11})/").unwrap());
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// A scripted [`YtMusicSearch`] keyed by `(query, filter)`.
+    #[derive(Default)]
+    struct FakeYtm {
+        top: Mutex<Vec<(String, Vec<Value>)>>,
+        songs: Mutex<Vec<(String, Vec<Value>)>>,
+        videos: Mutex<Vec<(String, Vec<Value>)>>,
+        albums: Mutex<Vec<(String, Vec<Value>)>>,
+    }
+
+    impl YtMusicSearch for FakeYtm {
+        async fn search(
+            &self,
+            query: &str,
+            filter: Option<SearchFilter>,
+            _limit: usize,
+        ) -> Result<Vec<Value>> {
+            let table = match filter {
+                None => &self.top,
+                Some(SearchFilter::Songs) => &self.songs,
+                Some(SearchFilter::Videos) => &self.videos,
+                Some(SearchFilter::Albums) => &self.albums,
+            };
+            let guard = table.lock().unwrap();
+            Ok(guard
+                .iter()
+                .find(|(key, _)| key == query)
+                .map(|(_, rows)| rows.clone())
+                .unwrap_or_default())
+        }
+
+        async fn album_tracks(&self, _browse_id: &str) -> Result<Vec<Value>> {
+            Ok(Vec::new())
+        }
+    }
+
+    impl YoutubeSearch for FakeYtm {
+        async fn search(&self, _query: &str, _limit: usize) -> Result<Vec<Value>> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn song() -> SongTarget {
+        SongTarget {
+            name: "Yellow".into(),
+            artists: vec!["Coldplay".into()],
+            album_name: "Parachutes".into(),
+            duration: 266,
+        }
+    }
+
+    fn row(video_id: &str, title: &str, artist: &str, seconds: i64) -> Value {
+        json!({
+            "videoId": video_id,
+            "title": title,
+            "artists": [{"name": artist}],
+            "duration_seconds": seconds,
+            "resultType": "song",
+            "album": {"name": "Parachutes"},
+        })
+    }
+
+    #[tokio::test]
+    async fn top_result_wins_when_it_passes_the_gates() {
+        let ytm = FakeYtm::default();
+        ytm.top.lock().unwrap().push((
+            "Coldplay Yellow".into(),
+            vec![row("vid1", "Yellow", "Coldplay", 266)],
+        ));
+        let (id, matched) = find_match(&ytm, None::<&FakeYtm>, &song(), &HashSet::new()).await;
+        assert_eq!(id.as_deref(), Some("vid1"));
+        assert!(matched.is_some());
+    }
+
+    #[tokio::test]
+    async fn version_variants_are_rejected() {
+        let ytm = FakeYtm::default();
+        ytm.top.lock().unwrap().push((
+            "Coldplay Yellow".into(),
+            vec![row("live1", "Yellow (Live)", "Coldplay", 266)],
+        ));
+        ytm.songs.lock().unwrap().push((
+            "Coldplay Yellow".into(),
+            vec![row("live1", "Yellow (Live)", "Coldplay", 266)],
+        ));
+        let (id, _) = find_match(&ytm, None::<&FakeYtm>, &song(), &HashSet::new()).await;
+        assert_eq!(
+            id, None,
+            "a live variant must not be accepted for the studio song"
+        );
+    }
+
+    #[tokio::test]
+    async fn title_first_retry_finds_what_artist_first_missed() {
+        let ytm = FakeYtm::default();
+        // artist-first returns an unrelated song by the same artist
+        ytm.top.lock().unwrap().push((
+            "Coldplay Yellow".into(),
+            vec![row("other", "Speed of Sound", "Coldplay", 297)],
+        ));
+        ytm.songs.lock().unwrap().push((
+            "Coldplay Yellow".into(),
+            vec![row("other", "Speed of Sound", "Coldplay", 297)],
+        ));
+        // title-first resolves it
+        ytm.top.lock().unwrap().push((
+            "Yellow Coldplay".into(),
+            vec![row("right", "Yellow", "Coldplay", 266)],
+        ));
+        let (id, _) = find_match(&ytm, None::<&FakeYtm>, &song(), &HashSet::new()).await;
+        assert_eq!(id.as_deref(), Some("right"));
+    }
+
+    #[tokio::test]
+    async fn unknown_artists_fail_rather_than_download_the_wrong_song() {
+        let ytm = FakeYtm::default();
+        ytm.top.lock().unwrap().push((
+            "Coldplay Yellow".into(),
+            vec![row("wrong", "Yellow", "Some Cover Band", 266)],
+        ));
+        ytm.songs.lock().unwrap().push((
+            "Coldplay Yellow".into(),
+            vec![row("wrong", "Yellow", "Some Cover Band", 266)],
+        ));
+        let (id, _) = find_match(&ytm, None::<&FakeYtm>, &song(), &HashSet::new()).await;
+        assert_eq!(id, None);
+    }
+
+    #[test]
+    fn youtube_core_title_strips_featured_credits() {
+        assert_eq!(youtube_core_title("Song (feat. Someone)"), "Song");
+        assert_eq!(youtube_core_title("Song feat. Someone"), "Song");
+    }
+
+    #[test]
+    fn upload_titles_split_into_artist_and_title() {
+        let (title, credited) = split_upload_title("Coldplay - Yellow", Vec::new());
+        assert_eq!(title, "Yellow");
+        assert_eq!(credited, vec!["Coldplay".to_string()]);
+        // "Artist - <version>" keeps the whole title: the tail names a version.
+        let (title, _credited) = split_upload_title("Coldplay - Live at Glastonbury", vec![]);
+        assert_eq!(title, "Coldplay - Live at Glastonbury");
+    }
+
+    #[test]
+    fn youtube_entries_become_scored_results() {
+        let entry = json!({
+            "id": "abc12345678",
+            "title": "Coldplay - Yellow (Official Video)",
+            "channel": "ColdplayVEVO",
+            "duration": 266
+        });
+        let result = youtube_entry_to_result(&entry).unwrap();
+        assert_eq!(result["videoId"], "abc12345678");
+        assert_eq!(result["duration_seconds"], 266);
+        let artists: Vec<String> = result["artists"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["name"].as_str().unwrap().to_string())
+            .collect();
+        assert!(artists.iter().any(|a| a == "Coldplay"));
+    }
+}

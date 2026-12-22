@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/downtify-core",
     "crates/downtify-db",
+    "crates/downtify-sources",
     "crates/downtify-server",
     "crates/downtify-cli",
 ]
@@ -75,9 +76,19 @@ sqlx = { version = "0.8", default-features = false, features = [
     "chrono",
 ] }
 
+# outbound HTTP for the source-resolution providers (RES-01/RES-09/RES-17).
+# rustls keeps the image free of an OpenSSL system dependency.
+reqwest = { version = "0.12", default-features = false, features = [
+    "rustls-tls",
+    "json",
+    "gzip",
+] }
+percent-encoding = "2"
+
 # Internal crates
 downtify-core = { path = "crates/downtify-core" }
 downtify-db = { path = "crates/downtify-db" }
+downtify-sources = { path = "crates/downtify-sources" }
 downtify-server = { path = "crates/downtify-server" }
 
 [profile.release]
