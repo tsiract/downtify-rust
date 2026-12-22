@@ -1,0 +1,57 @@
+//! The stores: one module per group of tables, all on the shared [`Db`] handle.
+//!
+//! - [`auth`] (DATA-03): accounts, web sessions, paired devices and Subsonic app
+//!   passwords;
+//! - [`activity`] (DATA-04): the audit log and the per-user traffic counters;
+//! - [`subsonic`] (DATA-03-5): the Subsonic app-password bridge on top of the
+//!   auth store.
+//!
+//! [`Stores`] bundles them over one persistence handle so the server wires them
+//! up once.
+
+pub mod activity;
+pub mod auth;
+pub mod subsonic;
+
+pub use activity::{
+    ActivityEntry, ActivityLog, ActivityPage, ActivityRecord, TrafficCounters, TrafficTotals,
+};
+pub use auth::{AuthError, AuthResult, AuthStore, Device, DevicePrincipal, PublicUser};
+pub use subsonic::{SubsonicPrincipal, SubsonicStore};
+
+use crate::error::Result;
+use crate::pool::Db;
+
+/// Every store over one persistence handle.
+#[derive(Clone)]
+pub struct Stores {
+    /// Accounts, sessions, devices and Subsonic app passwords.
+    pub auth: AuthStore,
+    /// The audit log.
+    pub activity: ActivityLog,
+    /// The per-user traffic counters.
+    pub traffic: TrafficCounters,
+    /// The Subsonic app-password bridge.
+    pub subsonic: SubsonicStore,
+}
+
+impl Stores {
+    /// Build every store over `db`.
+    pub fn new(db: Db) -> Self {
+        Stores {
+            auth: AuthStore::new(db.clone()),
+            activity: ActivityLog::new(db.clone()),
+            traffic: TrafficCounters::new(db.clone()),
+            subsonic: SubsonicStore::new(db),
+        }
+    }
+
+    /// Create every file-backend schema. On PostgreSQL the migration runner owns
+    /// the schema, so this is a no-op there.
+    pub async fn ensure_schemas(&self) -> Result<()> {
+        self.auth.ensure_schema().await?;
+        self.activity.ensure_schema().await?;
+        self.traffic.ensure_schema().await?;
+        Ok(())
+    }
+}

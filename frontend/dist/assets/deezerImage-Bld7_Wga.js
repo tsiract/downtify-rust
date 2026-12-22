@@ -1,0 +1,1 @@
+var e=/^(https:\/\/[^/]+\.dzcdn\.net\/images\/[a-z]+\/[0-9a-f]+\/)(\d+)x(\d+)(-[^/]*)$/;function t(t,n=250){let r=String(t||``),i=e.exec(r);return!i||Number(i[2])<=n?t:`${i[1]}${n}x${n}${i[4]}`}export{t};

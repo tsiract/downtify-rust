@@ -1,0 +1,16 @@
+# Build output / dependencies — never formatted.
+node_modules
+dist
+**/dist
+target
+coverage
+.vitepress/dist
+
+# Generated artifacts are owned by scripts/gen-config.mjs and checked with
+# `node scripts/gen-config.mjs --check`; formatting them by hand would make
+# that check fail.
+frontend/src/generated
+
+# Third-party / vendored minified files.
+*.min.js
+*.min.css

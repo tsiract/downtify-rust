@@ -1,0 +1,22 @@
+{
+  "name": "downtify-rust",
+  "version": "3.16.1",
+  "private": true,
+  "description": "Repo-wide tooling and quality gates for the Downtify Rust backend + TypeScript SSG/PWA frontend.",
+  "license": "AGPL-3.0",
+  "type": "module",
+  "scripts": {
+    "gen:config": "node scripts/gen-config.mjs",
+    "gen:config:check": "node scripts/gen-config.mjs --check",
+    "format": "npm --prefix frontend run format",
+    "format:check": "npm --prefix frontend run format:check",
+    "typecheck": "npm --prefix frontend run typecheck",
+    "lint:rust": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings",
+    "test:rust": "cargo test --workspace",
+    "test:web": "npm --prefix frontend run test",
+    "build:web": "npm --prefix frontend run build",
+    "check": "bash scripts/check.sh",
+    "install:hooks": "bash scripts/install-hooks.sh",
+    "prepare": "bash scripts/install-hooks.sh"
+  }
+}

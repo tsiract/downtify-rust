@@ -1,0 +1,35 @@
+[package]
+name = "downtify-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Downtify HTTP/WebSocket server (axum + tokio)."
+
+[[bin]]
+name = "downtify-server"
+path = "src/main.rs"
+
+[dependencies]
+downtify-core.workspace = true
+downtify-db.workspace = true
+axum.workspace = true
+tokio.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+blake2.workspace = true
+mime_guess.workspace = true
+tokio-util.workspace = true
+tokio-stream.workspace = true
+futures-util.workspace = true
+zip.workspace = true
+lofty.workspace = true

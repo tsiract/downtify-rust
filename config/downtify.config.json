@@ -1,0 +1,49 @@
+{
+  "$schema": "./downtify.config.schema.json",
+  "app": {
+    "name": "Downtify",
+    "slug": "downtify",
+    "version": "3.16.1",
+    "description": "Self-hosted music downloader and player",
+    "license": "AGPL-3.0"
+  },
+  "server": {
+    "defaultPort": 8000,
+    "defaultHost": "0.0.0.0",
+    "apiPrefix": "/api",
+    "healthPath": "/api/health",
+    "versionPath": "/api/version",
+    "checkUpdatePath": "/api/check_update",
+    "wsPath": "/api/ws",
+    "portFile": "/tmp/downtify.port",
+    "gzipMinSize": 1000,
+    "gzipLevel": 4
+  },
+  "storage": {
+    "downloadDir": "/downloads",
+    "dataDir": "/data",
+    "ytdlpDir": "ytdlp",
+    "spaDir": "frontend/dist"
+  },
+  "pwa": {
+    "shortName": "Downtify",
+    "themeColor": "#1ad05c",
+    "backgroundColor": "#0b0b0c",
+    "display": "standalone",
+    "orientation": "portrait",
+    "scope": "/",
+    "startUrl": "/",
+    "statusBarStyle": "black-translucent"
+  },
+  "backendRoutes": [
+    "/api",
+    "/list",
+    "/tracks",
+    "/playlists",
+    "/media",
+    "/cover",
+    "/lyrics",
+    "/delete",
+    "/downloads"
+  ]
+}

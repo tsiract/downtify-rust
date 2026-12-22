@@ -1,0 +1,26 @@
+[package]
+name = "downtify-db"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Downtify persistence abstraction (DATA-00): six store groups, embedded SQLite by default with optional PostgreSQL, dialect helpers, a versioned migration runner and bounded write batching."
+
+[dependencies]
+downtify-core.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+chrono.workspace = true
+scrypt.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+md-5.workspace = true
+subtle.workspace = true
+rand.workspace = true
+base64.workspace = true
+serde.workspace = true
+serde_json.workspace = true

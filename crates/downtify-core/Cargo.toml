@@ -1,0 +1,15 @@
+[package]
+name = "downtify-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Downtify domain core: centralized config, environment surface, scope model and path safety."
+
+[dependencies]
+thiserror.workspace = true
+mime_guess.workspace = true
+regex.workspace = true
+dotenvy.workspace = true

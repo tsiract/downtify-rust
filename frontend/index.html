@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" href="/favicon.ico" sizes="any" />
+    <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png" />
+    <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <!-- The web manifest is generated from the shared config by
+         vite-plugin-pwa (see vite.config.ts) and linked automatically;
+         there is no static manifest to keep in step by hand. -->
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1, user-scalable=no"
+    />
+    <!-- Matches `appConfig.pwa.themeColor`; model/theme.js swaps it per
+         theme at runtime. -->
+    <meta name="theme-color" content="#1ad05c" />
+
+    <!-- iOS home-screen "add to home screen" doesn't read the manifest's
+         (display: standalone) or theme-color at all — Safari needs these
+         Apple-specific tags to launch as a standalone app instead of a
+         browser tab with the URL bar. black-translucent: the app draws
+         behind the status bar (viewport-fit=cover + safe-area insets). -->
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="Downtify" />
+    <!-- A phone number isn't a link here: don't let Safari turn one into a
+         call button. -->
+    <meta name="format-detection" content="telephone=no" />
+
+    <title>Downtify</title>
+  </head>
+  <body>
+    <div id="app"></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

@@ -1,0 +1,11 @@
+//! HTTP route groups.
+//!
+//! Three groups, merged in `build_router`: the system endpoints (`/api/version`,
+//! `/api/health`, `/api/check_update`), the raw library file surface, and the
+//! `/api/ws` live channel. The library file router is registered after the
+//! system one so nothing shadows the historical file paths (see
+//! `api-contracts/16-file-routes.md` §"Compatibility & deviations").
+
+pub mod files;
+pub mod system;
+pub mod ws;

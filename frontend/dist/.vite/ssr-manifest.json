@@ -1,0 +1,1593 @@
+{
+  "\u0000plugin-vue:export-helper": [
+    "/assets/src-B2SOQo_r.js",
+    "/assets/src-CEcO8Bpe.css",
+    "/assets/sora-latin-ext-wght-normal-CawQDOvP.woff2",
+    "/assets/sora-latin-wght-normal-DdqRvwsR.woff2",
+    "/assets/dm-sans-latin-ext-wght-normal-BOFOeGcA.woff2",
+    "/assets/dm-sans-latin-wght-normal-Xz1IZZA0.woff2"
+  ],
+  "\u0000rolldown/runtime.js": [
+    "/assets/rolldown-runtime-P3Pd_6ND.js"
+  ],
+  "\u0000vite/modulepreload-polyfill.js": [
+    "/assets/src-B2SOQo_r.js",
+    "/assets/src-CEcO8Bpe.css",
+    "/assets/sora-latin-ext-wght-normal-CawQDOvP.woff2",
+    "/assets/sora-latin-wght-normal-DdqRvwsR.woff2",
+    "/assets/dm-sans-latin-ext-wght-normal-BOFOeGcA.woff2",
+    "/assets/dm-sans-latin-wght-normal-Xz1IZZA0.woff2"
+  ],
+  "\u0000vite/preload-helper.js": [
+    "/assets/i18n-D43Wiq1X.js"
+  ],
+  "../../../../../@vite-plugin-pwa/virtual:pwa-register": [],
+  "index.html": [],
+  "karaoke.html": [],
+  "node_modules/@tanstack/virtual-core/dist/esm/index.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/@tanstack/virtual-core/dist/esm/ios-gesture.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/@tanstack/virtual-core/dist/esm/lazy-measurements.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/@tanstack/virtual-core/dist/esm/scroll-classifier.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/@tanstack/virtual-core/dist/esm/utils.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/@tanstack/vue-virtual/dist/esm/index.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/@unhead/vue/dist/client.mjs": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/@unhead/vue/dist/shared/vue.BT5UveGE.mjs": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/@vue/reactivity/dist/reactivity.esm-bundler.js": [
+    "/assets/i18n-D43Wiq1X.js"
+  ],
+  "node_modules/@vue/runtime-core/dist/runtime-core.esm-bundler.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/@vue/runtime-dom/dist/runtime-dom.esm-bundler.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/@vue/shared/dist/shared.esm-bundler.js": [
+    "/assets/i18n-D43Wiq1X.js"
+  ],
+  "node_modules/@vueuse/core/dist/index.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/@vueuse/shared/dist/index.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/adapters/adapters.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/adapters/fetch.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/adapters/xhr.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/axios.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/cancel/CancelToken.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/cancel/CanceledError.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/cancel/isCancel.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/core/Axios.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/core/AxiosError.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/core/AxiosHeaders.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/core/InterceptorManager.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/core/assertParamsAcyclic.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/core/assertValidRequestUrl.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/core/buildFullPath.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/core/createMultipartBody.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/core/dispatchRequest.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/core/mergeConfig.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/core/methodList.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/core/setFormDataHeaders.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/core/settle.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/core/transformData.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/defaults/index.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/defaults/transitional.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/env/data.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/helpers/AxiosURLSearchParams.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/helpers/HttpStatusCode.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/helpers/bind.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/helpers/buildURL.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/helpers/combineURLs.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/helpers/composeSignals.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/helpers/cookies.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/helpers/estimateDataURLDecodedBytes.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/helpers/formDataToBlob.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/helpers/formDataToJSON.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/helpers/isAbsoluteURL.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/helpers/isAxiosError.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/helpers/isURLSameOrigin.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/helpers/normalizeURLForProtocolCheck.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/helpers/parseHeaders.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/helpers/parseProtocol.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/helpers/progressEventReducer.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/helpers/resolveConfig.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/helpers/sanitizeHeaderValue.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/helpers/speedometer.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/helpers/spread.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/helpers/throttle.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/helpers/toFormData.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/helpers/toURLEncodedForm.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/helpers/trackStream.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/helpers/validator.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/platform/browser/classes/Blob.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/platform/browser/classes/FormData.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/platform/browser/classes/URLSearchParams.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/platform/browser/index.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/platform/common/utils.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/platform/index.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/axios/lib/utils.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/unhead/dist/shared/unhead.7KbVEryd.mjs": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/unhead/dist/shared/unhead.BL7LA3bQ.mjs": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/unhead/dist/shared/unhead.BP2aBciP.mjs": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/unhead/dist/shared/unhead.CEJWGQDg.mjs": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/unhead/dist/shared/unhead.CErFnYz-.mjs": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/unhead/dist/shared/unhead.CcIz-1wG.mjs": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/unhead/dist/shared/unhead.CddW0PJl.mjs": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/unhead/dist/shared/unhead.YQ96Bmg0.mjs": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/unhead/dist/shared/unhead.mZmt1d9n.mjs": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/unhead/node_modules/hookable/dist/index.mjs": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/uqr/dist/index.mjs": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/uuid/dist/rng.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/uuid/dist/stringify.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/uuid/dist/v4.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/vite-ssg/dist/index.mjs": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/vite-ssg/dist/shared/vite-ssg.C6pK7rvr.mjs": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/vite-ssg/dist/shared/vite-ssg.ETIvV-80.mjs": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/vue-router/dist/RouterView-9b4182bc.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/vue-router/dist/devtools-e9b65c50.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/vue-router/dist/injectionSymbols-2bf5de2c.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/vue-router/dist/navigationGuards-a8eb8303.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/vue-router/dist/typeGuards-a487bc08.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/vue-router/dist/useApi-d90e6499.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/vue-router/dist/vue-router.js": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "node_modules/workbox-window/build/workbox-window.prod.es5.mjs": [
+    "/assets/vendor-6zIlMBaE.js"
+  ],
+  "src/App.vue": [],
+  "src/components/charts/ChartTile.vue": [
+    "/assets/ChartsView-CZ4TZ7cW.js"
+  ],
+  "src/components/covers/CoverUpgradePanel.vue": [
+    "/assets/CoverUpgradePanel-BRUmzMJA.js"
+  ],
+  "src/components/finder/FinderColumnEmpty.vue": [
+    "/assets/FinderBrowseView-BoyM3Cf7.js"
+  ],
+  "src/components/finder/FinderRecentSearches.vue": [
+    "/assets/DiscoverHubView-NEsQ4om3.js"
+  ],
+  "src/components/finder/FinderResults.vue": [
+    "/assets/DiscoverHubView-NEsQ4om3.js"
+  ],
+  "src/components/finder/FinderSearchBar.vue": [
+    "/assets/DiscoverHubView-NEsQ4om3.js"
+  ],
+  "src/components/home/HomeShelf.vue": [],
+  "src/components/home/HomeShortcut.vue": [],
+  "src/components/library/AddTracksToPlaylistModal.vue": [],
+  "src/components/library/ArtistArtModal.vue": [
+    "/assets/ArtistView-DJ7JhC7D.js"
+  ],
+  "src/components/library/ArtistLinks.vue": [
+    "/assets/ArtistView-DJ7JhC7D.js"
+  ],
+  "src/components/library/BuyLinksDialog.vue": [],
+  "src/components/library/CollectionHero.vue": [
+    "/assets/CollectionHero-D8ovABHT.js"
+  ],
+  "src/components/library/CompleteAlbumDialog.vue": [
+    "/assets/CompleteAlbumDialog-CBomvS4k.js"
+  ],
+  "src/components/library/CreatePlaylistModal.vue": [],
+  "src/components/library/DeemixRecordingDialog.vue": [
+    "/assets/UpgradeSection-BMWvY1D7.js"
+  ],
+  "src/components/library/DetailState.vue": [
+    "/assets/PlayButton-ClRpOoF2.js"
+  ],
+  "src/components/library/ExternalPlaylistImport.vue": [
+    "/assets/LibraryView-DLX-5fwR.js"
+  ],
+  "src/components/library/MediaRow.vue": [
+    "/assets/LibraryView-DLX-5fwR.js"
+  ],
+  "src/components/library/MediaTile.vue": [],
+  "src/components/library/MetadataEditor.vue": [
+    "/assets/TrackList-pH4Q5S0a.js"
+  ],
+  "src/components/library/PageHeader.vue": [
+    "/assets/PageHeader-DoCHZB1r.js"
+  ],
+  "src/components/library/PlayButton.vue": [
+    "/assets/PlayButton-ClRpOoF2.js"
+  ],
+  "src/components/library/PlaylistDestinationModal.vue": [],
+  "src/components/library/PlaylistReorder.vue": [
+    "/assets/PlaylistView-D-kM6Oah.js"
+  ],
+  "src/components/library/PlaylistShareModal.vue": [],
+  "src/components/library/PlaylistStatus.vue": [
+    "/assets/TrackSortSelect-DM2r5W9j.js"
+  ],
+  "src/components/library/RenamePlaylistModal.vue": [],
+  "src/components/library/ReplaceAudioDialog.vue": [],
+  "src/components/library/SavedLinks.vue": [
+    "/assets/LibraryView-DLX-5fwR.js"
+  ],
+  "src/components/library/SelectionBar.vue": [
+    "/assets/SelectionBar-BWgXgSVW.js"
+  ],
+  "src/components/library/SharedPlaylists.vue": [
+    "/assets/LibraryView-DLX-5fwR.js"
+  ],
+  "src/components/library/SongDetailsDialog.vue": [],
+  "src/components/library/SongPlayCell.vue": [
+    "/assets/SongPlayCell-DHPTedNy.js"
+  ],
+  "src/components/library/StorageForecast.vue": [
+    "/assets/StorageView-CZx-YGey.js"
+  ],
+  "src/components/library/TopSongsPanel.vue": [
+    "/assets/TopSongsView-XIx3Tp4k.js"
+  ],
+  "src/components/library/TopSongsShelf.vue": [
+    "/assets/ArtistView-DJ7JhC7D.js"
+  ],
+  "src/components/library/TrackArtistLinks.vue": [
+    "/assets/TrackArtistLinks-D-C9PRlM.js"
+  ],
+  "src/components/library/TrackDownPlay.vue": [
+    "/assets/TrackDownPlay-B9rtgyXt.js"
+  ],
+  "src/components/library/TrackDownPlayHeader.vue": [
+    "/assets/TrackDownPlayHeader-B-JEk29U.js"
+  ],
+  "src/components/library/TrackDownPlayList.vue": [
+    "/assets/TrackDownPlayList-Uo8Yy93u.js"
+  ],
+  "src/components/library/TrackList.vue": [
+    "/assets/TrackList-pH4Q5S0a.js"
+  ],
+  "src/components/library/TrackSortSelect.vue": [
+    "/assets/TrackSortSelect-DM2r5W9j.js"
+  ],
+  "src/components/library/VirtualGrid.vue": [
+    "/assets/LibraryView-DLX-5fwR.js"
+  ],
+  "src/components/library/videos/VideoHero.vue": [
+    "/assets/VideoLibrary-BHPqq3Ih.js"
+  ],
+  "src/components/library/videos/VideoLibrary.vue": [
+    "/assets/VideoLibrary-BHPqq3Ih.js"
+  ],
+  "src/components/library/videos/VideoShelf.vue": [
+    "/assets/VideoLibrary-BHPqq3Ih.js"
+  ],
+  "src/components/library/videos/VideoTheater.vue": [
+    "/assets/VideoLibrary-BHPqq3Ih.js"
+  ],
+  "src/components/library/videos/VideoTile.vue": [
+    "/assets/VideoLibrary-BHPqq3Ih.js"
+  ],
+  "src/components/maintenance/FocusSwitch.vue": [
+    "/assets/MaintenanceView-Dvse6aBQ.js"
+  ],
+  "src/components/maintenance/JobRow.vue": [
+    "/assets/MaintenanceView-Dvse6aBQ.js"
+  ],
+  "src/components/maintenance/MaintenanceSection.vue": [
+    "/assets/MaintenanceView-Dvse6aBQ.js"
+  ],
+  "src/components/maintenance/MemoryPanel.vue": [
+    "/assets/MaintenanceView-Dvse6aBQ.js"
+  ],
+  "src/components/maintenance/MusicVideoFindsDialog.vue": [
+    "/assets/UpgradeSection-BMWvY1D7.js"
+  ],
+  "src/components/maintenance/QueueBoard.vue": [
+    "/assets/MaintenanceView-Dvse6aBQ.js"
+  ],
+  "src/components/maintenance/RatingsPanel.vue": [
+    "/assets/RatingsPanel-BomQ-h5j.js"
+  ],
+  "src/components/maintenance/RecentList.vue": [
+    "/assets/MaintenanceView-Dvse6aBQ.js"
+  ],
+  "src/components/maintenance/RecheckPanel.vue": [
+    "/assets/YoutubeUpgradeSection-DcQ7gEXG.js"
+  ],
+  "src/components/maintenance/SectionChips.vue": [
+    "/assets/MaintenanceView-Dvse6aBQ.js"
+  ],
+  "src/components/maintenance/SlskdSettingsLine.vue": [
+    "/assets/MaintenanceView-Dvse6aBQ.js"
+  ],
+  "src/components/maintenance/doctor/AiHelper.vue": [
+    "/assets/AiHelperSection-IjftrJBn.js"
+  ],
+  "src/components/maintenance/doctor/AiSuggestionCard.vue": [
+    "/assets/AiHelperSection-IjftrJBn.js"
+  ],
+  "src/components/maintenance/doctor/AlbumsSection.vue": [
+    "/assets/DoctorChecks-cTuKi5-5.js"
+  ],
+  "src/components/maintenance/doctor/BrokenSection.vue": [
+    "/assets/DoctorChecks-cTuKi5-5.js"
+  ],
+  "src/components/maintenance/doctor/CheckLine.vue": [
+    "/assets/DoctorChecks-cTuKi5-5.js"
+  ],
+  "src/components/maintenance/doctor/CoversSection.vue": [
+    "/assets/DoctorChecks-cTuKi5-5.js"
+  ],
+  "src/components/maintenance/doctor/DoctorCover.vue": [
+    "/assets/doctorEvents-BYYaDIyJ.js"
+  ],
+  "src/components/maintenance/doctor/DoctorSection.vue": [
+    "/assets/DoctorChecks-cTuKi5-5.js"
+  ],
+  "src/components/maintenance/doctor/DuplicateGroupCard.vue": [
+    "/assets/doctorEvents-BYYaDIyJ.js"
+  ],
+  "src/components/maintenance/doctor/FormatsSection.vue": [
+    "/assets/DoctorChecks-cTuKi5-5.js"
+  ],
+  "src/components/maintenance/doctor/IncompleteAlbumRow.vue": [
+    "/assets/DoctorChecks-cTuKi5-5.js"
+  ],
+  "src/components/maintenance/doctor/PlaylistGroupCard.vue": [
+    "/assets/doctorEvents-BYYaDIyJ.js"
+  ],
+  "src/components/maintenance/doctor/SlskdFolderBreakdown.vue": [
+    "/assets/DoctorChecks-cTuKi5-5.js"
+  ],
+  "src/components/maintenance/doctor/covers.js": [
+    "/assets/doctorEvents-BYYaDIyJ.js"
+  ],
+  "src/components/maintenance/sections/AiHelperSection.vue": [
+    "/assets/AiHelperSection-IjftrJBn.js"
+  ],
+  "src/components/maintenance/sections/ArtistPicturesSection.vue": [
+    "/assets/ArtistPicturesSection-5YemzrMZ.js"
+  ],
+  "src/components/maintenance/sections/DoctorChecks.vue": [
+    "/assets/DoctorChecks-cTuKi5-5.js"
+  ],
+  "src/components/maintenance/sections/LoudnessSection.vue": [
+    "/assets/LoudnessSection-BnLy-mFo.js"
+  ],
+  "src/components/maintenance/sections/LowBitrateSection.vue": [
+    "/assets/LowBitrateSection-Y8aFcTN8.js"
+  ],
+  "src/components/maintenance/sections/UpgradeSection.vue": [
+    "/assets/UpgradeSection-BMWvY1D7.js"
+  ],
+  "src/components/maintenance/sections/YoutubeUpgradeSection.vue": [
+    "/assets/YoutubeUpgradeSection-DcQ7gEXG.js"
+  ],
+  "src/components/maintenance/slskdLine.js": [
+    "/assets/MaintenanceView-Dvse6aBQ.js"
+  ],
+  "src/components/monitor/ArtistCandidateList.vue": [
+    "/assets/ReleaseFilters-Bf3IObno.js"
+  ],
+  "src/components/monitor/ArtistNameSearch.vue": [
+    "/assets/MonitorView-BdnJNixa.js",
+    "/assets/MonitorView-B2burvyG.css"
+  ],
+  "src/components/monitor/ArtistReleases.vue": [
+    "/assets/WatchView-C-2zoY06.js"
+  ],
+  "src/components/monitor/ArtistSuggestions.vue": [
+    "/assets/MonitorView-BdnJNixa.js",
+    "/assets/MonitorView-B2burvyG.css"
+  ],
+  "src/components/monitor/ArtistWatchButton.vue": [
+    "/assets/ArtistView-DJ7JhC7D.js"
+  ],
+  "src/components/monitor/ProgressRing.vue": [
+    "/assets/MonitorView-BdnJNixa.js",
+    "/assets/MonitorView-B2burvyG.css"
+  ],
+  "src/components/monitor/ReconcileSummary.vue": [
+    "/assets/MonitorView-BdnJNixa.js",
+    "/assets/MonitorView-B2burvyG.css"
+  ],
+  "src/components/monitor/ReleaseFilters.vue": [
+    "/assets/ReleaseFilters-Bf3IObno.js"
+  ],
+  "src/components/monitor/SpotifyUserLinkDialog.vue": [
+    "/assets/MonitorView-BdnJNixa.js",
+    "/assets/MonitorView-B2burvyG.css"
+  ],
+  "src/components/monitor/TrackOriginDialog.vue": [],
+  "src/components/monitor/WantedReleases.vue": [
+    "/assets/MonitorView-BdnJNixa.js",
+    "/assets/MonitorView-B2burvyG.css"
+  ],
+  "src/components/monitor/WatchEditDialog.vue": [
+    "/assets/MonitorView-BdnJNixa.js",
+    "/assets/MonitorView-B2burvyG.css"
+  ],
+  "src/components/monitor/WatchSourceBadge.vue": [],
+  "src/components/monitor/intervals.js": [
+    "/assets/intervals-31KZLygl.js"
+  ],
+  "src/components/player/EqBandSlider.vue": [
+    "/assets/NowPlaying-CnVcwNvR.js"
+  ],
+  "src/components/player/EqualizerPanel.vue": [
+    "/assets/NowPlaying-CnVcwNvR.js"
+  ],
+  "src/components/player/KaraokeSmoke.vue": [
+    "/assets/coverPalette-CYURqYbr.js",
+    "/assets/coverPalette-BEtvnZVb.css"
+  ],
+  "src/components/player/KaraokeSmoke.vue?vue&type=style&index=0&scoped=fb92fb70&lang.css": [
+    "/assets/coverPalette-CYURqYbr.js",
+    "/assets/coverPalette-BEtvnZVb.css"
+  ],
+  "src/components/player/KaraokeStage.vue": [],
+  "src/components/player/KaraokeUpNext.vue": [
+    "/assets/coverPalette-CYURqYbr.js",
+    "/assets/coverPalette-BEtvnZVb.css"
+  ],
+  "src/components/player/LikeButton.vue": [],
+  "src/components/player/LikeButton.vue?vue&type=style&index=0&scoped=1beeaab2&lang.css": [],
+  "src/components/player/LyricsPanel.vue": [
+    "/assets/coverPalette-CYURqYbr.js",
+    "/assets/coverPalette-BEtvnZVb.css"
+  ],
+  "src/components/player/MusicVideo.vue": [
+    "/assets/coverPalette-CYURqYbr.js",
+    "/assets/coverPalette-BEtvnZVb.css"
+  ],
+  "src/components/player/NowPlayingBackdrop.vue": [
+    "/assets/coverPalette-CYURqYbr.js",
+    "/assets/coverPalette-BEtvnZVb.css"
+  ],
+  "src/components/player/NowPlayingTrackInfo.vue": [
+    "/assets/NowPlaying-CnVcwNvR.js"
+  ],
+  "src/components/player/SeekBar.vue": [],
+  "src/components/player/SeekBar.vue?vue&type=style&index=0&scoped=1581f341&lang.css": [],
+  "src/components/player/SliderBar.vue": [],
+  "src/components/player/TrackDetails.vue": [
+    "/assets/NowPlaying-CnVcwNvR.js"
+  ],
+  "src/components/player/UpNextPanel.vue": [
+    "/assets/NowPlaying-CnVcwNvR.js"
+  ],
+  "src/components/player/VolumeControl.vue": [],
+  "src/components/player/WaveSeekBar.vue": [
+    "/assets/NowPlaying-CnVcwNvR.js"
+  ],
+  "src/components/player/useSlider.js": [],
+  "src/components/player/useSmoothTime.js": [],
+  "src/components/queue/CsvImport.vue": [
+    "/assets/QueueView-BeJPjV_w.js"
+  ],
+  "src/components/queue/DownloadExclusions.vue": [
+    "/assets/QueueView-BeJPjV_w.js"
+  ],
+  "src/components/queue/FailedBySource.vue": [
+    "/assets/QueueView-BeJPjV_w.js"
+  ],
+  "src/components/queue/GlobalQueueControl.vue": [
+    "/assets/GlobalQueueControl-D0v9z5_3.js"
+  ],
+  "src/components/queue/QueueItem.vue": [
+    "/assets/QueueView-BeJPjV_w.js"
+  ],
+  "src/components/queue/SlskdMisses.vue": [
+    "/assets/QueueView-BeJPjV_w.js"
+  ],
+  "src/components/queue/StillMissing.vue": [
+    "/assets/QueueView-BeJPjV_w.js"
+  ],
+  "src/components/queue/YoutubeUpgradeBanner.vue": [
+    "/assets/QueueView-BeJPjV_w.js"
+  ],
+  "src/components/search/DownloadState.vue": [
+    "/assets/DownloadState-YkmyPW9K.js"
+  ],
+  "src/components/search/MusicVideoCard.vue": [
+    "/assets/SearchView-DD2OM4Dm.js"
+  ],
+  "src/components/search/MusicVideoPreview.vue": [
+    "/assets/SearchView-DD2OM4Dm.js"
+  ],
+  "src/components/search/MusicVideoSaveButton.vue": [
+    "/assets/SearchView-DD2OM4Dm.js"
+  ],
+  "src/components/search/ReleaseCard.vue": [
+    "/assets/ReleaseCard-BvNKogsS.js"
+  ],
+  "src/components/search/SongRow.vue": [
+    "/assets/SearchView-DD2OM4Dm.js"
+  ],
+  "src/components/settings/AccountSettings.vue": [
+    "/assets/SettingsView-CT79-i16.js"
+  ],
+  "src/components/settings/AccountSettings.vue?raw": [
+    "/assets/AccountSettings-DAv0Ov2F.js"
+  ],
+  "src/components/settings/AcoustidSettings.vue": [
+    "/assets/SettingsView-CT79-i16.js"
+  ],
+  "src/components/settings/AcoustidSettings.vue?raw": [
+    "/assets/AcoustidSettings-j3yO3_O5.js"
+  ],
+  "src/components/settings/ActivitySettings.vue": [
+    "/assets/ActivitySettings-CBFHGCPS.js"
+  ],
+  "src/components/settings/ActivitySettings.vue?raw": [
+    "/assets/ActivitySettings-DPr6lv5q.js"
+  ],
+  "src/components/settings/AppsSettings.vue": [
+    "/assets/AppsSettings-B5HGyuvY.js"
+  ],
+  "src/components/settings/AppsSettings.vue?raw": [
+    "/assets/AppsSettings-XX0cS0x5.js"
+  ],
+  "src/components/settings/ArtistPicker.vue": [
+    "/assets/SettingsView-CT79-i16.js"
+  ],
+  "src/components/settings/ArtistPicker.vue?raw": [
+    "/assets/ArtistPicker-D4cix452.js"
+  ],
+  "src/components/settings/AurralSettings.vue": [
+    "/assets/AppsSettings-B5HGyuvY.js"
+  ],
+  "src/components/settings/AurralSettings.vue?raw": [
+    "/assets/AurralSettings-Dt3oqbLA.js"
+  ],
+  "src/components/settings/BackupSettings.vue": [
+    "/assets/BackupSettings-DqmPkk_0.js"
+  ],
+  "src/components/settings/BackupSettings.vue?raw": [
+    "/assets/BackupSettings-CwmV4MYy.js"
+  ],
+  "src/components/settings/ConnectionTest.vue": [
+    "/assets/SettingsView-CT79-i16.js"
+  ],
+  "src/components/settings/ConnectionTest.vue?raw": [
+    "/assets/ConnectionTest-DdyG025P.js"
+  ],
+  "src/components/settings/CookiesCard.vue": [
+    "/assets/SettingsView-CT79-i16.js"
+  ],
+  "src/components/settings/CookiesCard.vue?raw": [
+    "/assets/CookiesCard-DKHao7oC.js"
+  ],
+  "src/components/settings/ExternalLibrarySettings.vue": [
+    "/assets/ExternalLibrarySettings-KJtJabVZ.js"
+  ],
+  "src/components/settings/ExternalLibrarySettings.vue?raw": [
+    "/assets/ExternalLibrarySettings-D2Ijke1l.js"
+  ],
+  "src/components/settings/FormatPicker.vue": [
+    "/assets/CoverUpgradePanel-BRUmzMJA.js"
+  ],
+  "src/components/settings/FormatPicker.vue?raw": [
+    "/assets/FormatPicker-BJCeMigG.js"
+  ],
+  "src/components/settings/HiddenLibrarySettings.vue": [
+    "/assets/HiddenLibrarySettings-CjXesLsi.js"
+  ],
+  "src/components/settings/HiddenLibrarySettings.vue?raw": [
+    "/assets/HiddenLibrarySettings-C0vTuxQH.js"
+  ],
+  "src/components/settings/ListenBrainzSettings.vue": [
+    "/assets/AppsSettings-B5HGyuvY.js"
+  ],
+  "src/components/settings/ListenBrainzSettings.vue?raw": [
+    "/assets/ListenBrainzSettings-Dtodzegv.js"
+  ],
+  "src/components/settings/LyricsOrder.vue": [
+    "/assets/SettingsView-CT79-i16.js"
+  ],
+  "src/components/settings/LyricsOrder.vue?raw": [
+    "/assets/LyricsOrder-Dua-vY12.js"
+  ],
+  "src/components/settings/NavidromeRatings.vue": [
+    "/assets/NavidromeRatings-j5sO4nsP.js"
+  ],
+  "src/components/settings/NavidromeRatings.vue?raw": [
+    "/assets/NavidromeRatings-Brkzd0Sw.js"
+  ],
+  "src/components/settings/NormalizationSettings.vue": [
+    "/assets/SettingsView-CT79-i16.js"
+  ],
+  "src/components/settings/NormalizationSettings.vue?raw": [
+    "/assets/NormalizationSettings-COtcgDTt.js"
+  ],
+  "src/components/settings/NotificationSettings.vue": [
+    "/assets/NotificationSettings-CLagPvFk.js"
+  ],
+  "src/components/settings/NotificationSettings.vue?raw": [
+    "/assets/NotificationSettings-DCUAJLjV.js"
+  ],
+  "src/components/settings/PathSuggestInput.vue": [
+    "/assets/SettingsView-CT79-i16.js"
+  ],
+  "src/components/settings/PathSuggestInput.vue?raw": [
+    "/assets/PathSuggestInput-CJeK8IPM.js"
+  ],
+  "src/components/settings/PresetPicker.vue": [
+    "/assets/SettingsView-CT79-i16.js"
+  ],
+  "src/components/settings/PresetPicker.vue?raw": [
+    "/assets/PresetPicker-CYQt0CyE.js"
+  ],
+  "src/components/settings/ProviderOrder.vue": [
+    "/assets/SettingsView-CT79-i16.js"
+  ],
+  "src/components/settings/ProviderOrder.vue?raw": [
+    "/assets/ProviderOrder-C6bGF1-B.js"
+  ],
+  "src/components/settings/RadioPreview.vue": [
+    "/assets/SettingsView-CT79-i16.js"
+  ],
+  "src/components/settings/RadioPreview.vue?raw": [
+    "/assets/RadioPreview-DCHiPG-q.js"
+  ],
+  "src/components/settings/RadioSettings.vue": [
+    "/assets/SettingsView-CT79-i16.js"
+  ],
+  "src/components/settings/RadioSettings.vue?raw": [
+    "/assets/RadioSettings-BkCxGVq4.js"
+  ],
+  "src/components/settings/ServerPortSetting.vue": [
+    "/assets/SettingsView-CT79-i16.js"
+  ],
+  "src/components/settings/ServerPortSetting.vue?raw": [
+    "/assets/ServerPortSetting-DCaZSpb4.js"
+  ],
+  "src/components/settings/SettingGroup.vue": [
+    "/assets/CoverUpgradePanel-BRUmzMJA.js"
+  ],
+  "src/components/settings/SettingGroup.vue?raw": [
+    "/assets/SettingGroup-DcFaFSPv.js"
+  ],
+  "src/components/settings/SettingRow.vue": [
+    "/assets/SettingRow-D1ep-0FZ.js"
+  ],
+  "src/components/settings/SettingRow.vue?raw": [
+    "/assets/SettingRow-Cxyn6xbN.js"
+  ],
+  "src/components/settings/SettingsSearch.vue": [
+    "/assets/SettingsView-CT79-i16.js"
+  ],
+  "src/components/settings/SlskdQualityLadder.vue": [
+    "/assets/SettingsView-CT79-i16.js"
+  ],
+  "src/components/settings/SlskdQualityLadder.vue?raw": [
+    "/assets/SlskdQualityLadder-xs-YcHYa.js"
+  ],
+  "src/components/settings/SourceOrder.vue": [
+    "/assets/SettingsView-CT79-i16.js"
+  ],
+  "src/components/settings/SourceOrder.vue?raw": [
+    "/assets/SourceOrder-DxYtPFAc.js"
+  ],
+  "src/components/settings/SpotifyCompanionSettings.vue": [
+    "/assets/AppsSettings-B5HGyuvY.js"
+  ],
+  "src/components/settings/SpotifyCompanionSettings.vue?raw": [
+    "/assets/SpotifyCompanionSettings-Mr2H8GzS.js"
+  ],
+  "src/components/settings/SubsonicSettings.vue": [
+    "/assets/AppsSettings-B5HGyuvY.js"
+  ],
+  "src/components/settings/SubsonicSettings.vue?raw": [
+    "/assets/SubsonicSettings-DLrOTQq0.js"
+  ],
+  "src/components/settings/UsersSettings.vue": [
+    "/assets/UsersSettings-DVIRoWMV.js"
+  ],
+  "src/components/settings/UsersSettings.vue?raw": [
+    "/assets/UsersSettings-B0TCVF1w.js"
+  ],
+  "src/components/settings/YoutubeQualityInfo.vue": [
+    "/assets/SettingsView-CT79-i16.js"
+  ],
+  "src/components/settings/YoutubeQualityInfo.vue?raw": [
+    "/assets/YoutubeQualityInfo-BQLSLZ96.js"
+  ],
+  "src/components/settings/YtdlpCard.vue": [
+    "/assets/SettingsView-CT79-i16.js"
+  ],
+  "src/components/settings/YtdlpCard.vue?raw": [
+    "/assets/YtdlpCard-aEXh9_av.js"
+  ],
+  "src/components/shell/AppShell.vue": [],
+  "src/components/shell/BottomNav.vue": [],
+  "src/components/shell/ContinueHere.vue": [],
+  "src/components/shell/DefaultPasswordPrompt.vue": [],
+  "src/components/shell/DeviceVolume.vue": [],
+  "src/components/shell/GlobalSearch.vue": [],
+  "src/components/shell/MiniPlayer.vue": [],
+  "src/components/shell/MiniPlayer.vue?vue&type=style&index=0&scoped=39bd3bdc&lang.css": [],
+  "src/components/shell/NowPlaying.vue": [
+    "/assets/NowPlaying-CnVcwNvR.js"
+  ],
+  "src/components/shell/PlayerDivider.vue": [],
+  "src/components/shell/RouteProgress.vue": [],
+  "src/components/shell/ShortcutsDialog.vue": [],
+  "src/components/shell/SideNav.vue": [],
+  "src/components/shell/SignIn.vue": [],
+  "src/components/shell/TopBar.vue": [],
+  "src/components/shell/WhatsNewDialog.vue": [],
+  "src/components/shell/miniPlayerLayout.js": [],
+  "src/components/shell/navState.js": [],
+  "src/components/shell/playerControls.js": [],
+  "src/components/shell/shortcuts.js": [],
+  "src/components/shell/sidebarWidth.js": [],
+  "src/components/similar/SimilarButton.vue": [
+    "/assets/songPlay-ghCMXfst.js"
+  ],
+  "src/components/similar/SimilarTrackRow.vue": [
+    "/assets/SimilarView-DVIIDt4E.js"
+  ],
+  "src/components/ui/AppIcon.vue": [
+    "/assets/src-B2SOQo_r.js",
+    "/assets/src-CEcO8Bpe.css",
+    "/assets/sora-latin-ext-wght-normal-CawQDOvP.woff2",
+    "/assets/sora-latin-wght-normal-DdqRvwsR.woff2",
+    "/assets/dm-sans-latin-ext-wght-normal-BOFOeGcA.woff2",
+    "/assets/dm-sans-latin-wght-normal-Xz1IZZA0.woff2"
+  ],
+  "src/components/ui/AppLogo.vue": [],
+  "src/components/ui/CoverArt.vue": [
+    "/assets/src-B2SOQo_r.js",
+    "/assets/src-CEcO8Bpe.css",
+    "/assets/sora-latin-ext-wght-normal-CawQDOvP.woff2",
+    "/assets/sora-latin-wght-normal-DdqRvwsR.woff2",
+    "/assets/dm-sans-latin-ext-wght-normal-BOFOeGcA.woff2",
+    "/assets/dm-sans-latin-wght-normal-Xz1IZZA0.woff2"
+  ],
+  "src/components/ui/EqBars.vue": [],
+  "src/components/ui/ExperimentalBadge.vue": [
+    "/assets/SettingsView-CT79-i16.js"
+  ],
+  "src/components/ui/ExplicitBadge.vue": [],
+  "src/components/ui/PageSkeleton.vue": [],
+  "src/components/ui/SourceBadge.vue": [],
+  "src/components/ui/UiBadge.vue": [],
+  "src/components/ui/UiButton.vue": [
+    "/assets/src-B2SOQo_r.js",
+    "/assets/src-CEcO8Bpe.css",
+    "/assets/sora-latin-ext-wght-normal-CawQDOvP.woff2",
+    "/assets/sora-latin-wght-normal-DdqRvwsR.woff2",
+    "/assets/dm-sans-latin-ext-wght-normal-BOFOeGcA.woff2",
+    "/assets/dm-sans-latin-wght-normal-Xz1IZZA0.woff2"
+  ],
+  "src/components/ui/UiChips.vue": [
+    "/assets/UiChips-2Rj7yWxg.js"
+  ],
+  "src/components/ui/UiDialog.vue": [],
+  "src/components/ui/UiEmpty.vue": [
+    "/assets/UiEmpty-PXgf-51_.js"
+  ],
+  "src/components/ui/UiIconButton.vue": [
+    "/assets/UiIconButton-6TwDMlXR.js"
+  ],
+  "src/components/ui/UiInput.vue": [],
+  "src/components/ui/UiMenu.vue": [],
+  "src/components/ui/UiModal.vue": [],
+  "src/components/ui/UiPanel.vue": [
+    "/assets/UiPanel-A7kn_3S5.js"
+  ],
+  "src/components/ui/UiPanelSkeleton.vue": [
+    "/assets/UiPanelSkeleton-Cek9MinO.js"
+  ],
+  "src/components/ui/UiProgress.vue": [],
+  "src/components/ui/UiSegmented.vue": [
+    "/assets/UiSegmented-DwzrEac0.js"
+  ],
+  "src/components/ui/UiSelect.vue": [
+    "/assets/UiSelect-CZJRncgC.js"
+  ],
+  "src/components/ui/UiSkeleton.vue": [
+    "/assets/src-B2SOQo_r.js",
+    "/assets/src-CEcO8Bpe.css",
+    "/assets/sora-latin-ext-wght-normal-CawQDOvP.woff2",
+    "/assets/sora-latin-wght-normal-DdqRvwsR.woff2",
+    "/assets/dm-sans-latin-ext-wght-normal-BOFOeGcA.woff2",
+    "/assets/dm-sans-latin-wght-normal-Xz1IZZA0.woff2"
+  ],
+  "src/components/ui/UiSkeletonRows.vue": [],
+  "src/components/ui/UiSwitch.vue": [],
+  "src/components/ui/UiTabs.vue": [
+    "/assets/UiTabs-DYBmjpNj.js"
+  ],
+  "src/components/ui/UiToasts.vue": [],
+  "src/components/ui/icons.js": [
+    "/assets/src-B2SOQo_r.js",
+    "/assets/src-CEcO8Bpe.css",
+    "/assets/sora-latin-ext-wght-normal-CawQDOvP.woff2",
+    "/assets/sora-latin-wght-normal-DdqRvwsR.woff2",
+    "/assets/dm-sans-latin-ext-wght-normal-BOFOeGcA.woff2",
+    "/assets/dm-sans-latin-wght-normal-Xz1IZZA0.woff2"
+  ],
+  "src/components/ui/lazy.js": [
+    "/assets/lazy-BumlF6IG.js"
+  ],
+  "src/config.ts": [
+    "/assets/src-B2SOQo_r.js",
+    "/assets/src-CEcO8Bpe.css",
+    "/assets/sora-latin-ext-wght-normal-CawQDOvP.woff2",
+    "/assets/sora-latin-wght-normal-DdqRvwsR.woff2",
+    "/assets/dm-sans-latin-ext-wght-normal-BOFOeGcA.woff2",
+    "/assets/dm-sans-latin-wght-normal-Xz1IZZA0.woff2"
+  ],
+  "src/i18n/index.js": [
+    "/assets/i18n-D43Wiq1X.js"
+  ],
+  "src/i18n/locales/bg.js": [
+    "/assets/bg-BcOlIl4y.js"
+  ],
+  "src/i18n/locales/de.js": [
+    "/assets/de-BLzM2JXn.js"
+  ],
+  "src/i18n/locales/el.js": [
+    "/assets/el-CscCqeNK.js"
+  ],
+  "src/i18n/locales/en.js": [
+    "/assets/i18n-D43Wiq1X.js"
+  ],
+  "src/i18n/locales/es.js": [
+    "/assets/es-CNJz9Vou.js"
+  ],
+  "src/i18n/locales/fr.js": [
+    "/assets/fr-CWkezcE8.js"
+  ],
+  "src/i18n/locales/hu.js": [
+    "/assets/hu-Bh3Rdxh5.js"
+  ],
+  "src/i18n/locales/it.js": [
+    "/assets/it-BGaGhysS.js"
+  ],
+  "src/i18n/locales/ko.js": [
+    "/assets/ko-Co09C-_e.js"
+  ],
+  "src/i18n/locales/pt-BR.js": [
+    "/assets/pt-BR-DeSEU4PN.js"
+  ],
+  "src/i18n/locales/ru.js": [
+    "/assets/ru-CxrTEOaz.js"
+  ],
+  "src/i18n/locales/tr.js": [
+    "/assets/tr-FZxZkb8k.js"
+  ],
+  "src/i18n/locales/zh-CN.js": [
+    "/assets/zh-CN-CBRwzkKf.js"
+  ],
+  "src/i18n/locales/zh-TW.js": [
+    "/assets/zh-TW-CxCvv6k5.js"
+  ],
+  "src/index.css": [
+    "/assets/src-B2SOQo_r.js",
+    "/assets/src-CEcO8Bpe.css",
+    "/assets/sora-latin-ext-wght-normal-CawQDOvP.woff2",
+    "/assets/sora-latin-wght-normal-DdqRvwsR.woff2",
+    "/assets/dm-sans-latin-ext-wght-normal-BOFOeGcA.woff2",
+    "/assets/dm-sans-latin-wght-normal-Xz1IZZA0.woff2"
+  ],
+  "src/karaoke.js": [],
+  "src/lib/acoustid.js": [
+    "/assets/acoustid-CJIeXb6s.js"
+  ],
+  "src/lib/activity.js": [
+    "/assets/ActivitySettings-CBFHGCPS.js"
+  ],
+  "src/lib/albumCompletion.js": [
+    "/assets/CompleteAlbumDialog-CBomvS4k.js"
+  ],
+  "src/lib/artistArt.js": [
+    "/assets/artistPhotoProxy-CCH4NekE.js"
+  ],
+  "src/lib/artistBio.js": [
+    "/assets/ArtistView-DJ7JhC7D.js"
+  ],
+  "src/lib/artistLinks.js": [],
+  "src/lib/artistPhotoProxy.js": [
+    "/assets/artistPhotoProxy-CCH4NekE.js"
+  ],
+  "src/lib/artistPicker.js": [
+    "/assets/SettingsView-CT79-i16.js"
+  ],
+  "src/lib/artistReleases.js": [
+    "/assets/artistReleases-DVWRhFOI.js"
+  ],
+  "src/lib/artistSuggestions.js": [
+    "/assets/MonitorView-BdnJNixa.js",
+    "/assets/MonitorView-B2burvyG.css"
+  ],
+  "src/lib/audioFormats.js": [
+    "/assets/CoverUpgradePanel-BRUmzMJA.js"
+  ],
+  "src/lib/audioUnlock.js": [
+    "/assets/player-C3KA_DJ_.js"
+  ],
+  "src/lib/auth.js": [
+    "/assets/auth-Cq4kzYGi.js"
+  ],
+  "src/lib/backups.js": [
+    "/assets/src-B2SOQo_r.js",
+    "/assets/src-CEcO8Bpe.css",
+    "/assets/sora-latin-ext-wght-normal-CawQDOvP.woff2",
+    "/assets/sora-latin-wght-normal-DdqRvwsR.woff2",
+    "/assets/dm-sans-latin-ext-wght-normal-BOFOeGcA.woff2",
+    "/assets/dm-sans-latin-wght-normal-Xz1IZZA0.woff2"
+  ],
+  "src/lib/buyLinks.js": [
+    "/assets/buyLinks-CWcPHAgO.js"
+  ],
+  "src/lib/connectionTest.js": [
+    "/assets/SettingsView-CT79-i16.js"
+  ],
+  "src/lib/coverGate.js": [
+    "/assets/src-B2SOQo_r.js",
+    "/assets/src-CEcO8Bpe.css",
+    "/assets/sora-latin-ext-wght-normal-CawQDOvP.woff2",
+    "/assets/sora-latin-wght-normal-DdqRvwsR.woff2",
+    "/assets/dm-sans-latin-ext-wght-normal-BOFOeGcA.woff2",
+    "/assets/dm-sans-latin-wght-normal-Xz1IZZA0.woff2"
+  ],
+  "src/lib/deezerImage.js": [
+    "/assets/deezerImage-Bld7_Wga.js"
+  ],
+  "src/lib/deviceName.js": [
+    "/assets/src-B2SOQo_r.js",
+    "/assets/src-CEcO8Bpe.css",
+    "/assets/sora-latin-ext-wght-normal-CawQDOvP.woff2",
+    "/assets/sora-latin-wght-normal-DdqRvwsR.woff2",
+    "/assets/dm-sans-latin-ext-wght-normal-BOFOeGcA.woff2",
+    "/assets/dm-sans-latin-wght-normal-Xz1IZZA0.woff2"
+  ],
+  "src/lib/discover.js": [],
+  "src/lib/doctorAi.js": [
+    "/assets/AiHelperSection-IjftrJBn.js"
+  ],
+  "src/lib/downloadState.js": [
+    "/assets/DownloadState-YkmyPW9K.js"
+  ],
+  "src/lib/duplicates.js": [
+    "/assets/doctorEvents-BYYaDIyJ.js"
+  ],
+  "src/lib/equalizer.js": [
+    "/assets/player-C3KA_DJ_.js"
+  ],
+  "src/lib/finder.js": [
+    "/assets/finder-Dysr9dj2.js"
+  ],
+  "src/lib/format.js": [
+    "/assets/src-B2SOQo_r.js",
+    "/assets/src-CEcO8Bpe.css",
+    "/assets/sora-latin-ext-wght-normal-CawQDOvP.woff2",
+    "/assets/sora-latin-wght-normal-DdqRvwsR.woff2",
+    "/assets/dm-sans-latin-ext-wght-normal-BOFOeGcA.woff2",
+    "/assets/dm-sans-latin-wght-normal-Xz1IZZA0.woff2"
+  ],
+  "src/lib/handoff.js": [
+    "/assets/account-BmApKSoj.js"
+  ],
+  "src/lib/incompleteAlbums.js": [
+    "/assets/DoctorChecks-cTuKi5-5.js"
+  ],
+  "src/lib/input.js": [],
+  "src/lib/jobLink.js": [
+    "/assets/MaintenanceView-Dvse6aBQ.js"
+  ],
+  "src/lib/karaokeStage.js": [
+    "/assets/src-B2SOQo_r.js",
+    "/assets/src-CEcO8Bpe.css",
+    "/assets/sora-latin-ext-wght-normal-CawQDOvP.woff2",
+    "/assets/sora-latin-wght-normal-DdqRvwsR.woff2",
+    "/assets/dm-sans-latin-ext-wght-normal-BOFOeGcA.woff2",
+    "/assets/dm-sans-latin-wght-normal-Xz1IZZA0.woff2"
+  ],
+  "src/lib/library.js": [
+    "/assets/library-DT9dvgXD.js"
+  ],
+  "src/lib/libraryUsage.js": [
+    "/assets/StorageView-CZx-YGey.js"
+  ],
+  "src/lib/likes.js": [
+    "/assets/likes-CuQ4usZG.js"
+  ],
+  "src/lib/lowBitrate.js": [
+    "/assets/LowBitrateSection-Y8aFcTN8.js"
+  ],
+  "src/lib/lrc.js": [
+    "/assets/coverPalette-CYURqYbr.js",
+    "/assets/coverPalette-BEtvnZVb.css"
+  ],
+  "src/lib/lyricsScroll.js": [
+    "/assets/coverPalette-CYURqYbr.js",
+    "/assets/coverPalette-BEtvnZVb.css"
+  ],
+  "src/lib/menuPlacement.js": [],
+  "src/lib/monitorColumns.js": [
+    "/assets/MonitorView-BdnJNixa.js",
+    "/assets/MonitorView-B2burvyG.css"
+  ],
+  "src/lib/motion.js": [
+    "/assets/motion-BCAKundG.js"
+  ],
+  "src/lib/musicVideo.js": [
+    "/assets/musicVideo-DWrheCy5.js"
+  ],
+  "src/lib/navidromeRatings.js": [
+    "/assets/NavidromeRatings-j5sO4nsP.js"
+  ],
+  "src/lib/notifications.js": [
+    "/assets/NotificationSettings-CLagPvFk.js"
+  ],
+  "src/lib/palette.js": [
+    "/assets/coverPalette-CYURqYbr.js",
+    "/assets/coverPalette-BEtvnZVb.css"
+  ],
+  "src/lib/panels.js": [
+    "/assets/NowPlaying-CnVcwNvR.js"
+  ],
+  "src/lib/paths.js": [
+    "/assets/src-B2SOQo_r.js",
+    "/assets/src-CEcO8Bpe.css",
+    "/assets/sora-latin-ext-wght-normal-CawQDOvP.woff2",
+    "/assets/sora-latin-wght-normal-DdqRvwsR.woff2",
+    "/assets/dm-sans-latin-ext-wght-normal-BOFOeGcA.woff2",
+    "/assets/dm-sans-latin-wght-normal-Xz1IZZA0.woff2"
+  ],
+  "src/lib/playhead.js": [],
+  "src/lib/playlistFilter.js": [
+    "/assets/PlaylistView-D-kM6Oah.js"
+  ],
+  "src/lib/playlistName.js": [
+    "/assets/library-DT9dvgXD.js"
+  ],
+  "src/lib/podcasts.js": [
+    "/assets/podcasts-B0GzuQy8.js"
+  ],
+  "src/lib/prefetch.js": [],
+  "src/lib/providerOrder.js": [
+    "/assets/SettingsView-CT79-i16.js"
+  ],
+  "src/lib/queueList.js": [
+    "/assets/QueueView-BeJPjV_w.js"
+  ],
+  "src/lib/queueOrigin.js": [
+    "/assets/download-BIWC0r9A.js"
+  ],
+  "src/lib/queueTab.js": [
+    "/assets/QueueView-BeJPjV_w.js"
+  ],
+  "src/lib/queueWatches.js": [
+    "/assets/QueueView-BeJPjV_w.js"
+  ],
+  "src/lib/releaseHighlights.js": [],
+  "src/lib/replaceAudio.js": [
+    "/assets/replaceAudio-Da2HtQ1R.js"
+  ],
+  "src/lib/routeProgress.js": [],
+  "src/lib/savedLinks.js": [
+    "/assets/savedLinks-12kotEuG.js"
+  ],
+  "src/lib/seekHover.js": [],
+  "src/lib/serverPort.js": [
+    "/assets/SettingsView-CT79-i16.js"
+  ],
+  "src/lib/settingsSearch.js": [
+    "/assets/SettingsView-CT79-i16.js"
+  ],
+  "src/lib/slskdLadder.js": [
+    "/assets/SettingsView-CT79-i16.js"
+  ],
+  "src/lib/slskdMisses.js": [
+    "/assets/QueueView-BeJPjV_w.js"
+  ],
+  "src/lib/songDetails.js": [],
+  "src/lib/sourceAttempts.js": [
+    "/assets/QueueView-BeJPjV_w.js"
+  ],
+  "src/lib/spotifyCompanion.js": [],
+  "src/lib/spotifyMix.js": [
+    "/assets/spotifyMix-CrXF3qki.js"
+  ],
+  "src/lib/stats.js": [],
+  "src/lib/stillMissing.js": [
+    "/assets/QueueView-BeJPjV_w.js"
+  ],
+  "src/lib/storageQuota.js": [
+    "/assets/SettingsView-CT79-i16.js"
+  ],
+  "src/lib/sync.js": [
+    "/assets/player-C3KA_DJ_.js"
+  ],
+  "src/lib/topSongs.js": [
+    "/assets/topSongs-CKvPOHv_.js"
+  ],
+  "src/lib/trackDrag.js": [
+    "/assets/trackDrag-Cp6yi7hs.js"
+  ],
+  "src/lib/trash.js": [
+    "/assets/trash-uEDWmNc6.js"
+  ],
+  "src/lib/uiLanguage.js": [
+    "/assets/settings-CimGW7tN.js"
+  ],
+  "src/lib/upgrade.js": [
+    "/assets/UpgradeSection-BMWvY1D7.js"
+  ],
+  "src/lib/videoLibrary.js": [
+    "/assets/videoLibrary-BWakz69e.js"
+  ],
+  "src/lib/virtualGrid.js": [
+    "/assets/LibraryView-DLX-5fwR.js"
+  ],
+  "src/lib/visibility.js": [
+    "/assets/visibility-Csma2uOY.js"
+  ],
+  "src/lib/volume.js": [],
+  "src/lib/wantedReleases.js": [
+    "/assets/MonitorView-BdnJNixa.js",
+    "/assets/MonitorView-B2burvyG.css"
+  ],
+  "src/lib/watchMatch.js": [
+    "/assets/watchMatch-BtOFmQXL.js"
+  ],
+  "src/lib/watchProgress.js": [
+    "/assets/MonitorView-BdnJNixa.js",
+    "/assets/MonitorView-B2burvyG.css"
+  ],
+  "src/lib/watchSelection.js": [
+    "/assets/MonitorView-BdnJNixa.js",
+    "/assets/MonitorView-B2burvyG.css"
+  ],
+  "src/lib/watchStats.js": [
+    "/assets/watchStats-B2myEz6F.js"
+  ],
+  "src/lib/watches.js": [
+    "/assets/watches-CUdJaTaI.js"
+  ],
+  "src/lib/wave.js": [
+    "/assets/NowPlaying-CnVcwNvR.js"
+  ],
+  "src/lib/whatsNew.js": [
+    "/assets/src-B2SOQo_r.js",
+    "/assets/src-CEcO8Bpe.css",
+    "/assets/sora-latin-ext-wght-normal-CawQDOvP.woff2",
+    "/assets/sora-latin-wght-normal-DdqRvwsR.woff2",
+    "/assets/dm-sans-latin-ext-wght-normal-BOFOeGcA.woff2",
+    "/assets/dm-sans-latin-wght-normal-Xz1IZZA0.woff2"
+  ],
+  "src/lib/yearCard.js": [
+    "/assets/YearRecapView-D8zlfjYp.js"
+  ],
+  "src/lib/yearRecap.js": [
+    "/assets/yearRecap-BQlH3TGd.js"
+  ],
+  "src/lib/youtubeUpgrade.js": [
+    "/assets/youtubeUpgrade-BL0HAOt6.js"
+  ],
+  "src/main.ts": [],
+  "src/model/account.js": [
+    "/assets/account-BmApKSoj.js"
+  ],
+  "src/model/api.js": [
+    "/assets/src-B2SOQo_r.js",
+    "/assets/src-CEcO8Bpe.css",
+    "/assets/sora-latin-ext-wght-normal-CawQDOvP.woff2",
+    "/assets/sora-latin-wght-normal-DdqRvwsR.woff2",
+    "/assets/dm-sans-latin-ext-wght-normal-BOFOeGcA.woff2",
+    "/assets/dm-sans-latin-wght-normal-Xz1IZZA0.woff2"
+  ],
+  "src/model/artistWatch.js": [
+    "/assets/ArtistView-DJ7JhC7D.js"
+  ],
+  "src/model/auth.js": [
+    "/assets/auth-Cq4kzYGi.js"
+  ],
+  "src/model/buyLinks.js": [
+    "/assets/buyLinks-CWcPHAgO.js"
+  ],
+  "src/model/charts.js": [
+    "/assets/ChartsView-CZ4TZ7cW.js"
+  ],
+  "src/model/cookies.js": [
+    "/assets/SettingsView-CT79-i16.js"
+  ],
+  "src/model/coverPalette.js": [
+    "/assets/coverPalette-CYURqYbr.js",
+    "/assets/coverPalette-BEtvnZVb.css"
+  ],
+  "src/model/defaultPassword.js": [],
+  "src/model/deviceVolume.js": [],
+  "src/model/discover.js": [],
+  "src/model/doctorEvents.js": [
+    "/assets/doctorEvents-BYYaDIyJ.js"
+  ],
+  "src/model/download.js": [
+    "/assets/download-BIWC0r9A.js"
+  ],
+  "src/model/equalizer.js": [
+    "/assets/player-C3KA_DJ_.js"
+  ],
+  "src/model/finder.js": [
+    "/assets/finder-Dysr9dj2.js"
+  ],
+  "src/model/globalQueueControls.js": [
+    "/assets/GlobalQueueControl-D0v9z5_3.js"
+  ],
+  "src/model/handoff.js": [],
+  "src/model/history.js": [
+    "/assets/trackActions-CDnmvTqv.js"
+  ],
+  "src/model/karaokeStage.js": [],
+  "src/model/karaokeStageMirror.js": [],
+  "src/model/library.js": [
+    "/assets/library-BOvPFz5Q.js"
+  ],
+  "src/model/likes.js": [
+    "/assets/likes-CuQ4usZG.js"
+  ],
+  "src/model/lyrics.js": [
+    "/assets/coverPalette-CYURqYbr.js",
+    "/assets/coverPalette-BEtvnZVb.css"
+  ],
+  "src/model/maintenance.js": [],
+  "src/model/maintenanceSections.js": [],
+  "src/model/monitor.js": [
+    "/assets/monitor-C3OMahMD.js"
+  ],
+  "src/model/musicPolicy.js": [
+    "/assets/musicPolicy-DmXymZ8i.js"
+  ],
+  "src/model/musicVideo.js": [
+    "/assets/musicVideo-DVHGllda.js"
+  ],
+  "src/model/musicVideoSearch.js": [
+    "/assets/SearchView-DD2OM4Dm.js"
+  ],
+  "src/model/normalization.js": [
+    "/assets/player-C3KA_DJ_.js"
+  ],
+  "src/model/player.js": [
+    "/assets/player-C3KA_DJ_.js"
+  ],
+  "src/model/playerPrefs.js": [
+    "/assets/player-C3KA_DJ_.js"
+  ],
+  "src/model/playlistActions.js": [],
+  "src/model/podcasts.js": [
+    "/assets/podcasts-B0GzuQy8.js"
+  ],
+  "src/model/queuePause.js": [],
+  "src/model/replaceAudio.js": [
+    "/assets/trackActions-CDnmvTqv.js"
+  ],
+  "src/model/savedLinks.js": [
+    "/assets/savedLinks-12kotEuG.js"
+  ],
+  "src/model/search.js": [
+    "/assets/SearchView-DD2OM4Dm.js"
+  ],
+  "src/model/settings.js": [
+    "/assets/settings-CimGW7tN.js"
+  ],
+  "src/model/similar.js": [
+    "/assets/SimilarView-DVIIDt4E.js"
+  ],
+  "src/model/songDetails.js": [
+    "/assets/trackActions-CDnmvTqv.js"
+  ],
+  "src/model/songPlay.js": [
+    "/assets/songPlay-ghCMXfst.js"
+  ],
+  "src/model/stillMissing.js": [
+    "/assets/QueueView-BeJPjV_w.js"
+  ],
+  "src/model/stream.js": [
+    "/assets/songPlay-ghCMXfst.js"
+  ],
+  "src/model/streamResolve.js": [
+    "/assets/player-C3KA_DJ_.js"
+  ],
+  "src/model/sync.js": [],
+  "src/model/theme.js": [
+    "/assets/account-BmApKSoj.js"
+  ],
+  "src/model/topSongs.js": [
+    "/assets/TopSongsView-XIx3Tp4k.js"
+  ],
+  "src/model/trackActions.js": [
+    "/assets/trackActions-CDnmvTqv.js"
+  ],
+  "src/model/trackDrag.js": [],
+  "src/model/trackOrigin.js": [
+    "/assets/trackActions-CDnmvTqv.js"
+  ],
+  "src/model/ui.js": [
+    "/assets/src-B2SOQo_r.js",
+    "/assets/src-CEcO8Bpe.css",
+    "/assets/sora-latin-ext-wght-normal-CawQDOvP.woff2",
+    "/assets/sora-latin-wght-normal-DdqRvwsR.woff2",
+    "/assets/dm-sans-latin-ext-wght-normal-BOFOeGcA.woff2",
+    "/assets/dm-sans-latin-wght-normal-Xz1IZZA0.woff2"
+  ],
+  "src/model/updateCheck.js": [],
+  "src/model/upgrade.js": [
+    "/assets/UpgradeSection-BMWvY1D7.js"
+  ],
+  "src/model/url.js": [
+    "/assets/url-B-FZjL8u.js"
+  ],
+  "src/model/videoLibrary.js": [
+    "/assets/videoLibrary-BWakz69e.js"
+  ],
+  "src/model/videoSongMenu.js": [
+    "/assets/VideoLibrary-BHPqq3Ih.js"
+  ],
+  "src/model/visibility.js": [
+    "/assets/visibility-Csma2uOY.js"
+  ],
+  "src/model/waiting.js": [
+    "/assets/waiting-Dj0tXh2f.js"
+  ],
+  "src/model/whatsNew.js": [],
+  "src/pwa/audio-lock.ts": [],
+  "src/pwa/index.ts": [],
+  "src/pwa/ios.ts": [],
+  "src/pwa/media-session.ts": [],
+  "src/router/index.js": [],
+  "src/styles/pwa.css": [],
+  "src/views/AlbumView.vue": [
+    "/assets/AlbumView-BqdBwb3R.js"
+  ],
+  "src/views/ArtistView.vue": [
+    "/assets/ArtistView-DJ7JhC7D.js"
+  ],
+  "src/views/ChartsView.vue": [
+    "/assets/ChartsView-CZ4TZ7cW.js"
+  ],
+  "src/views/DiscoverHubView.vue": [
+    "/assets/DiscoverHubView-NEsQ4om3.js"
+  ],
+  "src/views/DiscoverView.vue": [
+    "/assets/DiscoverHubView-NEsQ4om3.js"
+  ],
+  "src/views/FinderBrowseView.vue": [
+    "/assets/FinderBrowseView-BoyM3Cf7.js"
+  ],
+  "src/views/HomeView.vue": [],
+  "src/views/LibraryView.vue": [
+    "/assets/LibraryView-DLX-5fwR.js"
+  ],
+  "src/views/LinkView.vue": [
+    "/assets/LinkView-CmCmuel_.js"
+  ],
+  "src/views/MaintenanceView.vue": [
+    "/assets/MaintenanceView-Dvse6aBQ.js"
+  ],
+  "src/views/MonitorView.vue": [
+    "/assets/MonitorView-BdnJNixa.js",
+    "/assets/MonitorView-B2burvyG.css"
+  ],
+  "src/views/MonitorView.vue?vue&type=style&index=0&scoped=9fd2da3d&lang.css": [
+    "/assets/MonitorView-BdnJNixa.js",
+    "/assets/MonitorView-B2burvyG.css"
+  ],
+  "src/views/PlaylistView.vue": [
+    "/assets/PlaylistView-D-kM6Oah.js"
+  ],
+  "src/views/PodcastShowView.vue": [
+    "/assets/PodcastShowView-BByKP9Mk.js"
+  ],
+  "src/views/PodcastsView.vue": [
+    "/assets/PodcastsView-Ck4USTiA.js"
+  ],
+  "src/views/QueueView.vue": [
+    "/assets/QueueView-BeJPjV_w.js"
+  ],
+  "src/views/SearchView.vue": [
+    "/assets/SearchView-DD2OM4Dm.js"
+  ],
+  "src/views/SettingsView.vue": [
+    "/assets/SettingsView-CT79-i16.js"
+  ],
+  "src/views/SettingsView.vue?raw": [
+    "/assets/SettingsView-B0SFQzlx.js"
+  ],
+  "src/views/SimilarView.vue": [
+    "/assets/SimilarView-DVIIDt4E.js"
+  ],
+  "src/views/StatsView.vue": [
+    "/assets/StatsView-DWzSKSHl.js"
+  ],
+  "src/views/StorageView.vue": [
+    "/assets/StorageView-CZx-YGey.js"
+  ],
+  "src/views/TopSongsView.vue": [
+    "/assets/TopSongsView-XIx3Tp4k.js"
+  ],
+  "src/views/TrashView.vue": [
+    "/assets/TrashView-_Z_avSGJ.js"
+  ],
+  "src/views/WatchView.vue": [
+    "/assets/WatchView-C-2zoY06.js"
+  ],
+  "src/views/YearRecapView.vue": [
+    "/assets/YearRecapView-D8zlfjYp.js"
+  ]
+}

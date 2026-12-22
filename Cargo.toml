@@ -1,0 +1,86 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/downtify-core",
+    "crates/downtify-db",
+    "crates/downtify-server",
+    "crates/downtify-cli",
+]
+
+[workspace.package]
+version = "3.16.1"
+edition = "2024"
+license = "AGPL-3.0"
+authors = ["Downtify contributors"]
+repository = "https://github.com/henriquesebastiao/downtify"
+rust-version = "1.89"
+
+[workspace.dependencies]
+# Async runtime + web
+tokio = { version = "1", features = ["full"] }
+axum = { version = "0.8", features = ["ws", "macros"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = [
+    "cors",
+    "compression-gzip",
+    "fs",
+    "trace",
+    "set-header",
+] }
+
+# Serialization + config
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# CLI + errors + logging
+clap = { version = "4", features = ["derive", "env"] }
+anyhow = "1"
+thiserror = "2"
+regex = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+# Env / hashing / streaming / mime
+dotenvy = "0.15"
+blake2 = "0.10"
+mime_guess = "2"
+# UTC ISO-8601 text timestamps, the timestamp shape every store persists.
+chrono = { version = "0.4", features = ["serde"] }
+# Password hashing (scrypt at the OWASP parameters), token hashing (SHA-256),
+# constant-time comparison and the reversible Subsonic seal.
+scrypt = { version = "0.11", default-features = false }
+sha2 = "0.10"
+hmac = "0.12"
+md-5 = "0.10"
+subtle = "2"
+rand = "0.8"
+base64 = "0.22"
+tokio-util = { version = "0.7", features = ["io"] }
+tokio-stream = "0.1"
+# Splitting the WebSocket into sink + stream (`/api/ws`).
+futures-util = "0.3"
+# STORED-only ZIP writing (audio never compresses): no codec features needed.
+zip = { version = "9", default-features = false }
+# Audio tag reading for /tracks, /cover and /lyrics.
+lofty = "0.22"
+
+# Persistence: embedded SQLite by default, PostgreSQL optional behind the same
+# presence-based runtime switch (DATA-00-1). One placeholder syntax is kept by
+# the dialect layer, so store code never branches on the backend.
+sqlx = { version = "0.8", default-features = false, features = [
+    "runtime-tokio",
+    "sqlite",
+    "postgres",
+    "tls-native-tls",
+    "chrono",
+] }
+
+# Internal crates
+downtify-core = { path = "crates/downtify-core" }
+downtify-db = { path = "crates/downtify-db" }
+downtify-server = { path = "crates/downtify-server" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

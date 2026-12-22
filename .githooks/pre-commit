@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+#
+# Pre-commit gate. Installed into .git/hooks/pre-commit by
+# scripts/install-hooks.sh (run automatically on `npm install` via the root
+# `prepare` script). It runs the one canonical gate so a commit can only land
+# when the deterministic checks, lint, types, tests and the SSG/PWA build are
+# all green.
+set -euo pipefail
+
+# Resolve the repo root through git so the hook works whether it runs from
+# .githooks/ (the source) or .git/hooks/ (where install-hooks.sh copies it).
+ROOT="$(git rev-parse --show-toplevel 2>/dev/null)"
+if [ -z "$ROOT" ]; then
+  ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+fi
+
+echo "pre-commit: running the downtify-rust quality gate…"
+exec bash "$ROOT/scripts/check.sh"

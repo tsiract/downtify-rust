@@ -1,0 +1,44 @@
+{
+  "name": "downtify-web",
+  "version": "3.16.1",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite-ssg build",
+    "preview": "vite preview",
+    "typecheck": "vue-tsc --noEmit",
+    "format": "prettier --write --ignore-path ../.prettierignore \"src/**/*.{js,ts,vue,css}\"",
+    "format:check": "prettier --check --ignore-path ../.prettierignore \"src/**/*.{js,ts,vue,css}\"",
+    "lint": "npm run format:check && npm run typecheck",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@fontsource-variable/dm-sans": "^5.3.1",
+    "@fontsource-variable/sora": "^5.3.1",
+    "@tanstack/vue-virtual": "^3.14.2",
+    "@vueuse/core": "^15.1.0",
+    "axios": "^1.22.0",
+    "uqr": "^0.1.3",
+    "uuid": "^14.0.3",
+    "vue": "^3.5.47",
+    "vue-router": "^5.7.2",
+    "workbox-window": "^7.4.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/node": "^26.6.12",
+    "@vitejs/plugin-vue": "^6.1.1",
+    "esbuild": "^0.28.2",
+    "prettier": "^3.10.3",
+    "tailwindcss": "^4.3.3",
+    "typescript": "^6.0.3",
+    "vite": "^8.4.4",
+    "vite-plugin-pwa": "^2.0.0",
+    "vite-ssg": "^29.1.0",
+    "vitest": "^5.1.2",
+    "vue-tsc": "^3.4.4"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true
+  }
+}

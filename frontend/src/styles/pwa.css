@@ -1,0 +1,67 @@
+/*
+ * PWA shell — the small amount a self-hosted web app needs to feel native
+ * on an iPhone (or any touch device) once it is installed to the home
+ * screen. Added on top of the design tokens (styles/tokens.css) and the
+ * motion rules (styles/motion.css); imported by src/main.ts after
+ * index.css, so it can lean on their layers.
+ *
+ * Nothing here changes the look in a desktop browser: every safe-area
+ * inset is 0 outside an installed iOS app, and the zoom / overscroll
+ * rules only bite on touch.
+ */
+
+@layer base {
+  html,
+  body {
+    /* No rubber-band past the ends of the page: the app's own scrollers
+       move, the document doesn't, so the chrome stays put like a native
+       app. */
+    overscroll-behavior: none;
+  }
+
+  html {
+    /* iOS inflates type on rotation and on a double tap; never. */
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
+  }
+
+  body {
+    /* Momentum scrolling inside the app's own scrollers. */
+    -webkit-overflow-scrolling: touch;
+    /* No grey flash box over a tapped control. */
+    -webkit-tap-highlight-color: transparent;
+    /* The chrome is not text: a long press mustn't select a label, a bar
+       or a nav item. Fields and editable text opt back in below. */
+    -webkit-user-select: none;
+    user-select: none;
+  }
+
+  /* Anything the user types into keeps the normal selection behaviour. */
+  input,
+  textarea,
+  [contenteditable='true'],
+  [contenteditable='plaintext-only'] {
+    -webkit-user-select: text;
+    user-select: text;
+  }
+
+  /* A tap acts at once (no 300 ms wait) and a double tap doesn't zoom.
+     Panning and single-finger scrubbing are left to the app - two-finger
+     pinch is blocked by the gesture guards (src/pwa/ios.ts). */
+  * {
+    touch-action: manipulation;
+  }
+}
+
+/* Notch, rounded corners, home indicator: the app draws around them. Each
+   env() is 0 in a plain browser, so these rules are inert there. */
+@layer base {
+  /* The top bar sits under the translucent status bar and blurs what
+     scrolls behind it. It takes the notch's height as padding, so its own
+     controls never hide under the clock (its background already covers
+     the padding). `-webkit-backdrop-filter` for Safari. */
+  .pwa-topbar {
+    padding-top: env(safe-area-inset-top);
+    -webkit-backdrop-filter: blur(24px);
+  }
+}

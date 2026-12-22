@@ -1,0 +1,106 @@
+//! The HTTP error type and how it becomes a response.
+//!
+//! Mirrors the shapes the FastAPI app returns: a JSON `{"detail": ...}` body
+//! for most failures, a `401` that always carries
+//! `WWW-Authenticate: Bearer realm="Downtify"`, and the Trash hand-off's `409`
+//! `{"code": "trash_confirmation_required"}` (see
+//! `api-contracts/01-system-health-and-conventions.md` §"Denial behaviour").
+
+use axum::Json;
+use axum::http::header::WWW_AUTHENTICATE;
+use axum::http::{HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use downtify_core::scopes::AUTH_REALM;
+use serde_json::json;
+
+/// Every failure a handler can report.
+#[derive(Debug)]
+pub enum ApiError {
+    /// `400` — the request was understood but is not acceptable.
+    BadRequest(String),
+    /// `401` — no principal, or a revoked device token.
+    Unauthorized(String),
+    /// `403` — a held scope below the one the route needs.
+    Forbidden(String),
+    /// `404` — the file or ticket does not exist.
+    NotFound(String),
+    /// `409` — a conflict, optionally with a machine-readable `code`.
+    Conflict {
+        /// The human-readable message (`detail`).
+        detail: String,
+        /// The machine-readable code the client branches on, if any.
+        code: Option<&'static str>,
+    },
+    /// `413` — a selection bigger than the documented cap.
+    PayloadTooLarge(String),
+    /// `500` — an unexpected failure.
+    Internal(String),
+}
+
+impl ApiError {
+    /// A `409` with the Trash hand-off code (`trash_confirmation_required`).
+    pub fn trash_confirmation_required() -> Self {
+        ApiError::Conflict {
+            detail: "Trash is enabled: delete through the Trash view".into(),
+            code: Some("trash_confirmation_required"),
+        }
+    }
+}
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ApiError::BadRequest(m)
+            | ApiError::Unauthorized(m)
+            | ApiError::Forbidden(m)
+            | ApiError::NotFound(m)
+            | ApiError::Internal(m)
+            | ApiError::PayloadTooLarge(m) => f.write_str(m),
+            ApiError::Conflict { detail, .. } => f.write_str(detail),
+        }
+    }
+}
+
+impl std::error::Error for ApiError {}
+
+impl From<std::io::Error> for ApiError {
+    fn from(err: std::io::Error) -> Self {
+        ApiError::Internal(err.to_string())
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let (status, body) = match self {
+            ApiError::BadRequest(m) => (StatusCode::BAD_REQUEST, json!({ "detail": m })),
+            ApiError::Unauthorized(m) => (StatusCode::UNAUTHORIZED, json!({ "detail": m })),
+            ApiError::Forbidden(m) => (StatusCode::FORBIDDEN, json!({ "detail": m })),
+            ApiError::NotFound(m) => (StatusCode::NOT_FOUND, json!({ "detail": m })),
+            ApiError::Conflict { detail, code } => (
+                StatusCode::CONFLICT,
+                match code {
+                    Some(code) => json!({ "detail": detail, "code": code }),
+                    None => json!({ "detail": detail }),
+                },
+            ),
+            ApiError::PayloadTooLarge(m) => (StatusCode::PAYLOAD_TOO_LARGE, json!({ "detail": m })),
+            ApiError::Internal(m) => {
+                tracing::error!("internal error: {m}");
+                (StatusCode::INTERNAL_SERVER_ERROR, json!({ "detail": m }))
+            }
+        };
+
+        let mut response = (status, Json(body)).into_response();
+        if status == StatusCode::UNAUTHORIZED {
+            // A rebuild MUST send the realm on every 401 so a client knows to
+            // sign in (api-contracts/01 §"Denial behaviour").
+            let value = HeaderValue::from_str(&format!("Bearer realm=\"{AUTH_REALM}\""))
+                .expect("realm header is valid");
+            response.headers_mut().insert(WWW_AUTHENTICATE, value);
+        }
+        response
+    }
+}
+
+/// The handler result type used across the file and system routes.
+pub type ApiResult<T> = std::result::Result<T, ApiError>;
