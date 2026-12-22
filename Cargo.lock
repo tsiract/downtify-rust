@@ -533,7 +533,6 @@ dependencies = [
  "dotenvy",
  "mime_guess",
  "regex",
- "serde",
  "serde_json",
  "thiserror",
  "tracing",
@@ -592,6 +591,7 @@ dependencies = [
 name = "downtify-sources"
 version = "3.16.1"
 dependencies = [
+ "downtify-core",
  "percent-encoding",
  "regex",
  "reqwest",

@@ -11,6 +11,7 @@
 
 pub mod env;
 pub mod error;
+pub mod naming;
 pub mod paths;
 pub mod scopes;
 pub mod settings;

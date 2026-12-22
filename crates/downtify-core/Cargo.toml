@@ -13,6 +13,5 @@ thiserror.workspace = true
 mime_guess.workspace = true
 regex.workspace = true
 dotenvy.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true

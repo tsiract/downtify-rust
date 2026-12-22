@@ -9,6 +9,7 @@ repository.workspace = true
 description = "Downtify source resolution: link metadata, audio matching and the alternative providers (RES-01, RES-09, RES-17)."
 
 [dependencies]
+downtify-core.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -16,6 +17,7 @@ thiserror.workspace = true
 tracing.workspace = true
 reqwest.workspace = true
 percent-encoding.workspace = true
+tokio = { workspace = true, features = ["time"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

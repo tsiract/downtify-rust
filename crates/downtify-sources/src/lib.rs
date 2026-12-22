@@ -18,6 +18,8 @@ pub mod error;
 pub mod http;
 pub mod matching;
 pub mod quality_ladder;
+pub mod song;
 pub mod soundcloud;
+pub mod spotify;
 pub mod urls;
 pub mod ytmusic;

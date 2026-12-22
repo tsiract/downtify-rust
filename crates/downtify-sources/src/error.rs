@@ -36,6 +36,13 @@ pub enum SourceError {
     #[error("{provider} is not configured")]
     NotConfigured { provider: &'static str },
 
+    /// Spotify's embed page says "not found" for a playlist: it is private or
+    /// deleted (indistinguishable signed out).
+    #[error(
+        "Spotify does not show playlist {playlist_id} to anyone signed out: it is private, or it was deleted."
+    )]
+    PlaylistNotPublic { playlist_id: String },
+
     /// A provider refused the request in a way the caller must surface as-is.
     #[error("{0}")]
     Message(String),
