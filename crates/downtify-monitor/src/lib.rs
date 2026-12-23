@@ -22,7 +22,10 @@
 //!   once its file is gone, and the held sweep that waits for an admin when a
 //!   folder looks away rather than deleted (`FAIL-209`, `FAIL-210`, `OPS-09`);
 //! * [`store`] — the `monitor` database: the watches themselves, what each has
-//!   downloaded and which releases an artist watch has already dealt with.
+//!   downloaded and which releases an artist watch has already dealt with;
+//! * [`wanted`] — the "Wanted" list: what the artist watches still miss, across
+//!   artists, behind "check all" / "download missing" (`API-13-27`,
+//!   `RG-STEP-08`).
 //!
 //! The crate depends on `downtify-core`, `downtify-db`, `downtify-sources`
 //! (the link classifiers a watch's source is read off), `downtify-download` and
@@ -39,6 +42,7 @@ pub mod reconcile_log;
 pub mod release_files;
 pub mod retry_backoff;
 pub mod store;
+pub mod wanted;
 pub mod watch;
 pub mod watch_history;
 pub mod watch_progress;
@@ -58,6 +62,7 @@ pub use reconcile_log::{ReconcileLog, ReconcileStatus};
 pub use release_files::matches_release;
 pub use retry_backoff::{MAX_WAIT, MIN_WAIT, WAIT_SHARE};
 pub use store::{HeldTrack, MissingFile, MonitorStore, WatchUpdate};
+pub use wanted::{artist_releases, artist_watches, wanted_view};
 pub use watch::{
     KIND_ARTIST, KIND_PLAYLIST, KIND_PODCAST, MONITOR_LOOP_INTERVAL, MonitoredPlaylist,
     RECONCILE_LOOP_INTERVAL, SOURCE_DEEZER, SOURCE_LISTENBRAINZ, SOURCE_MUSICBRAINZ,
