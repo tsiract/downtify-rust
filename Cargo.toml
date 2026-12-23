@@ -88,7 +88,6 @@ percent-encoding = "2"
 # Internal crates
 downtify-core = { path = "crates/downtify-core" }
 downtify-db = { path = "crates/downtify-db" }
-downtify-sources = { path = "crates/downtify-sources" }
 downtify-server = { path = "crates/downtify-server" }
 
 [profile.release]
