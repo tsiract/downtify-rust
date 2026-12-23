@@ -9,6 +9,7 @@
 pub mod accounts;
 pub mod auth;
 pub mod files;
+pub mod monitor;
 pub mod stream;
 pub mod system;
 pub mod ws;

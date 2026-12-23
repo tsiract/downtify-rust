@@ -9,6 +9,7 @@ use downtify_core::env::Paths;
 use downtify_core::settings::Settings;
 use downtify_db::Db;
 use downtify_db::store::Stores;
+use downtify_monitor::{ArtistCatalogue, MonitorStore, ReconcileLog};
 
 use crate::identity::ServerIdentity;
 use crate::media::archive::ArchiveStore;
@@ -58,6 +59,12 @@ pub struct AppState {
     pub transcoder: Option<Arc<Transcoder>>,
     /// Every store over the persistence handle.
     pub stores: Stores,
+    /// The playlist monitor's watches and download records (`RG-STEP-08`).
+    pub monitor: Arc<MonitorStore>,
+    /// What each artist watch has released, from its last check.
+    pub catalogue: Arc<ArtistCatalogue>,
+    /// What the hourly reconcile sweep forgot lately, and a sweep it held back.
+    pub reconcile_log: Arc<ReconcileLog>,
     /// Whether `DOWNTIFY_DISABLE_AUTH` turned sign-in off.
     pub auth_disabled: bool,
     /// Signs (and verifies) URLs a player can fetch without a header.
@@ -105,7 +112,10 @@ impl AppState {
             archive: Arc::new(Mutex::new(ArchiveStore::new())),
             stream_cache: Some(Arc::new(crate::stream::stream_cache_from_env(&data_dir))),
             transcoder: Some(Arc::new(crate::transcode::transcoder_from_env(&data_dir))),
-            stores: Stores::new(db),
+            stores: Stores::new(db.clone()),
+            monitor: Arc::new(MonitorStore::new(db.clone())),
+            catalogue: Arc::new(ArtistCatalogue::new(db.clone())),
+            reconcile_log: Arc::new(ReconcileLog::new()),
             auth_disabled: crate::auth::auth_disabled_from_env(),
             signer: Arc::new(UrlSigner::new(&data_dir.join(".auth_secret"))),
             tickets: Arc::new(TicketStore::new()),

@@ -67,6 +67,12 @@ pub async fn serve(cli_port: Option<u16>, cli_host: Option<String>) -> anyhow::R
     if let Err(err) = state.stores.ensure_schemas().await {
         tracing::warn!(error = %err, "could not create the file-backend schemas");
     }
+    if let Err(err) = state.monitor.ensure_schema().await {
+        tracing::warn!(error = %err, "could not create the monitor schema");
+    }
+    if let Err(err) = state.catalogue.ensure_schema().await {
+        tracing::warn!(error = %err, "could not create the artist catalogue schema");
+    }
     let backend = state.db.backend().as_str();
     let app = build_router(state);
 
@@ -149,6 +155,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(routes::system::router())
         .merge(routes::auth::router())
         .merge(routes::accounts::router())
+        .merge(routes::monitor::router())
         .merge(routes::files::router())
         .merge(routes::stream::router())
         .merge(routes::ws::router())

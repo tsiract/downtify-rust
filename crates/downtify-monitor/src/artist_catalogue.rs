@@ -138,7 +138,7 @@ pub struct CatalogueTrack {
 /// The Monitor's "what do I have" is the library: whether a file holds a track
 /// (by artist, title and length) and whether a file the watch recorded is still
 /// listed. The serving layer implements this over its library snapshot.
-pub trait LibrarySongs {
+pub trait LibrarySongs: Send + Sync {
     /// The stored file holding *track*, or `None`.
     fn find(&self, track: &CatalogueTrack) -> Option<String>;
     /// Whether the library still lists *filename*.

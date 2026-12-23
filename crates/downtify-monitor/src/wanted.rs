@@ -116,7 +116,7 @@ pub async fn wanted_view(
     watches: &[MonitoredPlaylist],
     settings: &Value,
     songs: Option<&dyn LibrarySongs>,
-    checking: &dyn Fn(i64) -> bool,
+    checking: &(dyn Fn(i64) -> bool + Send + Sync),
 ) -> DbResult<Value> {
     let mut artists: Vec<Value> = Vec::new();
     for watch in watches {

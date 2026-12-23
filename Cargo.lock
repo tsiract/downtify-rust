@@ -622,6 +622,7 @@ dependencies = [
  "clap",
  "downtify-core",
  "downtify-db",
+ "downtify-monitor",
  "futures-util",
  "hmac",
  "lofty",
