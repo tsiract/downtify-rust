@@ -11,7 +11,9 @@
 //!   than deleted (`FAIL-209`, `FAIL-210`, `OPS-09`);
 //! * [`watch`] — the watch model (`to_dict()` drops the private
 //!   `baseline_pending`), its kind/source and the due-time scheduling that snaps
-//!   whole-day intervals to `DOWNTIFY_MONITOR_SYNC_TIME` (`RULE-24`, `OPS-08`).
+//!   whole-day intervals to `DOWNTIFY_MONITOR_SYNC_TIME` (`RULE-24`, `OPS-08`);
+//! * [`store`] — the `monitor` database: the watches themselves, what each has
+//!   downloaded and which releases an artist watch has already dealt with.
 //!
 //! The crate depends on `downtify-core`, `downtify-db`, `downtify-sources`
 //! (the link classifiers a watch's source is read off), `downtify-download` and
@@ -19,10 +21,12 @@
 
 pub mod reconcile_log;
 pub mod retry_backoff;
+pub mod store;
 pub mod watch;
 
 pub use reconcile_log::{ReconcileLog, ReconcileStatus};
 pub use retry_backoff::{MAX_WAIT, MIN_WAIT, WAIT_SHARE};
+pub use store::{MonitorStore, WatchUpdate};
 pub use watch::{
     KIND_ARTIST, KIND_PLAYLIST, KIND_PODCAST, MONITOR_LOOP_INTERVAL, MonitoredPlaylist,
     RECONCILE_LOOP_INTERVAL, SOURCE_DEEZER, SOURCE_LISTENBRAINZ, SOURCE_MUSICBRAINZ,

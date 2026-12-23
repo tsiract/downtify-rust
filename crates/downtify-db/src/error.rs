@@ -30,6 +30,10 @@ pub enum DbError {
     /// A migration registered a duplicate version.
     #[error("duplicate migration version {0}")]
     DuplicateMigration(i64),
+
+    /// The layer itself noticed a broken invariant, not the driver.
+    #[error("{0}")]
+    Message(String),
 }
 
 impl DbError {
@@ -39,6 +43,11 @@ impl DbError {
             path: path.into(),
             source,
         }
+    }
+
+    /// A free-form error message (a broken invariant a store noticed itself).
+    pub fn message(message: impl Into<String>) -> Self {
+        DbError::Message(message.into())
     }
 }
 
