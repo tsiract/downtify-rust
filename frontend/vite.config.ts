@@ -118,7 +118,19 @@ export default defineConfig({
     }),
   ],
   define: {
-    'process.env': {},
+    // src/config.ts reads the build-time location overrides from
+    // `process.env.*`. In the browser `process` doesn't exist, so it is
+    // replaced with an object holding the values that were actually set
+    // (empty strings fall back to `window.location` at runtime). An empty
+    // object here would blank every override and make them dead config.
+    'process.env': JSON.stringify({
+      PROTOCOL: process.env.PROTOCOL ?? '',
+      WS_PROTOCOL: process.env.WS_PROTOCOL ?? '',
+      BACKEND: process.env.BACKEND ?? '',
+      PORT: process.env.PORT ?? '',
+      WS_PORT: process.env.WS_PORT ?? '',
+      BASEURL: process.env.BASEURL ?? '',
+    }),
   },
   build: {
     rollupOptions: {

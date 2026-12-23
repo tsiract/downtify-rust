@@ -26,12 +26,12 @@
 | TA-810 | Non-claim — no state-machine formalization is asserted | proposed |
 | TA-811 | Non-claim — this design is not approved | proposed |
 | TA-812 | SSG present: `vite-ssg` prerenders the shell route only | observed (rebuild) |
-| TA-813 | Shared JSON config generated for both sides; Vue consumes it at build time only | observed (rebuild) |
-| TA-814 | View Transition API is not used anywhere in the frontend | observed (rebuild) |
-| TA-815 | Zoom suppression split over viewport meta + iOS guards; the prerender strips the meta directives | observed (rebuild, defect) |
+| TA-813 | Shared JSON config generated for both sides; Vue now hydrates it at run time | observed (rebuild, resolved) |
+| TA-814 | View Transition API now wired for the shell (route-keyed, reduced-motion aware) | observed (rebuild, resolved) |
+| TA-815 | Zoom suppression: full viewport preserved through SSG + coarse-pointer 16px guard | observed (rebuild, resolved) |
 | TA-816 | Player: one shared audio element + gesture unlock + Media Session re-assert + one-ahead prefetch | observed (rebuild) |
 | TA-817 | Service worker caches images only; audio/streaming stays Range-safe | observed (rebuild) |
-| TA-818 | Optimisation posture: long-cached vendor/i18n chunks; two config defects + a build warning | observed (rebuild) |
+| TA-818 | Optimisation posture: long-cached vendor/i18n chunks; config defects fixed | observed (rebuild, resolved) |
 
 ## Scope
 
@@ -135,34 +135,53 @@ an ordinary SPA. Evidence: `frontend/package.json:5-13`,
 `frontend/src/main.ts:19-29`, `frontend/dist/index.html:58`,
 `frontend/vite.config.ts:89-93` (observed).
 
-**TA-813 — The shared config reaches Rust and Vue, but Vue only at build time.**
-One generator projects `config/downtify.config.json` into
+**TA-813 — The shared config reaches both Rust and Vue; Vue hydrates it at run
+time.** One generator projects `config/downtify.config.json` into
 `frontend/src/generated/app-config.ts` and
 `crates/downtify-core/src/generated/config.rs`, and a check script fails on a
-stale artifact. Rust reads the generated **Rust constants** at compile time. The
-Vue app imports the generated **TS module only from `vite.config.ts`** (web-app
-manifest fields, dev-server proxy) — **no module under `frontend/src` imports
-it**. The goal's second half ("VueJS shall hydrate that config" at run time) is
-therefore **not** met. Evidence: `scripts/gen-config.mjs:1-23`,
-`scripts/check.sh:34`, `frontend/vite.config.ts:8,14`,
-`frontend/src/generated/app-config.ts`; no other importer found under
-`frontend/src` (observed).
+stale artifact. Rust reads the generated **Rust constants** at compile time. On
+the Vue side the generated **TS module is now imported at run time**:
+`frontend/src/config.ts` imports `appConfig` and exposes `API_PREFIX`/`WS_PATH`
+from it, and `frontend/src/model/api.js`'s `socketURL()` consumes the hydrated
+`config.WS_PATH`. `vite.config.ts` still reads the same module for the web-app
+manifest and dev-server proxy. The goal's second half ("VueJS shall hydrate that
+config" at run time) is therefore **met**. The remaining Rust-side alignment
+(server honouring the same shared values) is sequenced as **`RG-STEP-11`** in
+`rebuild-guide/02-build-order.md`. Evidence: `scripts/gen-config.mjs:1-23`,
+`scripts/check.sh:34`, `frontend/src/config.ts:31-44`,
+`frontend/src/model/api.js` (`socketURL`), `frontend/vite.config.ts:8,14`,
+`frontend/src/generated/app-config.ts` (observed; resolved).
 
-**TA-814 — The View Transition API is not used.** No `startViewTransition`,
-`@view-transition` or `::view-transition` appears anywhere under `frontend/src`;
-route changes use a Vue `<Transition>` keyed on the route's `viewKey` instead
-(see `web-frontend/01-application-shell.md`, `UIC-109`). A PWA-grade
-route/cross-document View Transition is therefore **absent**. Evidence:
-`frontend/src/**` (no matches) (observed; absence).
+**TA-814 — The View Transition API is now used for the shell.** A new
+`frontend/src/router/viewTransition.js` wires `document.startViewTransition`
+around route changes: `installViewTransitions(router)` (called from `main.ts`
+after hydration) registers a `router.beforeResolve` guard that starts a
+transition **only when the route's `viewKey` changes**, sets
+`document.documentElement.dataset.viewTransition = 'on'`, and resolves on
+`nextTick()`. It honours `prefers-reduced-motion` (skips entirely) and no-ops
+where `document.startViewTransition` is unsupported. `frontend/src/styles/motion.css`
+adds the cross-fade keyframes and neutralises the JS `page-*` transition while the
+native one runs (via `html[data-view-transition='on']`). The Vue `<Transition>`
+keyed on `viewKey` remains the fallback. The PWA-grade route/cross-document View
+Transition is therefore **present**. Evidence:
+`frontend/src/router/viewTransition.js`, `frontend/src/main.ts:29-41`,
+`frontend/src/styles/motion.css` (view-transitions section) (observed; resolved).
 
-**TA-815 — Zoom suppression is split, and the prerendered shell loses it.** The
-source document requests `viewport-fit=cover, maximum-scale=1, user-scalable=no`
-and the PWA layer additionally blocks iOS `gesture*` events and multi-touch
-pinches. However, the **prerendered `dist/index.html` ships only
-`width=device-width, initial-scale=1`** — the SSG head manager's default viewport
-overrides the template — so the input-autozoom guard is lost on the served
-shell. Recorded as the defect **DEV-13**. Evidence: `frontend/index.html:12-15`,
-`frontend/dist/index.html:15`, `frontend/src/pwa/ios.ts:10-41` (observed).
+**TA-815 — Zoom suppression is intact end-to-end.** The source document requests
+`viewport-fit=cover, maximum-scale=1, user-scalable=no`, and the PWA layer
+additionally blocks iOS `gesture*` events and multi-touch pinches. The SSG path
+now **preserves the full viewport**: the app mounts with `ViteSSG(..., { useHead:
+false })`, so vite-ssg installs no head manager and the prerendered
+`dist/index.html` emits `index.html`'s head verbatim —
+`frontend/dist/index.html:10` carries `content="width=device-width,
+initial-scale=1, viewport-fit=cover, maximum-scale=1, user-scalable=no"`. A
+second, independent guard in `frontend/src/styles/pwa.css` gives every form field
+a 16px minimum under `@media (pointer: coarse)`, so a tapped input cannot
+auto-zoom even where a browser ignores the viewport directives. Recorded as the
+resolved defect **DEV-13**. Evidence: `frontend/index.html:12-15`,
+`frontend/dist/index.html:10`, `frontend/src/pwa/ios.ts:10-41`,
+`frontend/src/main.ts:29-41`, `frontend/src/styles/pwa.css:55-69` (observed;
+resolved).
 
 **TA-816 — The player is designed against the original's flakiness.** One shared
 `<audio>` element for the whole app; audio unlocked on the first user gesture
@@ -187,24 +206,28 @@ queue that holds an ephemeral stream URL. Evidence:
 **TA-818 — Optimisation posture and its choke points.** Framework code and the
 bundled fallback locale are split into long-cached chunks (`vendor`, `i18n`);
 other locales are per-locale lazy chunks; only the shell is prerendered; the
-router is in history mode. Two inefficiencies were found: the build blanks
-`process.env` (`define: { 'process.env': {} }`), which makes `config.ts`'s
-documented build-time overrides (`process.env.PROTOCOL`, `BACKEND`, `PORT`, …)
-dead; and `WS_PROTOCOL` is parsed with a precedence bug (`a || b ? x : y`) that
-forces `wss:` whenever the env var is truthy. Both are recorded as **DEV-14**.
-The `vite-ssg` "still running after 15 s — force exit" warning was also observed.
-Evidence: `frontend/vite.config.ts:120-138`, `frontend/src/config.ts:23-30`
-(observed).
+router is in history mode. Two inefficiencies were found and are now fixed.
+(1) The build used to blank `process.env` (`define: { 'process.env': {} }`),
+which made `config.ts`'s documented build-time overrides (`process.env.PROTOCOL`,
+`BACKEND`, `PORT`, …) dead; `define` now injects the actually-set values (empty
+otherwise), so the overrides are live. (2) `WS_PROTOCOL` was parsed with a
+precedence bug (`a || b ? x : y`) that forced `wss:` whenever the env var was
+truthy; it is now parenthesised —
+`process.env.WS_PROTOCOL || (locationIsHttps() ? 'wss:' : 'ws:')`. Both are
+recorded as the resolved **DEV-14**. The `vite-ssg` "still running after 15 s —
+force exit" warning was also observed and remains an **open** choke point (the
+build still succeeds). Evidence: `frontend/vite.config.ts` (`define`),
+`frontend/src/config.ts:31-44` (observed; resolved, one open warning).
 
 ### Feature-goal scorecard (observed)
 
 | # | Goal | Status |
 | --- | --- | --- |
-| 1 | SSG (+ hydration) | Partly — `vite-ssg` prerenders the shell only; `/` hydrates, deeper routes are SPA (`TA-812`) |
-| 2 | Centralised JSON config, both sides, Vue hydrates it | Partly — generated for both; Rust consumes it, Vue build-time only, no runtime hydration (`TA-813`) |
-| 3 | View Transition API (especially for the PWA) | Missing (`TA-814`) |
-| 4 | PWA disable zoom / no input autozoom | Partly, shell broken — gesture guards present but the prerender drops the viewport directives (`TA-815`, `DEV-13`) |
-| 5 | Vue optimisation / choke points | Good baseline; two config defects + a build warning (`TA-818`, `DEV-14`) |
+| 1 | SSG (+ hydration) | Met, shell-only by design — `vite-ssg` prerenders `/` (hydrated); deeper routes are SPA served by the SW `navigateFallback` (`TA-812`) |
+| 2 | Centralised JSON config, both sides, Vue hydrates it | Met — generated for both; Rust consumes it at compile time, Vue now hydrates it at run time (`TA-813`); Rust-server alignment pending as `RG-STEP-11` |
+| 3 | View Transition API (especially for the PWA) | Met — `startViewTransition` wired route-keyed, reduced-motion aware, with the `page` transition as fallback (`TA-814`) |
+| 4 | PWA disable zoom / no input autozoom | Met — full viewport preserved through SSG + coarse-pointer 16px field guard (`TA-815`, `DEV-13` resolved) |
+| 5 | Vue optimisation / choke points | Good; both config defects fixed (`TA-818`, `DEV-14` resolved); one open build-timing warning |
 | 6 | Reliable PWA music player | Strong — single audio element, gesture unlock, Media Session re-assert, prefetch, Range-safe SW, stream-safe persistence (`TA-816`, `TA-817`) |
 
 ## Compatibility & deviations
@@ -215,6 +238,11 @@ Evidence: `frontend/vite.config.ts:120-138`, `frontend/src/config.ts:23-30`
 - The implemented-frontend rows are **observations of the rebuild repository**,
   not of the original system and not of the proposed design; they exist so the
   team does not re-derive the current frontend's feature posture from source.
+- As of 2026-12-24 the frontend-side fixes recorded as `DEV-13` and `DEV-14` are
+  **resolved** and `TA-813`/`TA-814`/`TA-815`/`TA-818` were revised accordingly
+  (Vue hydrates the shared config, View Transitions are wired, the full viewport
+  is preserved, the config defects are gone). The Rust-server alignment with the
+  same shared config remains **open** and is sequenced as `RG-STEP-11`.
 - The optional Rust→WASM SPA does not relax any contract; the backend bundle
   serving (TA-608) and the `API-*` surface are unchanged whichever frontend is
   chosen.
@@ -236,7 +264,11 @@ Evidence: `frontend/vite.config.ts:120-138`, `frontend/src/config.ts:23-30`
 - **Q-8104.** Will the two implemented-frontend defects be fixed — the stripped
   viewport directives (`DEV-13`) and the dead build-time config overrides plus the
   `WS_PROTOCOL` precedence bug (`DEV-14`) — and will the shared config be hydrated
-  at run time (`TA-813`)? *open* — no team decision recorded.
+  at run time (`TA-813`)? **Resolved** on the Vue side (2026-12-24, rebuild):
+  `DEV-13` fixed and verified in the shipped `dist/index.html`; `DEV-14` fixed;
+  the generated TS config is now imported at run time (`TA-813`). *Still open:*
+  the **Rust-side** alignment with the same shared config, sequenced as
+  `RG-STEP-11` (`rebuild-guide/02-build-order.md`).
 
 ## Evidence index
 
@@ -248,8 +280,9 @@ Evidence: `frontend/vite.config.ts:120-138`, `frontend/src/config.ts:23-30`
 | `.ai-context/reconstruction/deployment-architecture.md` | 68-70, 88 |
 | `.ai-context/reconstruction/integration-contracts.md` | 311-315 |
 | `.ai-context/reconstruction/index.md` | 15-16, 77-78, 118 |
-| `~/Projects/downtify-rust/frontend` (implemented rebuild) | `package.json:5-13`, `src/main.ts:19-29`, `vite.config.ts:8,14,89-138`, `src/config.ts:23-30`, `src/generated/app-config.ts`, `src/model/player.js:120-180,482-562,838-855,946-1104`, `src/pwa/{index,ios,audio-lock,media-session}.ts`, `dist/index.html:15,58` |
+| `~/Projects/downtify-rust/frontend` (implemented rebuild) | `package.json:5-13`, `src/main.ts:19-41`, `vite.config.ts:8,14,89-138`, `src/config.ts:31-44`, `src/model/api.js` (`socketURL`), `src/router/viewTransition.js`, `src/styles/motion.css`, `src/styles/pwa.css:55-69`, `src/generated/app-config.ts`, `src/model/player.js:120-180,482-562,838-855,946-1104`, `src/pwa/{index,ios,audio-lock,media-session}.ts`, `dist/index.html:10,58` |
 
 Last verified: 2026-12-24 — implemented-frontend status (`TA-812`…`TA-818`) read
-from `~/Projects/downtify-rust/frontend`; proposed sections still trace to repo
+from `~/Projects/downtify-rust/frontend`, including the resolved `DEV-13`/`DEV-14`
+fixes and the new View Transitions wiring; proposed sections still trace to repo
 `/Users/daisoncarino/Projects/downtify` (2026-12-23).

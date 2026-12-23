@@ -51,6 +51,22 @@
   * {
     touch-action: manipulation;
   }
+
+  /* iOS zooms the whole page in when a field smaller than 16px takes
+     focus - the "it jumps the moment I tap the search box" behaviour.
+     The viewport's `user-scalable=no` (kept by main.ts's `useHead:false`)
+     isn't enough on its own, so every field is given a 16px minimum on a
+     touch device, whatever size its utility class asks for. `1em` is the
+     inherited size, so a field already at or above 16px keeps it. */
+  @media (pointer: coarse) {
+    input,
+    textarea,
+    select,
+    [contenteditable='true'],
+    [contenteditable='plaintext-only'] {
+      font-size: max(16px, 1em);
+    }
+  }
 }
 
 /* Notch, rounded corners, home indicator: the app draws around them. Each

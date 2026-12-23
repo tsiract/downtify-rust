@@ -427,6 +427,41 @@
   }
 }
 
+/* --------------------------------------------------- view transitions */
+
+/*
+ * Route changes animated by the browser's View Transitions API, where it
+ * has one (router/viewTransition.js sets `data-view-transition` on
+ * <html>). While that is on it REPLACES the JS `page` transition, so the
+ * two must not run together: the `page-*` classes are turned into no-ops
+ * here and the cross-fade below does the work instead. The new page rises
+ * a little as it fades in, matching what the JS transition did.
+ */
+html[data-view-transition='on'] :is(.page-enter-active, .page-leave-active) {
+  transition: none;
+}
+html[data-view-transition='on'] :is(.page-enter-from, .page-leave-to) {
+  opacity: 1;
+  transform: none;
+}
+html[data-view-transition='on']::view-transition-old(root) {
+  animation: view-transition-out var(--dur-instant) var(--ease-in-soft) both;
+}
+html[data-view-transition='on']::view-transition-new(root) {
+  animation: view-transition-in var(--dur-base) var(--ease-out-soft) both;
+}
+@keyframes view-transition-out {
+  to {
+    opacity: 0;
+  }
+}
+@keyframes view-transition-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+
 /* ------------------------------------------------------- reduced motion */
 
 /* The loops get still versions: a plain skeleton, a dimmed full bar. */

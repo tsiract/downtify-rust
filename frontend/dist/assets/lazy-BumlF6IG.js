@@ -1,1 +1,0 @@
-import{q as e}from"./vendor-6zIlMBaE.js";import{t}from"./UiPanelSkeleton-Cek9MinO.js";function n(n,r=t){return e({loader:n,loadingComponent:r,delay:0})}export{n as t};

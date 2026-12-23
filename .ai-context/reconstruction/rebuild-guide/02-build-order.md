@@ -15,7 +15,7 @@
 
 ## Scope
 
-- **In scope:** the ordered build sequence (`RG-STEP-01` … `RG-STEP-10`), the phase
+- **In scope:** the ordered build sequence (`RG-STEP-01` … `RG-STEP-11`), the phase
   grouping, and the per-step parity checkpoint.
 - **Out of scope:** the readiness gates (see `01-scope-and-readiness-gates.md`),
   the per-capability recipes (`03-per-capability-build-recipes.md`), the contract
@@ -40,9 +40,10 @@ serving/WS → monitor → subsonic → integrations.**
 | Automation | `RG-STEP-08` | Playlist monitor + never-give-up backoff |
 | Compatibility | `RG-STEP-09` | Subsonic bridge |
 | Completion | `RG-STEP-10` | Observability, operations, optional integrations |
+| Alignment | `RG-STEP-11` | Rust/server consumes the shared JSON config the frontend hydrates |
 
 Steps `RG-STEP-01` … `RG-STEP-06` are the core path to a usable product; `07` …
-`10` complete the behaviour. Evidence:
+`11` complete the behaviour. Evidence:
 `.ai-context/reconstruction/functional-capabilities.md:9-208`,
 `.ai-context/reconstruction/product-overview.md:36-58`.
 
@@ -60,6 +61,7 @@ Steps `RG-STEP-01` … `RG-STEP-06` are the core path to a usable product; `07` 
 | `RG-STEP-08` | Playlist monitor and backoff | `RG-STEP-07` | `failure-behavior.md` CAP-08, `operational-requirements.md` OPS-08/09 |
 | `RG-STEP-09` | Subsonic bridge | `RG-STEP-08` | `api-contracts/15-subsonic.md`, `known-deviations.md` DEV-02 |
 | `RG-STEP-10` | Observability, operations, integrations | `RG-STEP-09` | `operational-requirements.md`, `integration-contracts.md` |
+| `RG-STEP-11` | Rust/server alignment with the shared config | `RG-STEP-07` | `config/downtify.config.json`, `known-deviations.md` DEV-14, `target-architecture/08` TA-813 |
 
 ---
 
@@ -226,6 +228,37 @@ outbound calls honour the proxy policy. Evidence:
 `.ai-context/reconstruction/operational-requirements.md:11-27,101-124,184-189`,
 `.ai-context/reconstruction/integration-contracts.md:180-242,311-327`.
 
+---
+
+### `RG-STEP-11` — Rust/server alignment with the shared config
+
+**Build.** Make the Rust server consume the **generated shared config** —
+`crates/downtify-core/src/generated/config.rs`, projected from
+`config/downtify.config.json` by `scripts/gen-config.mjs` — instead of hand-coded
+literals, so the backend serves exactly the mount points and paths the Vue
+frontend **hydrates at run time**: the API prefix (`server.apiPrefix`, default
+`/api`), the single WebSocket path (`server.wsPath`, default `/api/ws`), and the
+app/version metadata (`app.version`). Keep the same `.env`-then-env precedence
+established in `RG-STEP-01`, so a value set in the environment still wins over
+the JSON default on **both** sides.
+
+**Parity checkpoint.** The generated Rust constants equal the JSON source — the
+`scripts/gen-config.mjs --check` gate passes; the server mounts the API under
+`server.apiPrefix` and the single WebSocket under `server.wsPath`, matching the
+prefix and path the frontend hydrates (`frontend/src/config.ts` →
+`frontend/src/model/api.js`'s `socketURL()`); `GET /api/health` reports
+`app.version`; editing `config/downtify.config.json` regenerates **both** the TS
+and the Rust module, with no hand-edited literal drifting from the JSON. Evidence:
+`scripts/gen-config.mjs:1-23`, `config/downtify.config.json`,
+`crates/downtify-core/src/generated/config.rs`, `frontend/src/config.ts:31-44`,
+`.ai-context/reconstruction/target-architecture/08-frontend-target-and-migration-path.md`
+(`TA-813`).
+
+**Status (2026-12-24).** **Open — Rust side.** The frontend half is complete
+(`TA-813`; `DEV-14` resolved on the Vue side). This step is the Rust work the
+maintainers asked to be recorded as `RG-STEP-{NN}`; it MUST NOT be started by
+editing `.rs` files from the frontend task — it is a discrete server task.
+
 ## Compatibility & deviations
 
 - **Order is semantic, not cosmetic.** The startup resumptions MUST run in order
@@ -234,7 +267,15 @@ outbound calls honour the proxy policy. Evidence:
   `.ai-context/reconstruction/deployment-architecture.md:157-197`.
 - **Steps 1–6 are the core path.** A rebuild MAY stop after `RG-STEP-06` for a
   usable downloader, but MUST NOT claim equivalence to the observed system without
-  `RG-STEP-07` … `RG-STEP-10`.
+  `RG-STEP-07` … `RG-STEP-11`.
+- **One config, both sides.** The shared JSON config is a **two-sided contract**:
+  `RG-STEP-11` requires the Rust server to read the generated constants, so a
+  single edit to `config/downtify.config.json` moves the API prefix, the WS path
+  and the version on the backend and (via the hydrated TS module, `TA-813`) on the
+  frontend together. The frontend half is done; the Rust half is `RG-STEP-11`
+  (**open**). Evidence:
+  `.ai-context/reconstruction/target-architecture/08-frontend-target-and-migration-path.md`
+  (`TA-813`), `frontend/src/config.ts:31-44`.
 - **The monitor never gives up.** `RG-STEP-08`'s backoff is a deliberate
   never-permanently-fail policy; a rebuild MUST NOT add a give-up cap. Evidence:
   `.ai-context/reconstruction/failure-behavior.md:101-106`.
@@ -269,12 +310,19 @@ outbound calls honour the proxy policy. Evidence:
 | `.ai-context/reconstruction/integration-contracts.md` | 43-94, 96-127, 180-242, 311-327 |
 | `.ai-context/reconstruction/external-services.md` | 15-26 |
 | `.ai-context/reconstruction/data-contracts.md` | 7-104 |
-| `.ai-context/reconstruction/known-deviations.md` | 21-32, 54-64 |
+| `.ai-context/reconstruction/known-deviations.md` | 21-32, 54-64, 149-197 |
+| `.ai-context/reconstruction/target-architecture/08-frontend-target-and-migration-path.md` | `TA-813` (shared-config runtime hydration) |
 | `.ai-context/reconstruction/api-contracts/01-system-health-and-conventions.md` | 76-78, 148-167, 181-189, 211-223 |
 | `.ai-context/reconstruction/api-contracts/15-subsonic.md` | 97-155 |
 | `.ai-context/reconstruction/target-architecture.md` | 77, 124-142 |
 | `.ai-context/reconstruction/product-overview.md` | 36-58 |
+| `config/downtify.config.json` (rebuild) | shared config source of truth |
+| `scripts/gen-config.mjs` (rebuild) | 1-23 (generator; `--check` gate) |
+| `crates/downtify-core/src/generated/config.rs` (rebuild) | generated Rust constants |
+| `frontend/src/config.ts`, `frontend/src/model/api.js` (rebuild) | 23-33; `socketURL()` (runtime hydration) |
 
 Classification: observed, documented, inferred, unknown (per statement above).
 
-Last verified: 2026-12-23 — repo at /Users/daisoncarino/Projects/downtify
+Last verified: 2026-12-24 — repo at /Users/daisoncarino/Projects/downtify;
+`RG-STEP-11` added for the Rust/server shared-config alignment
+(`target-architecture/08` TA-813, `known-deviations.md` DEV-14).

@@ -146,6 +146,17 @@ ships. Evidence: `frontend/index.html:12-15`, `frontend/dist/index.html:15`,
 outside the manager's default), and a build-time check SHOULD assert the served
 `index.html` still carries `maximum-scale=1, user-scalable=no`.
 
+**Resolved (2026-12-24, rebuild).** The app now mounts through `ViteSSG(...)` with
+the option `{ useHead: false }`, so vite-ssg installs **no** head manager: the
+prerendered `dist/index.html` emits `index.html`'s head verbatim and keeps
+`viewport-fit=cover, maximum-scale=1, user-scalable=no`. A second, independent
+guard was added in the PWA layer — under `@media (pointer: coarse)` every form
+field is given a 16px minimum (`max(16px, 1em)`), so a tapped input cannot
+auto-zoom even where a browser ignores the viewport directives. Verified: the
+build output still carries the full viewport content. Evidence (rebuild):
+`frontend/src/main.ts:29-41`, `frontend/src/styles/pwa.css:55-69`,
+`frontend/dist/index.html:10`.
+
 ## DEV-14 — The shared config's Vue half is build-time only, and its env overrides are dead
 
 *Seen in the rebuild frontend (`~/Projects/downtify-rust/frontend`).* The shared
@@ -167,6 +178,23 @@ mechanism and its documented overrides are not what the code delivers. Evidence:
 app imports) or state plainly that it is build-time only; and make the
 `WS_PROTOCOL` expression explicit (`process.env.WS_PROTOCOL ||
 (locationIsHttps() ? 'wss:' : 'ws:')`), or drop the dead env overrides.
+
+**Resolved (2026-12-24, rebuild).** Both halves of the mechanism now deliver:
+the Vue side **hydrates at run time** and the dead env overrides are restored.
+(1) `frontend/src/config.ts` now imports the generated `app-config.ts` and
+exposes `API_PREFIX`/`WS_PATH` from it, so the shared config reaches the app at
+run time, not only at build time; `frontend/src/model/api.js`'s `socketURL()`
+consumes the hydrated `config.WS_PATH`. (2) The `WS_PROTOCOL` precedence is
+parenthesised — `process.env.WS_PROTOCOL || (locationIsHttps() ? 'wss:' : 'ws:')`
+— so a falsy env value falls through to the scheme derived from the page instead
+of forcing `wss:`. (3) `frontend/vite.config.ts`'s `define` no longer blanks
+`process.env`; it injects the actually-set values (empty otherwise), so the
+documented `process.env.*` overrides (`PROTOCOL`, `BACKEND`, `PORT`, …) are live
+again. Verified: `npm run build` emits `dist/index.html` and the app hydrates the
+shared config; `node scripts/gen-config.mjs --check` reports up to date.
+Evidence (rebuild): `frontend/src/config.ts:31-44`,
+`frontend/src/model/api.js` (`socketURL`), `frontend/vite.config.ts` (`define`),
+`frontend/src/generated/app-config.ts`.
 
 ## Doc-vs-code items that were checked and found consistent
 

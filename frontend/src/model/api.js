@@ -76,7 +76,9 @@ let retryDelay = 1000
 
 function socketURL() {
   const port = config.PORT !== '' ? `:${config.PORT}` : ''
-  return `${config.WS_PROTOCOL}//${config.BACKEND}${port}${config.BASEURL}/api/ws?client_id=${sessionID}`
+  // `WS_PATH` is the shared config's `server.wsPath` (config/downtify.config.json),
+  // so the client and the Rust server agree on where the socket lives.
+  return `${config.WS_PROTOCOL}//${config.BACKEND}${port}${config.BASEURL}${config.WS_PATH}?client_id=${sessionID}`
 }
 
 function connect() {

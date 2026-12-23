@@ -2,19 +2,32 @@
 /target
 **/*.rs.bk
 
-# Node / frontend build output
+# Node / frontend build output & caches
 node_modules/
 dist/
+dev-dist/
+.vite/
+coverage/
 *.tsbuildinfo
+*.local
+
+# Logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
 
 # Env / secrets
 .env
 .env.*
 !.env.example
 
-# OS
+# Editors / OS
 .DS_Store
 Thumbs.db
+.idea/
+.vscode/
 
 # Local data volumes (dev)
 /docker/data
