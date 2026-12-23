@@ -12,6 +12,8 @@
 //! * [`watch`] — the watch model (`to_dict()` drops the private
 //!   `baseline_pending`), its kind/source and the due-time scheduling that snaps
 //!   whole-day intervals to `DOWNTIFY_MONITOR_SYNC_TIME` (`RULE-24`, `OPS-08`);
+//! * [`check_budget`] — how long one scheduled check may spend starting
+//!   downloads before the watch waits for the next sweep (`OPS-08`, `RULE-25`);
 //! * [`store`] — the `monitor` database: the watches themselves, what each has
 //!   downloaded and which releases an artist watch has already dealt with.
 //!
@@ -22,6 +24,7 @@
 pub mod artist_catalogue;
 pub mod artist_release_store;
 pub mod artist_suggestions;
+pub mod check_budget;
 pub mod discovery_rotation;
 pub mod reconcile_log;
 pub mod release_files;
@@ -38,6 +41,7 @@ pub use artist_catalogue::{
 };
 pub use artist_release_store::ArtistReleaseStore;
 pub use artist_suggestions::{LISTEN_HALF_LIFE_DAYS, artist_candidates, artist_suggestions};
+pub use check_budget::{CheckBudget, budget_spent, checked_now, with_budget};
 pub use discovery_rotation::{DiscoveryRotation, Navidrome, SongFacts, decide};
 pub use reconcile_log::{ReconcileLog, ReconcileStatus};
 pub use release_files::matches_release;
