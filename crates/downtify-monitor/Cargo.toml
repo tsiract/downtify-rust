@@ -1,0 +1,26 @@
+[package]
+name = "downtify-monitor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Downtify playlist monitor (CAP-08): the watch loop, the retry backoff that never gives up, the slower reconcile sweep and the playlist cache."
+
+[dependencies]
+downtify-core.workspace = true
+downtify-db.workspace = true
+downtify-sources.workspace = true
+downtify-download.workspace = true
+downtify-library.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+regex.workspace = true
+chrono.workspace = true
+tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }

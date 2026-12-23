@@ -1,0 +1,30 @@
+//! The playlist monitor (`RG-STEP-08`, `CAP-08`, `TA-209`).
+//!
+//! The Rust home of the Python `downtify/monitor/` package. It owns:
+//!
+//! * [`retry_backoff`] — how long a failing watch song waits before its next
+//!   try: a quarter of the time it has been failing, at least `MIN_WAIT` and at
+//!   most `MAX_WAIT`, **never given up on**; the waits start over when Downtify
+//!   or yt-dlp changes (`FAIL-205` … `FAIL-208`);
+//! * [`reconcile_log`] — the hourly sweep's results, kept across restarts, and
+//!   the *held* sweep that waits for an admin when a folder looks away rather
+//!   than deleted (`FAIL-209`, `FAIL-210`, `OPS-09`);
+//! * [`watch`] — the watch model (`to_dict()` drops the private
+//!   `baseline_pending`), its kind/source and the due-time scheduling that snaps
+//!   whole-day intervals to `DOWNTIFY_MONITOR_SYNC_TIME` (`RULE-24`, `OPS-08`).
+//!
+//! The crate depends on `downtify-core`, `downtify-db`, `downtify-sources`
+//! (the link classifiers a watch's source is read off), `downtify-download` and
+//! `downtify-library`, so it stays independently testable.
+
+pub mod reconcile_log;
+pub mod retry_backoff;
+pub mod watch;
+
+pub use reconcile_log::{ReconcileLog, ReconcileStatus};
+pub use retry_backoff::{MAX_WAIT, MIN_WAIT, WAIT_SHARE};
+pub use watch::{
+    KIND_ARTIST, KIND_PLAYLIST, KIND_PODCAST, MONITOR_LOOP_INTERVAL, MonitoredPlaylist,
+    RECONCILE_LOOP_INTERVAL, SOURCE_DEEZER, SOURCE_LISTENBRAINZ, SOURCE_MUSICBRAINZ,
+    SOURCE_SPOTIFY, SOURCE_YOUTUBE_MUSIC, WATCH_CHECK_BUDGET_SECONDS,
+};

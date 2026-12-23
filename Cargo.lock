@@ -595,6 +595,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "downtify-monitor"
+version = "3.16.1"
+dependencies = [
+ "chrono",
+ "downtify-core",
+ "downtify-db",
+ "downtify-download",
+ "downtify-library",
+ "downtify-sources",
+ "regex",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "downtify-server"
 version = "3.16.1"
 dependencies = [

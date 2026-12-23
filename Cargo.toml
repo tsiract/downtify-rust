@@ -7,6 +7,7 @@ members = [
     "crates/downtify-download",
     "crates/downtify-tagging",
     "crates/downtify-library",
+    "crates/downtify-monitor",
     "crates/downtify-server",
     "crates/downtify-cli",
 ]
@@ -102,6 +103,7 @@ downtify-sources = { path = "crates/downtify-sources" }
 downtify-download = { path = "crates/downtify-download" }
 downtify-tagging = { path = "crates/downtify-tagging" }
 downtify-library = { path = "crates/downtify-library" }
+downtify-monitor = { path = "crates/downtify-monitor" }
 downtify-server = { path = "crates/downtify-server" }
 
 [profile.release]
