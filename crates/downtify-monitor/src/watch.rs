@@ -195,12 +195,17 @@ pub fn release_type_of(album: &Value) -> &'static str {
     let label = album
         .get("release_type")
         .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_lowercase();
-    if label == RELEASE_SINGLE {
+        .unwrap_or("");
+    release_type_label(label)
+}
+
+/// The stored type of a release label: `single` or `ep` when the catalogue says
+/// so (case- and space-insensitively), an `album` for anything else.
+pub fn release_type_label(label: &str) -> &'static str {
+    let text = label.trim().to_lowercase();
+    if text == RELEASE_SINGLE {
         RELEASE_SINGLE
-    } else if label == RELEASE_EP {
+    } else if text == RELEASE_EP {
         RELEASE_EP
     } else {
         RELEASE_ALBUM

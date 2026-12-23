@@ -19,6 +19,7 @@
 //! (the link classifiers a watch's source is read off), `downtify-download` and
 //! `downtify-library`, so it stays independently testable.
 
+pub mod artist_catalogue;
 pub mod artist_release_store;
 pub mod reconcile_log;
 pub mod release_files;
@@ -27,6 +28,9 @@ pub mod store;
 pub mod watch;
 pub mod watch_history;
 
+pub use artist_catalogue::{
+    ArtistCatalogue, CHOICES, CatalogueRow, CatalogueTrack, LibrarySongs, catalogue_view,
+};
 pub use artist_release_store::ArtistReleaseStore;
 pub use reconcile_log::{ReconcileLog, ReconcileStatus};
 pub use release_files::matches_release;

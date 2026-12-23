@@ -23,6 +23,7 @@ pub mod error;
 pub mod http;
 pub mod itunes;
 pub mod matching;
+pub mod musicbrainz;
 pub mod quality_ladder;
 pub mod slskd;
 pub mod song;
