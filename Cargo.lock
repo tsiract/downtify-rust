@@ -534,6 +534,7 @@ dependencies = [
  "mime_guess",
  "regex",
  "serde_json",
+ "sha1",
  "thiserror",
  "tracing",
 ]
@@ -572,6 +573,25 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "downtify-library"
+version = "3.16.1"
+dependencies = [
+ "downtify-core",
+ "downtify-db",
+ "downtify-sources",
+ "downtify-tagging",
+ "lofty",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "unicode-normalization",
 ]
 
 [[package]]
@@ -615,6 +635,24 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "downtify-tagging"
+version = "3.16.1"
+dependencies = [
+ "base64 0.22.1",
+ "downtify-core",
+ "downtify-sources",
+ "futures-util",
+ "lofty",
+ "regex",
+ "reqwest",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "unicode-normalization",
 ]
 
 [[package]]

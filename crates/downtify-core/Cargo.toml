@@ -12,6 +12,7 @@ description = "Downtify domain core: centralized config, environment surface, sc
 thiserror.workspace = true
 mime_guess.workspace = true
 regex.workspace = true
+sha1.workspace = true
 dotenvy.workspace = true
 serde_json.workspace = true
 tracing.workspace = true

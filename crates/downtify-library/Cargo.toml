@@ -1,0 +1,27 @@
+[package]
+name = "downtify-library"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Downtify library catalog: the content-key track index, the metadata cache, the trash, hand-replaced protection and reconcile (CAP-06)."
+
+[dependencies]
+downtify-core.workspace = true
+downtify-db.workspace = true
+downtify-sources.workspace = true
+downtify-tagging.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+lofty.workspace = true
+regex.workspace = true
+sha2.workspace = true
+unicode-normalization.workspace = true
+tokio = { workspace = true, features = ["rt", "time", "process", "sync"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

@@ -175,6 +175,32 @@ pub fn album_artist_fields(name: &str, artist_id: &str) -> AlbumArtistFields {
     }
 }
 
+/// The artist a downloaded song is filed under ("Organize by artist") and
+/// whose profile it seeds: its album artist, so every track of an album lands
+/// together - except for a various-artists compilation, whose tracks go to
+/// their own first artist instead of a "Various Artists" folder (the tags
+/// still say "Various Artists", which is what keeps the album whole in a media
+/// server). Empty when there is no artist.
+pub fn filing_artist(
+    album_artist: &str,
+    playlist_album: bool,
+    compilation: bool,
+    artists: &[String],
+) -> String {
+    let album_artist = album_artist.trim();
+    if !album_artist.is_empty() && playlist_album {
+        // A playlist downloaded as one album stays in one folder.
+        return album_artist.to_string();
+    }
+    if !album_artist.is_empty() && !compilation && !is_various_artists(album_artist, "") {
+        return album_artist.to_string();
+    }
+    artists
+        .first()
+        .map(|name| name.trim().to_string())
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,5 +270,22 @@ mod tests {
             &["Anitta".to_string(), "Pedro Sampaio".to_string()],
             "Anitta x Pedro Sampaio"
         ));
+    }
+
+    #[test]
+    fn filing_artist_prefers_the_album_artist() {
+        let artists = vec!["Alice".to_string(), "Bob".to_string()];
+        // A single-artist album with a guest still files under the album artist.
+        assert_eq!(filing_artist("Alice", false, false, &artists), "Alice");
+        // A playlist downloaded as one album stays together.
+        assert_eq!(filing_artist("Alice", true, false, &artists), "Alice");
+        // A various-artists compilation files each track under its first artist.
+        assert_eq!(
+            filing_artist("Various Artists", false, true, &artists),
+            "Alice"
+        );
+        // No album artist: the first credited artist.
+        assert_eq!(filing_artist("", false, false, &artists), "Alice");
+        assert_eq!(filing_artist("", false, false, &[]), "");
     }
 }

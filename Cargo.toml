@@ -5,6 +5,8 @@ members = [
     "crates/downtify-db",
     "crates/downtify-sources",
     "crates/downtify-download",
+    "crates/downtify-tagging",
+    "crates/downtify-library",
     "crates/downtify-server",
     "crates/downtify-cli",
 ]
@@ -39,6 +41,8 @@ clap = { version = "4", features = ["derive", "env"] }
 anyhow = "1"
 thiserror = "2"
 regex = "1"
+# NFKC-fold + casefold for the lyrics matcher and the look-up cache key.
+unicode-normalization = "0.1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
@@ -52,6 +56,8 @@ chrono = { version = "0.4", features = ["serde"] }
 # constant-time comparison and the reversible Subsonic seal.
 scrypt = { version = "0.11", default-features = false }
 sha2 = "0.10"
+# Stable id of an extra library folder (a path hash, not the folder's index).
+sha1 = "0.10"
 hmac = "0.12"
 md-5 = "0.10"
 subtle = "2"
@@ -94,6 +100,8 @@ downtify-core = { path = "crates/downtify-core" }
 downtify-db = { path = "crates/downtify-db" }
 downtify-sources = { path = "crates/downtify-sources" }
 downtify-download = { path = "crates/downtify-download" }
+downtify-tagging = { path = "crates/downtify-tagging" }
+downtify-library = { path = "crates/downtify-library" }
 downtify-server = { path = "crates/downtify-server" }
 
 [profile.release]

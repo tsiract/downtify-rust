@@ -1,0 +1,26 @@
+[package]
+name = "downtify-tagging"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Downtify conversion, tagging, cover art, lyrics, naming, M3U, loudness and ReplayGain (RES-03, RES-04, RES-05, RES-06)."
+
+[dependencies]
+downtify-core.workspace = true
+downtify-sources.workspace = true
+lofty.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+regex.workspace = true
+base64.workspace = true
+unicode-normalization.workspace = true
+futures-util.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

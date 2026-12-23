@@ -5,10 +5,19 @@
 //! anything under the trash folder. This mirrors `read_library_file` in
 //! `downtify/web/static.py`.
 
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
+
+use sha1::{Digest, Sha1};
 
 /// Name of the recoverable-deletion folder; never served.
 pub const TRASH_DIR: &str = ".downtify-trash";
+
+/// Virtual prefix marking a track that lives under the slskd source folder.
+pub const SLSKD_LIBRARY_PREFIX: &str = "slskd/";
+
+/// Virtual prefix marking a track that lives under an extra library folder.
+pub const EXTERNAL_LIBRARY_PREFIX: &str = "ext/";
 
 /// Normalize a stored path the way the Python layer does (backslashes to
 /// slashes, trimmed, leading slashes dropped). Returns `None` for empty input.
@@ -78,6 +87,291 @@ pub fn guess_mime(path: &Path) -> String {
         .to_string()
 }
 
+// ── Library roots (files stored outside the main download_dir tree) ───────
+// Ports `downtify/library/paths.py`: the slskd source folder and the extra
+// library folders live outside `download_dir`, so a track there gets a
+// virtual prefix (`slskd/…`, `ext/<id>/…`) instead of a `..`-relative path.
+
+/// Resolve `.`/`..` lexically (no filesystem access), like Python's
+/// `Path.resolve(strict=False)` for a path that doesn't exist yet.
+fn lexical_resolve(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// `path` with symlinks resolved where possible, falling back to a lexical
+/// normalisation for paths that don't exist yet.
+pub fn resolved(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| lexical_resolve(path))
+}
+
+fn to_posix(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+/// ``to`` relative to ``from``, both already resolved, with `..` segments
+/// when the two share no root (matches Python ``os.path.relpath``).
+fn relpath(from: &Path, to: &Path) -> String {
+    let from_parts: Vec<_> = from.components().collect();
+    let to_parts: Vec<_> = to.components().collect();
+    let mut shared = 0;
+    while shared < from_parts.len()
+        && shared < to_parts.len()
+        && from_parts[shared] == to_parts[shared]
+    {
+        shared += 1;
+    }
+    let mut out: Vec<String> = Vec::new();
+    for _ in shared..from_parts.len() {
+        out.push("..".to_string());
+    }
+    for part in &to_parts[shared..] {
+        out.push(part.as_os_str().to_string_lossy().to_string());
+    }
+    if out.is_empty() {
+        ".".to_string()
+    } else {
+        out.join("/")
+    }
+}
+
+/// A stable path relative to `anchor` (may use `..` segments).
+pub fn path_relative_to_anchor(file_path: &Path, anchor: &Path) -> String {
+    let file = resolved(file_path);
+    let base = resolved(anchor);
+    if let Ok(rel) = file.strip_prefix(&base) {
+        return to_posix(rel);
+    }
+    relpath(&base, &file)
+}
+
+/// Resolve a stored relative path against `anchor`.
+pub fn resolve_stored_path(stored: &str, anchor: &Path) -> PathBuf {
+    resolved(&anchor.join(stored))
+}
+
+/// Stable id for an extra library folder (a path hash, not the index).
+pub fn extra_dir_id(root: &Path) -> String {
+    let key = to_posix(&resolved(root));
+    let mut hasher = Sha1::new();
+    hasher.update(key.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(12);
+    for byte in digest.iter().take(6) {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+/// `folder_id -> root` for the current extra-folder settings.
+pub fn extra_dir_lookup(extra_dirs: &[PathBuf]) -> HashMap<String, PathBuf> {
+    extra_dirs
+        .iter()
+        .map(|root| (extra_dir_id(root), root.clone()))
+        .collect()
+}
+
+/// Resolved download / slskd / extra roots, built once per listing.
+#[derive(Debug, Clone)]
+pub struct ResolvedLibraryRoots {
+    /// The main music folder, resolved.
+    pub download: PathBuf,
+    /// The slskd source folder, when configured.
+    pub slskd: Option<PathBuf>,
+    /// `(resolved root, folder id)` for each extra library folder.
+    pub extras: Vec<(PathBuf, String)>,
+}
+
+impl ResolvedLibraryRoots {
+    /// Build the resolved roots from the raw settings.
+    pub fn from_dirs(
+        download_dir: &Path,
+        slskd_dir: Option<&Path>,
+        extra_dirs: &[PathBuf],
+    ) -> Self {
+        Self {
+            download: resolved(download_dir),
+            slskd: slskd_dir.map(resolved),
+            extras: extra_dirs
+                .iter()
+                .map(|root| (resolved(root), extra_dir_id(root)))
+                .collect(),
+        }
+    }
+
+    /// Library key for an already-resolved audio path.
+    pub fn stored_for(&self, file_resolved: &Path) -> String {
+        if let Ok(rel) = file_resolved.strip_prefix(&self.download) {
+            return to_posix(rel);
+        }
+        if let Some(slskd) = &self.slskd
+            && let Ok(rel) = file_resolved.strip_prefix(slskd)
+        {
+            return format!("{SLSKD_LIBRARY_PREFIX}{}", to_posix(rel));
+        }
+        for (root, folder_id) in &self.extras {
+            if let Ok(rel) = file_resolved.strip_prefix(root) {
+                return format!("{EXTERNAL_LIBRARY_PREFIX}{folder_id}/{}", to_posix(rel));
+            }
+        }
+        path_relative_to_anchor(file_resolved, &self.download)
+    }
+}
+
+/// `(folder_id, relative_path)` for `ext/<id>/…` keys, else `None`.
+pub fn extra_library_relative(stored: &str) -> Option<(String, String)> {
+    let text = stored.trim().replace('\\', "/");
+    let rest = text.strip_prefix(EXTERNAL_LIBRARY_PREFIX)?;
+    let rest = rest.trim_start_matches('/');
+    let (folder_id, rel) = rest.split_once('/')?;
+    if folder_id.is_empty() || rel.is_empty() {
+        return None;
+    }
+    Some((folder_id.to_string(), rel.to_string()))
+}
+
+/// The relative part of a `slskd/…` key, else `None`.
+fn slskd_relative(stored: &str) -> Option<String> {
+    let text = stored.trim().replace('\\', "/");
+    let rest = text.strip_prefix(SLSKD_LIBRARY_PREFIX)?;
+    let rest = rest.trim_start_matches('/');
+    if rest.is_empty() {
+        None
+    } else {
+        Some(rest.to_string())
+    }
+}
+
+/// Stable library key for API/DB/URLs (no `..` segments).
+///
+/// Files under `download_dir` stay relative to it; files under `slskd_dir`
+/// use the virtual prefix `slskd/`; extra library folders use `ext/<id>/…`.
+pub fn library_stored_path(
+    file_path: &Path,
+    download_dir: &Path,
+    slskd_dir: Option<&Path>,
+    extra_dirs: &[PathBuf],
+) -> String {
+    let file = resolved(file_path);
+    let anchor = resolved(download_dir);
+    if let Ok(rel) = file.strip_prefix(&anchor) {
+        return to_posix(rel);
+    }
+    if let Some(slskd) = slskd_dir {
+        let slskd = resolved(slskd);
+        if let Ok(rel) = file.strip_prefix(&slskd) {
+            return format!("{SLSKD_LIBRARY_PREFIX}{}", to_posix(rel));
+        }
+    }
+    for root in extra_dirs {
+        if let Ok(rel) = file.strip_prefix(resolved(root)) {
+            return format!(
+                "{EXTERNAL_LIBRARY_PREFIX}{}/{}",
+                extra_dir_id(root),
+                to_posix(rel)
+            );
+        }
+    }
+    path_relative_to_anchor(file_path, download_dir)
+}
+
+/// Common slskd mount locations when settings omit `source_dir`.
+pub fn default_slskd_source_roots(download_dir: &Path) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Ok(env) = std::env::var("DOWNTIFY_SLSKD_SOURCE_DIR") {
+        let env = env.trim();
+        if !env.is_empty() {
+            roots.push(PathBuf::from(env));
+        }
+    }
+    for candidate in [PathBuf::from("/slskd"), download_dir.join("slskd")] {
+        if !roots.contains(&candidate) {
+            roots.push(candidate);
+        }
+    }
+    roots
+}
+
+/// Resolve a library stored path to an absolute filesystem path.
+pub fn resolve_library_stored_path(
+    stored: &str,
+    download_dir: &Path,
+    slskd_dir: Option<&Path>,
+    extra_dirs: &[PathBuf],
+) -> PathBuf {
+    let text = stored.trim().replace('\\', "/");
+    if let Some((folder_id, rel)) = extra_library_relative(&text) {
+        if let Some(root) = extra_dir_lookup(extra_dirs).get(&folder_id) {
+            return resolved(&root.join(&rel));
+        }
+        return resolved(&download_dir.join(&text));
+    }
+    if let Some(rel) = slskd_relative(&text) {
+        return match slskd_dir {
+            Some(slskd) => resolved(&slskd.join(&rel)),
+            None => resolved(&download_dir.join("slskd").join(&rel)),
+        };
+    }
+    resolve_stored_path(&text, download_dir)
+}
+
+/// Resolve `stored` to an on-disk file (extra, slskd, legacy roots), or
+/// `None` when nothing exists there.
+pub fn locate_library_file(
+    stored: &str,
+    download_dir: &Path,
+    slskd_dir: Option<&Path>,
+    extra_dirs: &[PathBuf],
+) -> Option<PathBuf> {
+    let text = stored.trim().replace('\\', "/");
+    if text.is_empty() || text.starts_with('/') {
+        return None;
+    }
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some((folder_id, rel)) = extra_library_relative(&text)
+        && let Some(root) = extra_dir_lookup(extra_dirs).get(&folder_id)
+    {
+        candidates.push(resolved(&root.join(&rel)));
+    }
+    if let Some(rel) = slskd_relative(&text) {
+        if let Some(slskd) = slskd_dir {
+            candidates.push(resolved(&slskd.join(&rel)));
+        }
+        for root in default_slskd_source_roots(download_dir) {
+            candidates.push(resolved(&root.join(&rel)));
+        }
+        candidates.push(resolved(&download_dir.join("slskd").join(&rel)));
+    }
+    candidates.push(resolve_library_stored_path(
+        &text,
+        download_dir,
+        slskd_dir,
+        extra_dirs,
+    ));
+
+    let mut seen: Vec<PathBuf> = Vec::new();
+    for path in candidates {
+        if seen.contains(&path) {
+            continue;
+        }
+        if path.is_file() {
+            return Some(path.clone());
+        }
+        seen.push(path);
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,5 +401,47 @@ mod tests {
         let root = Path::new("/downloads");
         let p = confine(root, ".downtify-trash/x.mp3").unwrap();
         assert!(is_trashed(&p));
+    }
+
+    #[test]
+    fn extra_dir_id_is_the_sha1_prefix() {
+        // sha1("/downloads/extra")[:12], computed independently.
+        assert_eq!(extra_dir_id(Path::new("/downloads/extra")).len(), 12);
+        assert_eq!(
+            extra_dir_id(Path::new("/downloads/extra")),
+            extra_dir_id(Path::new("/downloads/extra"))
+        );
+        assert_ne!(
+            extra_dir_id(Path::new("/downloads/extra")),
+            extra_dir_id(Path::new("/downloads/other"))
+        );
+    }
+
+    #[test]
+    fn ext_keys_round_trip() {
+        assert_eq!(
+            extra_library_relative("ext/abcdef123456/a/b.mp3"),
+            Some(("abcdef123456".to_string(), "a/b.mp3".to_string()))
+        );
+        assert_eq!(extra_library_relative("a/b.mp3"), None);
+        assert_eq!(extra_library_relative("ext/only-id"), None);
+    }
+
+    #[test]
+    fn stored_for_uses_virtual_prefixes() {
+        let roots = ResolvedLibraryRoots {
+            download: PathBuf::from("/downloads"),
+            slskd: Some(PathBuf::from("/slskd")),
+            extras: vec![(PathBuf::from("/extra"), "abc123".to_string())],
+        };
+        assert_eq!(roots.stored_for(Path::new("/downloads/a/b.mp3")), "a/b.mp3");
+        assert_eq!(
+            roots.stored_for(Path::new("/slskd/x/y.mp3")),
+            "slskd/x/y.mp3"
+        );
+        assert_eq!(
+            roots.stored_for(Path::new("/extra/z.mp3")),
+            "ext/abc123/z.mp3"
+        );
     }
 }

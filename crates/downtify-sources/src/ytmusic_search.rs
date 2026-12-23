@@ -300,6 +300,7 @@ fn parse_row(renderer: &Value) -> Option<Value> {
             "duration_seconds": duration,
             "resultType": result_type,
             "artists": artists,
+            "cover_url": row_cover_url(renderer),
         });
         if let Some(album) = row_album(renderer) {
             row["album"] = json!({ "name": album });
@@ -490,6 +491,29 @@ fn row_video_id(renderer: &Value) -> Option<String> {
         }
     }
     video_id_from_thumbnails(renderer)
+}
+
+/// The largest thumbnail URL a row carries — the cover `providers.search_songs`
+/// exposes as `cover_url`.
+fn row_cover_url(renderer: &Value) -> String {
+    let Some(thumbnails) = nav(
+        renderer,
+        &[
+            "thumbnail",
+            "musicThumbnailRenderer",
+            "thumbnail",
+            "thumbnails",
+        ],
+    )
+    .and_then(Value::as_array) else {
+        return String::new();
+    };
+    thumbnails
+        .iter()
+        .rev()
+        .map(|thumb| text_or_empty(thumb.get("url")))
+        .find(|url| !url.is_empty())
+        .unwrap_or_default()
 }
 
 /// The video id a row's thumbnail URL points at (`.../vi/<id>/...`).

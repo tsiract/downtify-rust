@@ -15,15 +15,18 @@ use crate::error::{DbError, Result};
 
 /// One bound parameter.
 ///
-/// The schema only needs three shapes: 64-bit integers (ids, counts, flags),
-/// text, and a SQL NULL in a text column. Booleans are stored as integers, the
-/// way both backends already keep them.
+/// The schema needs a handful of shapes: 64-bit integers (ids, counts, flags),
+/// 64-bit floats (`duration` and other `REAL` columns), text, and a SQL NULL in
+/// a text column. Booleans are stored as integers, the way both backends
+/// already keep them.
 #[derive(Debug, Clone)]
 pub enum Value {
     /// A SQL NULL (always bound to a text/`NULL`-able column).
     Null,
     /// A 64-bit integer.
     Int(i64),
+    /// A 64-bit float (a `REAL` / `double precision` column).
+    Float(f64),
     /// A text value.
     Text(String),
 }
@@ -32,6 +35,11 @@ impl Value {
     /// An integer value.
     pub fn int(n: i64) -> Value {
         Value::Int(n)
+    }
+
+    /// A float value.
+    pub fn float(n: f64) -> Value {
+        Value::Float(n)
     }
 
     /// A text value from anything string-like.
@@ -104,6 +112,14 @@ impl AnyRow {
         }
     }
 
+    /// A required 64-bit float column.
+    pub fn f64(&self, name: &str) -> Result<f64> {
+        match self {
+            AnyRow::Sqlite(row) => row.try_get::<f64, _>(name).map_err(DbError::from),
+            AnyRow::Postgres(row) => row.try_get::<f64, _>(name).map_err(DbError::from),
+        }
+    }
+
     /// A required text column.
     pub fn text(&self, name: &str) -> Result<String> {
         match self {
@@ -133,6 +149,7 @@ macro_rules! bind_all {
             query = match value {
                 Value::Null => query.bind(Option::<String>::None),
                 Value::Int(n) => query.bind(*n),
+                Value::Float(n) => query.bind(*n),
                 Value::Text(s) => query.bind(s.clone()),
             };
         }
