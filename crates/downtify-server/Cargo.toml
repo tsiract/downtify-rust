@@ -36,3 +36,4 @@ tokio-stream.workspace = true
 futures-util.workspace = true
 zip.workspace = true
 lofty.workspace = true
+chrono.workspace = true

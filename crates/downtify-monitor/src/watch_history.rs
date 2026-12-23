@@ -155,6 +155,8 @@ pub struct FailedSong {
 /// Which events to read.
 #[derive(Debug, Clone, Copy)]
 pub enum EventFilter<'a> {
+    /// Every event of every watch.
+    All,
     /// Every event of one watch.
     Watch(i64),
     /// Every event about *filename* or any of *track_ids*.
@@ -294,6 +296,7 @@ impl WatchHistoryStore {
     pub async fn events(&self, filter: EventFilter<'_>) -> DbResult<Vec<WatchEvent>> {
         let mut args: Vec<Value> = Vec::new();
         let where_clause = match filter {
+            EventFilter::All => String::new(),
             EventFilter::Watch(playlist_id) => {
                 args.push(Value::int(playlist_id));
                 " WHERE playlist_id = ?".to_string()

@@ -70,8 +70,8 @@ pub use watch::{
     SOURCE_SPOTIFY, SOURCE_YOUTUBE_MUSIC, WATCH_CHECK_BUDGET_SECONDS,
 };
 pub use watch_history::{
-    OUTCOME_DOWNLOADED, OUTCOME_LINKED, OUTCOME_UNKNOWN, WatchEvent, WatchFailure,
-    WatchHistoryStore,
+    EventFilter, Holding, OUTCOME_DOWNLOADED, OUTCOME_LINKED, OUTCOME_UNKNOWN, WatchEvent,
+    WatchFailure, WatchHistoryStore,
 };
 pub use watch_progress::{
     Progress, add_up, artist_progress, held_by_watch, playlist_progress, progress_row,

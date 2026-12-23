@@ -14,19 +14,23 @@
 //! `inventory` state, which no route writes yet.
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
-use axum::extract::{Extension, Path as UrlPath, Request, State};
+use axum::extract::{Extension, Path as UrlPath, Query, Request, State};
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
+use downtify_core::paths::resolve_library_file;
 use downtify_monitor::watch::normalize_release_types;
 use downtify_monitor::watch_progress::{
     add_up, artist_progress, held_by_watch, playlist_progress, progress_row, repeats_by_watch,
 };
 use downtify_monitor::{
-    CHOICES, KIND_ARTIST, KIND_PLAYLIST, KIND_PODCAST, LibrarySongs, MonitoredPlaylist,
-    WatchUpdate, artist_releases, artist_watches, musicbrainz_kinds_from, reads, wanted_view,
+    CHOICES, EventFilter, Holding, KIND_ARTIST, KIND_PLAYLIST, KIND_PODCAST, LibrarySongs,
+    MonitoredPlaylist, WatchEvent, WatchUpdate, artist_releases, artist_watches,
+    musicbrainz_kinds_from, provenance, reads, wanted_view, watch_stats,
 };
 
 use crate::auth::Principal;
@@ -54,6 +58,8 @@ pub fn router() -> Router<AppState> {
             delete(forget_failures),
         )
         .route("/api/monitor/progress", get(progress))
+        .route("/api/monitor/stats", get(monitor_stats))
+        .route("/api/monitor/provenance", get(monitor_provenance))
         .route("/api/monitor/reconcile", get(reconcile_status))
         .route("/api/monitor/reconcile/clear", post(reconcile_clear))
         .route("/api/monitor/wanted", get(wanted))
@@ -289,6 +295,279 @@ fn totals_of(rows: &[Value], kind: &str) -> Value {
         .cloned()
         .collect();
     add_up(&of_kind)
+}
+
+// ── Statistics and provenance ───────────────────────────────────────────
+
+/// `?days=` — the period the stats cover (`DEFAULT_DAYS` when absent).
+#[derive(Debug, Deserialize)]
+struct StatsQuery {
+    days: Option<i64>,
+}
+
+/// A `downloaded_tracks` row as `watch_stats` reads it.
+fn holding_value(holding: &Holding) -> Value {
+    json!({
+        "playlist_id": holding.playlist_id,
+        "track_spotify_id": holding.track_id,
+        "filename": holding.filename,
+        "downloaded_at": holding.downloaded_at,
+    })
+}
+
+/// A `watch_events` row as `watch_stats` reads it.
+fn event_value(event: &WatchEvent) -> Value {
+    json!({
+        "playlist_id": event.playlist_id,
+        "watch_key": event.watch_key,
+        "watch_name": event.watch_name,
+        "user_id": event.user_id,
+        "track_id": event.track_id,
+        "outcome": event.outcome,
+        "filename": event.filename,
+        "provider": event.provider,
+        "initial": event.initial,
+        "happened_at": event.happened_at,
+    })
+}
+
+/// `{library file: size}` for the files among *paths* still on disk
+/// (`_watch_file_facts`).
+///
+/// A file the library still has contributes its size; one that is gone is left
+/// out (Python records `-1` and drops it). Python reads the size off the cached
+/// listing first, then `stat()`s; with no listing cache here it goes straight to
+/// disk. The `{file: provider}` half is left to the call sites: this server does
+/// not carry `state.file_providers` yet.
+fn watch_file_sizes(root: &Path, paths: &[String]) -> HashMap<String, i64> {
+    let mut sizes: HashMap<String, i64> = HashMap::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for path in paths {
+        let name = downtify_monitor::watch_stats::norm_path(path);
+        if name.is_empty() || !seen.insert(name.clone()) {
+            continue;
+        }
+        let size = resolve_library_file(root, &name)
+            .and_then(|full| std::fs::metadata(full).ok())
+            .map(|meta| meta.len() as i64)
+            .unwrap_or(-1);
+        if size >= 0 {
+            sizes.insert(name, size);
+        }
+    }
+    sizes
+}
+
+/// `GET /api/monitor/stats` — each watch's storage, download status and
+/// activity over the last `days` (`watch_stats`).
+///
+/// An admin sees every watch; anyone else only their own. The provider a file
+/// came from is read off the watch events (this server does not carry
+/// `state.file_providers` yet).
+async fn monitor_stats(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Query(query): Query<StatsQuery>,
+) -> ApiResult<Json<Value>> {
+    let watches: Vec<MonitoredPlaylist> = state
+        .monitor
+        .list_playlists(scope_of(&principal))
+        .await
+        .map_err(internal)?
+        .into_iter()
+        .filter(|watch| watch.kind != KIND_PODCAST)
+        .collect();
+
+    let associations: Vec<Value> = state
+        .monitor
+        .list_all_downloaded_tracks()
+        .await
+        .map_err(internal)?
+        .iter()
+        .map(holding_value)
+        .collect();
+    let events: Vec<Value> = state
+        .monitor
+        .history()
+        .events(EventFilter::All)
+        .await
+        .map_err(internal)?
+        .iter()
+        .map(event_value)
+        .collect();
+    let failures = state
+        .monitor
+        .history()
+        .failure_counts()
+        .await
+        .map_err(internal)?;
+
+    let root = state.paths.download_dir.clone();
+    let names: Vec<String> = associations
+        .iter()
+        .filter_map(|row| {
+            row.get("filename")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .collect();
+    let sizes = tokio::task::spawn_blocking(move || watch_file_sizes(&root, &names))
+        .await
+        .unwrap_or_default();
+
+    let view = watch_stats(
+        &watches,
+        &associations,
+        &events,
+        &sizes,
+        chrono::Utc::now(),
+        query.days.unwrap_or(downtify_monitor::DEFAULT_DAYS),
+        None,
+        Some(&failures),
+    );
+    Ok(Json(view))
+}
+
+/// Whether *principal* may see a watch of *owner_id* by name
+/// (`_sees_watch`).
+fn sees_watch(principal: &Principal, owner_id: i64) -> bool {
+    principal.is_admin() || (principal.user_id != 0 && owner_id == principal.user_id)
+}
+
+/// `{user id: username}` for the admin-only owner labels (`access._usernames`).
+async fn usernames_of(state: &AppState) -> HashMap<i64, String> {
+    match state.stores.auth.list().await {
+        Ok(users) => users
+            .into_iter()
+            .map(|user| (user.id, user.username))
+            .collect(),
+        Err(_) => HashMap::new(),
+    }
+}
+
+/// What the provenance panel shows of a watch — enough to tell two watches of
+/// the same link apart (`_watch_summary`).
+fn watch_summary(watch: &Value, usernames: &HashMap<i64, String>) -> Value {
+    let owner_id = watch.get("user_id").and_then(Value::as_i64).unwrap_or(0);
+    json!({
+        "id": watch.get("id").cloned().unwrap_or(Value::Null),
+        "name": watch.get("name").cloned().unwrap_or(Value::Null),
+        "url": watch.get("url").cloned().unwrap_or(Value::Null),
+        "kind": watch.get("kind").cloned().unwrap_or(Value::Null),
+        "source": watch.get("source").cloned().unwrap_or(Value::Null),
+        "enabled": watch.get("enabled").cloned().unwrap_or(Value::Null),
+        "created_at": watch.get("created_at").cloned().unwrap_or(Value::Null),
+        "owner": usernames.get(&owner_id).cloned().unwrap_or_default(),
+    })
+}
+
+/// The `origin` of a file, as *principal* may see it: another account's watch
+/// keeps only when and whether it was a download, not whose (`_monitor_provenance`).
+fn shape_origin(origin: &Value, principal: &Principal, usernames: &HashMap<i64, String>) -> Value {
+    let Some(map) = origin.as_object() else {
+        return Value::Null;
+    };
+    let owner_id = map.get("user_id").and_then(Value::as_i64).unwrap_or(0);
+    if !sees_watch(principal, owner_id) {
+        return json!({
+            "hidden": true,
+            "at": map.get("at").cloned().unwrap_or(Value::Null),
+            "initial": map.get("initial").cloned().unwrap_or(Value::Null),
+            "estimated": map.get("estimated").cloned().unwrap_or(Value::Null),
+        });
+    }
+    let watch = map.get("watch").cloned().unwrap_or(Value::Null);
+    let mut shaped = map.clone();
+    shaped.remove("user_id");
+    shaped.insert(
+        "watch".into(),
+        if watch.is_null() {
+            Value::Null
+        } else {
+            watch_summary(&watch, usernames)
+        },
+    );
+    Value::Object(shaped)
+}
+
+/// `?file=` — the library file to trace in `GET /api/monitor/provenance`.
+#[derive(Debug, Deserialize)]
+struct ProvenanceQuery {
+    #[serde(default)]
+    file: String,
+}
+
+/// `GET /api/monitor/provenance` — which watch first downloaded a library file,
+/// and which hold it (`provenance`).
+async fn monitor_provenance(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Query(query): Query<ProvenanceQuery>,
+) -> ApiResult<Json<Value>> {
+    let name = downtify_monitor::watch_stats::norm_path(&query.file);
+    if name.is_empty() {
+        return Err(ApiError::BadRequest("A file is required".into()));
+    }
+    let history = state.monitor.history();
+    let holdings = history.holdings(&name, &[]).await.map_err(internal)?;
+    let events = history
+        .events(EventFilter::Files {
+            filename: Some(&name),
+            track_ids: &[],
+        })
+        .await
+        .map_err(internal)?;
+    // `state.track_index` (a song's old paths) is not carried by this server
+    // yet, so a file the watches only name by its old path is not followed.
+
+    let associations: Vec<Value> = holdings.iter().map(holding_value).collect();
+    let events: Vec<Value> = events.iter().map(event_value).collect();
+    let watch_rows = state.monitor.list_playlists(None).await.map_err(internal)?;
+    let watches_by_id: HashMap<i64, MonitoredPlaylist> = watch_rows
+        .iter()
+        .map(|watch| (watch.id, watch.clone()))
+        .collect();
+    let found = provenance(&associations, &events, &watches_by_id);
+
+    let usernames = if principal.is_admin() {
+        usernames_of(&state).await
+    } else {
+        HashMap::new()
+    };
+    let holder_rows = found["holders"].as_array().cloned().unwrap_or_default();
+    let mut watches: Vec<Value> = Vec::new();
+    for holder in &holder_rows {
+        let watch = holder.get("watch").cloned().unwrap_or(Value::Null);
+        let owner_id = watch.get("user_id").and_then(Value::as_i64).unwrap_or(0);
+        if !sees_watch(&principal, owner_id) {
+            continue;
+        }
+        let mut row = watch_summary(&watch, &usernames);
+        if let Some(map) = row.as_object_mut() {
+            map.insert(
+                "added_at".into(),
+                holder.get("added_at").cloned().unwrap_or(Value::Null),
+            );
+            map.insert(
+                "outcome".into(),
+                holder.get("outcome").cloned().unwrap_or(Value::Null),
+            );
+            map.insert(
+                "initial".into(),
+                holder.get("initial").cloned().unwrap_or(Value::Null),
+            );
+        }
+        watches.push(row);
+    }
+    let others = holder_rows.len() - watches.len();
+    let origin = shape_origin(&found["origin"], &principal, &usernames);
+
+    Ok(Json(json!({
+        "file": name,
+        "origin": origin,
+        "watches": watches,
+        "others": others,
+    })))
 }
 
 /// `GET /api/monitor/reconcile` — what the hourly sweep forgot lately, and a
@@ -816,5 +1095,113 @@ mod tests {
             release_types_from(&json!({ "release_types": [] })),
             Err(ApiError::BadRequest(_))
         ));
+    }
+
+    /// A signed-in principal for the scope checks.
+    fn principal(user_id: i64, role: &str) -> Principal {
+        Principal {
+            kind: crate::auth::PrincipalKind::Session,
+            scope: downtify_core::scopes::Scope::User,
+            device_id: String::new(),
+            user_id,
+            username: String::new(),
+            role: role.to_string(),
+        }
+    }
+
+    #[test]
+    fn only_admins_and_the_owner_see_a_watch() {
+        assert!(sees_watch(&principal(1, "admin"), 99));
+        assert!(sees_watch(&principal(5, "user"), 5));
+        assert!(!sees_watch(&principal(5, "user"), 6));
+        assert!(!sees_watch(&principal(0, "user"), 0));
+    }
+
+    #[test]
+    fn a_watch_summary_keeps_the_owner_name() {
+        let watch = json!({
+            "id": 3, "name": "Mix", "url": "u", "kind": "playlist",
+            "source": "spotify", "enabled": true, "created_at": "2026-01-01T00:00:00Z",
+            "user_id": 7,
+        });
+        let usernames = HashMap::from([(7i64, "daison".to_string())]);
+        let summary = watch_summary(&watch, &usernames);
+        assert_eq!(summary["id"], json!(3));
+        assert_eq!(summary["owner"], json!("daison"));
+        assert_eq!(summary["source"], json!("spotify"));
+        // No name means an empty owner.
+        let unknown = watch_summary(&json!({ "user_id": 8 }), &usernames);
+        assert_eq!(unknown["owner"], json!(""));
+    }
+
+    #[test]
+    fn another_accounts_origin_stays_anonymous() {
+        let origin = json!({
+            "watch": { "user_id": 2, "id": 4 },
+            "watch_id": 4, "user_id": 2, "name": "Theirs",
+            "at": "2026-01-01T00:00:00Z", "provider": "youtube",
+            "initial": false, "estimated": false,
+        });
+        let hidden = shape_origin(&origin, &principal(1, "user"), &HashMap::new());
+        assert_eq!(hidden["hidden"], json!(true));
+        assert_eq!(hidden["at"], json!("2026-01-01T00:00:00Z"));
+        assert!(hidden.get("watch").is_none());
+
+        // The owner sees the watch, summarised, and loses `user_id`.
+        let seen = shape_origin(&origin, &principal(2, "user"), &HashMap::new());
+        assert!(seen.get("hidden").is_none());
+        assert!(seen.get("user_id").is_none());
+        assert_eq!(seen["watch"]["id"], json!(4));
+        assert_eq!(seen["watch_id"], json!(4));
+    }
+
+    #[test]
+    fn the_file_sizes_of_the_watches_skip_what_is_gone() {
+        let root = std::env::temp_dir().join(format!("downtify-sizes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("Coldplay")).unwrap();
+        std::fs::write(root.join("Coldplay/Yellow.mp3"), b"12345").unwrap();
+        let sizes = watch_file_sizes(
+            &root,
+            &[
+                "Coldplay/Yellow.mp3".into(),
+                "Coldplay/Gone.mp3".into(),
+                "Coldplay/Yellow.mp3".into(),
+            ],
+        );
+        assert_eq!(sizes.len(), 1);
+        assert_eq!(sizes["Coldplay/Yellow.mp3"], 5);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_holding_and_an_event_serialize_their_fields() {
+        let holding = Holding {
+            playlist_id: 2,
+            track_id: "t".into(),
+            filename: Some("a.mp3".into()),
+            downloaded_at: "2026-01-01T00:00:00Z".into(),
+        };
+        let row = holding_value(&holding);
+        assert_eq!(row["playlist_id"], json!(2));
+        assert_eq!(row["track_spotify_id"], json!("t"));
+        assert_eq!(row["filename"], json!("a.mp3"));
+
+        let event = WatchEvent {
+            playlist_id: 2,
+            watch_key: "k".into(),
+            watch_name: "Mix".into(),
+            user_id: 1,
+            track_id: "t".into(),
+            outcome: "downloaded".into(),
+            filename: None,
+            provider: "deezer".into(),
+            initial: false,
+            happened_at: "2026-01-01T00:00:00Z".into(),
+        };
+        let row = event_value(&event);
+        assert_eq!(row["watch_key"], json!("k"));
+        assert_eq!(row["filename"], Value::Null);
+        assert_eq!(row["provider"], json!("deezer"));
     }
 }
