@@ -19,16 +19,23 @@
 //! (the link classifiers a watch's source is read off), `downtify-download` and
 //! `downtify-library`, so it stays independently testable.
 
+pub mod artist_release_store;
 pub mod reconcile_log;
 pub mod retry_backoff;
 pub mod store;
 pub mod watch;
+pub mod watch_history;
 
+pub use artist_release_store::ArtistReleaseStore;
 pub use reconcile_log::{ReconcileLog, ReconcileStatus};
 pub use retry_backoff::{MAX_WAIT, MIN_WAIT, WAIT_SHARE};
-pub use store::{MonitorStore, WatchUpdate};
+pub use store::{HeldTrack, MissingFile, MonitorStore, WatchUpdate};
 pub use watch::{
     KIND_ARTIST, KIND_PLAYLIST, KIND_PODCAST, MONITOR_LOOP_INTERVAL, MonitoredPlaylist,
     RECONCILE_LOOP_INTERVAL, SOURCE_DEEZER, SOURCE_LISTENBRAINZ, SOURCE_MUSICBRAINZ,
     SOURCE_SPOTIFY, SOURCE_YOUTUBE_MUSIC, WATCH_CHECK_BUDGET_SECONDS,
+};
+pub use watch_history::{
+    OUTCOME_DOWNLOADED, OUTCOME_LINKED, OUTCOME_UNKNOWN, WatchEvent, WatchFailure,
+    WatchHistoryStore,
 };
