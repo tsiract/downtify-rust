@@ -562,6 +562,44 @@ pub fn watch_kinds(
     }
 }
 
+/// The MusicBrainz release kinds a watch may let in, in listing order.
+pub fn musicbrainz_kind_names() -> Vec<&'static str> {
+    musicbrainz::KINDS.iter().map(|(name, _)| *name).collect()
+}
+
+/// A watch's `musicbrainz_kinds` from a request body (`_musicbrainz_kinds_from`):
+/// `Ok(None)` to follow the setting, `Ok(Some(...))` for a list of kind names
+/// stored comma-separated in listing order, `Err(message)` for anything else
+/// (the route answers `400`).
+pub fn musicbrainz_kinds_from(value: &Value) -> Result<Option<String>, String> {
+    let names = musicbrainz_kind_names();
+    let invalid = || format!("musicbrainz_kinds is a list of: {}", names.join(", "));
+    match value {
+        Value::Null => Ok(None),
+        Value::Array(items) => {
+            let given: Vec<String> = items
+                .iter()
+                .map(|item| match item {
+                    Value::String(text) => text.clone(),
+                    other => other.to_string(),
+                })
+                .collect();
+            if given.iter().any(|name| !names.contains(&name.as_str())) {
+                return Err(invalid());
+            }
+            let wanted: HashSet<&str> = given.iter().map(String::as_str).collect();
+            Ok(Some(
+                names
+                    .into_iter()
+                    .filter(|name| wanted.contains(name))
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ))
+        }
+        _ => Err(invalid()),
+    }
+}
+
 /// Whether the watch's own rules download *album*: one of its release *types*,
 /// and only secondary types it lets in.
 pub fn follows_watch(
@@ -1094,6 +1132,24 @@ mod tests {
 
     fn kinds(items: &[&str]) -> HashSet<String> {
         items.iter().map(|item| item.to_string()).collect()
+    }
+
+    #[test]
+    fn kinds_from_a_request_keep_the_listing_order() {
+        // Names are joined in `KINDS` order, not the request's.
+        assert_eq!(
+            musicbrainz_kinds_from(&json!(["soundtrack", "mixtape", "live"])).unwrap(),
+            Some("mixtape,soundtrack,live".to_string())
+        );
+        assert_eq!(musicbrainz_kinds_from(&Value::Null).unwrap(), None);
+    }
+
+    #[test]
+    fn an_unknown_kind_is_refused() {
+        let message = musicbrainz_kinds_from(&json!(["mixtape", "b-side"])).unwrap_err();
+        assert!(message.starts_with("musicbrainz_kinds is a list of: "));
+        // Not a list at all is refused too.
+        assert!(musicbrainz_kinds_from(&json!("mixtape")).is_err());
     }
 
     fn release(name: &str, release_type: &str, album_id: &str) -> CatalogueRow {

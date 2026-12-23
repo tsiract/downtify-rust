@@ -51,6 +51,7 @@ pub mod watch_stats;
 
 pub use artist_catalogue::{
     ArtistCatalogue, CHOICES, CatalogueRow, CatalogueTrack, LibrarySongs, catalogue_view,
+    musicbrainz_kind_names, musicbrainz_kinds_from,
 };
 pub use artist_release_store::ArtistReleaseStore;
 pub use artist_suggestions::{LISTEN_HALF_LIFE_DAYS, artist_candidates, artist_suggestions};

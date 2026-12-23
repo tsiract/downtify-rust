@@ -15,17 +15,18 @@
 
 use std::collections::{HashMap, HashSet};
 
-use axum::extract::{Extension, Path as UrlPath, State};
-use axum::routing::{get, post};
+use axum::extract::{Extension, Path as UrlPath, Request, State};
+use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use serde_json::{Value, json};
 
+use downtify_monitor::watch::normalize_release_types;
 use downtify_monitor::watch_progress::{
     add_up, artist_progress, held_by_watch, playlist_progress, progress_row, repeats_by_watch,
 };
 use downtify_monitor::{
-    KIND_ARTIST, KIND_PLAYLIST, KIND_PODCAST, LibrarySongs, MonitoredPlaylist, artist_releases,
-    artist_watches, reads, wanted_view,
+    CHOICES, KIND_ARTIST, KIND_PLAYLIST, KIND_PODCAST, LibrarySongs, MonitoredPlaylist,
+    WatchUpdate, artist_releases, artist_watches, musicbrainz_kinds_from, reads, wanted_view,
 };
 
 use crate::auth::Principal;
@@ -36,10 +37,21 @@ use crate::state::AppState;
 /// The monitor read routes.
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/api/monitor/playlists", get(list_playlists))
+        .route(
+            "/api/monitor/playlists",
+            get(list_playlists).patch(update_playlists),
+        )
+        .route(
+            "/api/monitor/playlists/{playlist_id}",
+            patch(update_watch).delete(delete_watch),
+        )
         .route(
             "/api/monitor/playlists/{playlist_id}/releases",
-            get(watch_releases),
+            get(watch_releases).patch(switch_releases),
+        )
+        .route(
+            "/api/monitor/playlists/{playlist_id}/failures",
+            delete(forget_failures),
         )
         .route("/api/monitor/progress", get(progress))
         .route("/api/monitor/reconcile", get(reconcile_status))
@@ -55,6 +67,42 @@ fn internal(err: impl std::fmt::Display) -> ApiError {
 /// The persisted settings as a JSON object (`state.settings`).
 fn settings_value(state: &AppState) -> Value {
     Value::Object(state.settings.all())
+}
+
+/// The body of a request as an object (`{}` for anything else).
+async fn read_json(request: Request) -> Value {
+    let bytes = match axum::body::to_bytes(request.into_body(), 1 << 20).await {
+        Ok(bytes) => bytes,
+        Err(_) => return json!({}),
+    };
+    serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}))
+}
+
+/// Python truthiness for a JSON value.
+fn truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(flag) => *flag,
+        Value::Number(number) => number.as_f64().is_some_and(|n| n != 0.0),
+        Value::String(text) => !text.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(map) => !map.is_empty(),
+    }
+}
+
+/// `int(payload[...])`, Python's `int()` on the JSON numbers a request sends.
+fn int_of(value: &Value) -> i64 {
+    match value {
+        Value::Number(number) => number.as_i64().unwrap_or_else(|| {
+            number
+                .as_f64()
+                .map(|n| n.trunc() as i64)
+                .unwrap_or_default()
+        }),
+        Value::Bool(flag) => i64::from(*flag),
+        Value::String(text) => text.trim().parse().unwrap_or_default(),
+        _ => 0,
+    }
 }
 
 /// The id scope a request may read: every watch for an admin, only their own
@@ -124,12 +172,7 @@ async fn watch_releases(
     Extension(principal): Extension<Principal>,
     UrlPath(playlist_id): UrlPath<i64>,
 ) -> ApiResult<Json<Value>> {
-    let watch = watch_for(&state, &principal, playlist_id).await?;
-    if watch.kind != KIND_ARTIST {
-        return Err(ApiError::BadRequest(
-            "Only an artist watch has releases".into(),
-        ));
-    }
+    let watch = artist_watch_for(&state, &principal, playlist_id).await?;
     let songs = library_songs(&state).await;
     let view = artist_releases(
         &state.monitor,
@@ -290,6 +333,301 @@ async fn wanted(
     Ok(Json(view))
 }
 
+/// The watch `playlist_id`, when it exists, *principal* may touch it and it is
+/// an artist watch (`_artist_watch_for_request`).
+async fn artist_watch_for(
+    state: &AppState,
+    principal: &Principal,
+    playlist_id: i64,
+) -> Result<MonitoredPlaylist, ApiError> {
+    let watch = watch_for(state, principal, playlist_id).await?;
+    if watch.kind != KIND_ARTIST {
+        return Err(ApiError::BadRequest(
+            "Only an artist watch has releases".into(),
+        ));
+    }
+    Ok(watch)
+}
+
+// ── Editing the watches ─────────────────────────────────────────────────
+
+/// Most watches one bulk edit may name (`MONITOR_BULK_LIMIT`).
+const MONITOR_BULK_LIMIT: usize = 5000;
+
+/// A watch id from a request body, `None` for anything that is not one.
+fn watch_id_of(value: &Value) -> Option<i64> {
+    match value {
+        Value::Number(number) => number
+            .as_i64()
+            .or_else(|| number.as_f64().map(|n| n.trunc() as i64)),
+        Value::String(text) => text.trim().parse().ok(),
+        Value::Bool(flag) => Some(i64::from(*flag)),
+        _ => None,
+    }
+}
+
+/// `release_types` from a body, in its stored form; every type when it isn't
+/// given, `400` for a list that names none (`_release_types_from`).
+fn release_types_from(payload: &Value) -> Result<String, ApiError> {
+    let Some(value) = payload.get("release_types") else {
+        return Ok(downtify_monitor::watch::ALL_RELEASE_TYPES.to_string());
+    };
+    let types = normalize_release_types(value);
+    if types.is_empty() {
+        return Err(ApiError::BadRequest(
+            "Choose at least one kind of release: album, single or ep".into(),
+        ));
+    }
+    Ok(types)
+}
+
+/// `PATCH /api/monitor/playlists` — give several watches the same
+/// `interval_minutes` and/or `enabled` at once; ids that don't exist or belong
+/// to another account are left out and listed under `missing`.
+async fn update_playlists(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    request: Request,
+) -> ApiResult<Json<Value>> {
+    let payload = read_json(request).await;
+    let raw_ids = match payload.get("ids") {
+        Some(Value::Array(ids)) if !ids.is_empty() => ids.clone(),
+        _ => {
+            return Err(ApiError::BadRequest(
+                "ids is a non-empty list of watch ids".into(),
+            ));
+        }
+    };
+    if raw_ids.len() > MONITOR_BULK_LIMIT {
+        return Err(ApiError::BadRequest(format!(
+            "At most {MONITOR_BULK_LIMIT} watches at once"
+        )));
+    }
+    let mut ids: Vec<i64> = Vec::new();
+    for value in &raw_ids {
+        let Some(id) = watch_id_of(value) else {
+            return Err(ApiError::BadRequest(
+                "ids is a non-empty list of watch ids".into(),
+            ));
+        };
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+
+    let mut update = WatchUpdate::default();
+    let mut changes = false;
+    if payload.get("interval_minutes").is_some() {
+        let interval = int_of(&payload["interval_minutes"]);
+        if interval < 1 {
+            return Err(ApiError::BadRequest(
+                "interval_minutes is a positive number of minutes".into(),
+            ));
+        }
+        update.interval_minutes = Some(interval);
+        changes = true;
+    }
+    if payload.get("enabled").is_some() {
+        update.enabled = Some(truthy(&payload["enabled"]));
+        changes = true;
+    }
+    if !changes {
+        return Err(ApiError::BadRequest(
+            "Nothing to change: send interval_minutes or enabled".into(),
+        ));
+    }
+
+    let mut updated: Vec<Value> = Vec::new();
+    let mut missing: Vec<Value> = Vec::new();
+    for id in ids {
+        if watch_for(&state, &principal, id).await.is_err() {
+            missing.push(json!(id));
+            continue;
+        }
+        match state
+            .monitor
+            .update_playlist(id, &update)
+            .await
+            .map_err(internal)?
+        {
+            Some(watch) => updated.push(watch.to_dict()),
+            None => missing.push(json!(id)),
+        }
+    }
+    Ok(Json(json!({ "updated": updated, "missing": missing })))
+}
+
+/// `PATCH /api/monitor/playlists/{id}` — a watch's interval, enabled state and
+/// (artist watches) its release filters.
+///
+/// A `url` in the body retargets a watch in the Python route; that needs the
+/// link resolver and is left to the slice that brings the check engine, so a
+/// `url` here is ignored. A filter change would start a check right away; with
+/// no engine yet the next sweep picks it up.
+async fn update_watch(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    UrlPath(playlist_id): UrlPath<i64>,
+    request: Request,
+) -> ApiResult<Json<Value>> {
+    let payload = read_json(request).await;
+    let current = watch_for(&state, &principal, playlist_id).await?;
+
+    let mut update = WatchUpdate::default();
+    if payload.get("interval_minutes").is_some() {
+        update.interval_minutes = Some(int_of(&payload["interval_minutes"]));
+    }
+    if payload.get("enabled").is_some() {
+        update.enabled = Some(truthy(&payload["enabled"]));
+    }
+
+    if let Some(value) = payload.get("musicbrainz_kinds") {
+        if current.kind != KIND_ARTIST {
+            return Err(ApiError::BadRequest(
+                "Release kinds only apply to artist watches".into(),
+            ));
+        }
+        update.musicbrainz_kinds =
+            Some(musicbrainz_kinds_from(value).map_err(ApiError::BadRequest)?);
+    }
+
+    let mut new_only: Option<bool> = None;
+    if payload.get("release_types").is_some() || payload.get("new_only").is_some() {
+        if current.kind != KIND_ARTIST {
+            return Err(ApiError::BadRequest(
+                "Release filters only apply to artist watches".into(),
+            ));
+        }
+        if payload.get("release_types").is_some() {
+            update.release_types = Some(release_types_from(&payload)?);
+        }
+        if let Some(value) = payload.get("new_only") {
+            new_only = Some(truthy(value));
+        }
+    }
+
+    // `set_new_only` also drops the skipped albums and touches the baseline.
+    if let Some(flag) = new_only {
+        state
+            .monitor
+            .set_new_only(playlist_id, flag)
+            .await
+            .map_err(internal)?;
+    }
+    let updated = state
+        .monitor
+        .update_playlist(playlist_id, &update)
+        .await
+        .map_err(internal)?;
+    match updated {
+        Some(watch) => Ok(Json(watch.to_dict())),
+        None => Err(ApiError::NotFound("Monitored playlist not found".into())),
+    }
+}
+
+/// `DELETE /api/monitor/playlists/{id}` — stop watching one.
+async fn delete_watch(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    UrlPath(playlist_id): UrlPath<i64>,
+) -> ApiResult<Json<Value>> {
+    watch_for(&state, &principal, playlist_id).await?;
+    let deleted = state
+        .monitor
+        .delete_playlist(playlist_id)
+        .await
+        .map_err(internal)?;
+    if !deleted {
+        return Err(ApiError::NotFound("Monitored playlist not found".into()));
+    }
+    Ok(Json(json!({ "deleted": true, "id": playlist_id })))
+}
+
+/// `DELETE /api/monitor/playlists/{id}/failures` — forget a watch's failing
+/// songs so its next checks show only what still fails.
+async fn forget_failures(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    UrlPath(playlist_id): UrlPath<i64>,
+) -> ApiResult<Json<Value>> {
+    let watch = watch_for(&state, &principal, playlist_id).await?;
+    let removed = state
+        .monitor
+        .history()
+        .forget_failures(watch.id)
+        .await
+        .map_err(internal)?;
+    Ok(Json(json!({ "removed": removed })))
+}
+
+/// `PATCH /api/monitor/playlists/{id}/releases` — switch releases of an artist
+/// watch on (`on`), off (`off`) or back to following it (`''`), then answer the
+/// releases as `GET` does. Switching on would start a check; deferred with the
+/// engine.
+async fn switch_releases(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    UrlPath(playlist_id): UrlPath<i64>,
+    request: Request,
+) -> ApiResult<Json<Value>> {
+    let watch = artist_watch_for(&state, &principal, playlist_id).await?;
+    let payload = read_json(request).await;
+    let album_ids: Vec<String> = match payload.get("album_ids") {
+        Some(Value::Array(ids)) if !ids.is_empty() => ids
+            .iter()
+            .map(|item| match item {
+                Value::String(text) if !text.is_empty() => Some(text.clone()),
+                _ => None,
+            })
+            .collect::<Option<Vec<String>>>()
+            .ok_or_else(|| {
+                ApiError::BadRequest("Send album_ids and a choice: 'on', 'off' or ''".into())
+            })?,
+        _ => {
+            return Err(ApiError::BadRequest(
+                "Send album_ids and a choice: 'on', 'off' or ''".into(),
+            ));
+        }
+    };
+    let choice = payload
+        .get("choice")
+        .and_then(Value::as_str)
+        .filter(|choice| CHOICES.contains(choice))
+        .ok_or_else(|| {
+            ApiError::BadRequest("Send album_ids and a choice: 'on', 'off' or ''".into())
+        })?;
+
+    let changed = state
+        .catalogue
+        .set_choice(watch.id, &album_ids, choice)
+        .await
+        .map_err(internal)?;
+    if changed == 0 {
+        return Err(ApiError::NotFound("The watch lists no such release".into()));
+    }
+    if choice == "on" {
+        state
+            .catalogue
+            .forget_skipped(watch.id, &album_ids)
+            .await
+            .map_err(internal)?;
+    }
+
+    let songs = library_songs(&state).await;
+    let view = artist_releases(
+        &state.monitor,
+        &state.catalogue,
+        &watch,
+        &settings_value(&state),
+        Some(&songs as &dyn LibrarySongs),
+        None,
+        false,
+    )
+    .await
+    .map_err(internal)?;
+    Ok(Json(view))
+}
+
 // ── The library listing the release states are counted against ───────────
 
 /// The library as [`LibrarySongs`] sees it, read once for a whole request.
@@ -424,5 +762,59 @@ mod tests {
     #[test]
     fn matching_folds_case_and_whitespace() {
         assert_eq!(fold("  Boards of Canada "), "boards of canada");
+    }
+
+    #[test]
+    fn truthiness_follows_python() {
+        assert!(!truthy(&Value::Null));
+        assert!(!truthy(&json!(false)));
+        assert!(truthy(&json!(true)));
+        assert!(!truthy(&json!(0)));
+        assert!(truthy(&json!(1)));
+        assert!(!truthy(&json!("")));
+        assert!(truthy(&json!("x")));
+        assert!(!truthy(&json!([])));
+        assert!(truthy(&json!([0])));
+        assert!(!truthy(&json!({})));
+        assert!(truthy(&json!({ "a": 1 })));
+    }
+
+    #[test]
+    fn int_of_reads_the_numbers_a_body_sends() {
+        assert_eq!(int_of(&json!(15)), 15);
+        assert_eq!(int_of(&json!(15.9)), 15);
+        assert_eq!(int_of(&json!(true)), 1);
+        assert_eq!(int_of(&json!(false)), 0);
+        assert_eq!(int_of(&json!(" 42 ")), 42);
+        assert_eq!(int_of(&json!("nope")), 0);
+        assert_eq!(int_of(&Value::Null), 0);
+    }
+
+    #[test]
+    fn a_watch_id_reads_from_a_number_or_a_string() {
+        assert_eq!(watch_id_of(&json!(7)), Some(7));
+        assert_eq!(watch_id_of(&json!(7.9)), Some(7));
+        assert_eq!(watch_id_of(&json!("8")), Some(8));
+        assert_eq!(watch_id_of(&json!(true)), Some(1));
+        assert_eq!(watch_id_of(&json!("x")), None);
+        assert_eq!(watch_id_of(&Value::Null), None);
+        assert_eq!(watch_id_of(&json!([1])), None);
+    }
+
+    #[test]
+    fn release_types_default_to_every_kind() {
+        assert_eq!(
+            release_types_from(&json!({})).unwrap(),
+            downtify_monitor::watch::ALL_RELEASE_TYPES
+        );
+        // A given list is normalized and de-duplicated.
+        assert_eq!(
+            release_types_from(&json!({ "release_types": ["ep", "album", "album"] })).unwrap(),
+            "album,ep"
+        );
+        assert!(matches!(
+            release_types_from(&json!({ "release_types": [] })),
+            Err(ApiError::BadRequest(_))
+        ));
     }
 }
