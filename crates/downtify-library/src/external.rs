@@ -555,6 +555,19 @@ pub fn effective_external_library(settings: &Map<String, Value>) -> ExternalLibr
     }
 }
 
+/// The configured slskd source folder (`settings.slskd.source_dir`), trimmed,
+/// when it names one.
+pub fn slskd_dir_from_settings(settings: &Map<String, Value>) -> Option<PathBuf> {
+    settings
+        .get("slskd")
+        .and_then(Value::as_object)
+        .and_then(|block| block.get("source_dir"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|source| !source.is_empty())
+        .map(PathBuf::from)
+}
+
 /// Folders to scan, skipping ones already covered by downloads/slskd.
 pub fn extra_dirs_from_settings(
     settings: &Map<String, Value>,

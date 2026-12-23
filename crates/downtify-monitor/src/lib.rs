@@ -14,6 +14,9 @@
 //!   whole-day intervals to `DOWNTIFY_MONITOR_SYNC_TIME` (`RULE-24`, `OPS-08`);
 //! * [`check_budget`] — how long one scheduled check may spend starting
 //!   downloads before the watch waits for the next sweep (`OPS-08`, `RULE-25`);
+//! * [`reconcile`] — the hourly sweep that forgets a watch's downloaded song
+//!   once its file is gone, and the held sweep that waits for an admin when a
+//!   folder looks away rather than deleted (`FAIL-209`, `FAIL-210`, `OPS-09`);
 //! * [`store`] — the `monitor` database: the watches themselves, what each has
 //!   downloaded and which releases an artist watch has already dealt with.
 //!
@@ -26,6 +29,7 @@ pub mod artist_release_store;
 pub mod artist_suggestions;
 pub mod check_budget;
 pub mod discovery_rotation;
+pub mod reconcile;
 pub mod reconcile_log;
 pub mod release_files;
 pub mod retry_backoff;
@@ -43,6 +47,7 @@ pub use artist_release_store::ArtistReleaseStore;
 pub use artist_suggestions::{LISTEN_HALF_LIFE_DAYS, artist_candidates, artist_suggestions};
 pub use check_budget::{CheckBudget, budget_spent, checked_now, with_budget};
 pub use discovery_rotation::{DiscoveryRotation, Navidrome, SongFacts, decide};
+pub use reconcile::{ReconcileRoots, forgotten_rows, reconcile_downloaded_tracks, reconcile_loop};
 pub use reconcile_log::{ReconcileLog, ReconcileStatus};
 pub use release_files::matches_release;
 pub use retry_backoff::{MAX_WAIT, MIN_WAIT, WAIT_SHARE};

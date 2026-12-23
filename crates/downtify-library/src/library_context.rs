@@ -22,7 +22,7 @@ use crate::catalog::{
     AlbumRow, ArtistRow, Entry, HomeSummary, VideoCounts, albums_index, artists_index,
     home_summary, song_key,
 };
-use crate::external::{extra_dirs_from_settings, fold_library_entries};
+use crate::external::{extra_dirs_from_settings, fold_library_entries, slskd_dir_from_settings};
 use crate::metadata::library_entry_for_file;
 use crate::metadata_cache::LibraryMetadataCache;
 use crate::track_index::TrackIndex;
@@ -87,14 +87,7 @@ pub fn library_context_from_state(
     hidden_files: HashSet<String>,
     hidden_resolved: HashSet<String>,
 ) -> LibraryContext {
-    let slskd_dir = settings
-        .get("slskd")
-        .and_then(Value::as_object)
-        .and_then(|block| block.get("source_dir"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|source| !source.is_empty())
-        .map(PathBuf::from);
+    let slskd_dir = slskd_dir_from_settings(settings);
     let extra_dirs = extra_dirs_from_settings(settings, &download_dir, slskd_dir.as_deref());
     let primary = settings
         .get("external_library")
