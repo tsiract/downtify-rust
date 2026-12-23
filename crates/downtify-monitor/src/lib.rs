@@ -21,17 +21,20 @@
 
 pub mod artist_catalogue;
 pub mod artist_release_store;
+pub mod discovery_rotation;
 pub mod reconcile_log;
 pub mod release_files;
 pub mod retry_backoff;
 pub mod store;
 pub mod watch;
 pub mod watch_history;
+pub mod watch_progress;
 
 pub use artist_catalogue::{
     ArtistCatalogue, CHOICES, CatalogueRow, CatalogueTrack, LibrarySongs, catalogue_view,
 };
 pub use artist_release_store::ArtistReleaseStore;
+pub use discovery_rotation::{DiscoveryRotation, Navidrome, SongFacts, decide};
 pub use reconcile_log::{ReconcileLog, ReconcileStatus};
 pub use release_files::matches_release;
 pub use retry_backoff::{MAX_WAIT, MIN_WAIT, WAIT_SHARE};
@@ -44,4 +47,8 @@ pub use watch::{
 pub use watch_history::{
     OUTCOME_DOWNLOADED, OUTCOME_LINKED, OUTCOME_UNKNOWN, WatchEvent, WatchFailure,
     WatchHistoryStore,
+};
+pub use watch_progress::{
+    Progress, add_up, artist_progress, held_by_watch, playlist_progress, progress_row,
+    repeats_by_watch,
 };
