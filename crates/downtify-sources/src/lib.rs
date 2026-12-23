@@ -15,12 +15,14 @@
 
 pub mod apple_music;
 pub mod audio_formats;
+pub mod deemix;
 pub mod deezer;
 pub mod error;
 pub mod http;
 pub mod itunes;
 pub mod matching;
 pub mod quality_ladder;
+pub mod slskd;
 pub mod song;
 pub mod soundcloud;
 pub mod spotify;
