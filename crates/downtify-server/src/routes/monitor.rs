@@ -29,8 +29,9 @@ use downtify_monitor::watch_progress::{
 };
 use downtify_monitor::{
     CHOICES, EventFilter, Holding, KIND_ARTIST, KIND_PLAYLIST, KIND_PODCAST, LibrarySongs,
-    MonitoredPlaylist, WatchEvent, WatchUpdate, artist_releases, artist_watches,
-    musicbrainz_kinds_from, provenance, reads, wanted_view, watch_stats,
+    MonitoredPlaylist, QueuePause, ReconcileRoots, WatchEvent, WatchUpdate, artist_releases,
+    artist_watches, musicbrainz_kinds_from, provenance, reads, reconcile_downloaded_tracks,
+    wanted_view, watch_stats,
 };
 
 use crate::auth::Principal;
@@ -61,6 +62,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/monitor/stats", get(monitor_stats))
         .route("/api/monitor/provenance", get(monitor_provenance))
         .route("/api/monitor/reconcile", get(reconcile_status))
+        .route("/api/monitor/reconcile/forget", post(reconcile_forget))
         .route("/api/monitor/reconcile/clear", post(reconcile_clear))
         .route("/api/monitor/wanted", get(wanted))
 }
@@ -581,6 +583,38 @@ async fn reconcile_status(State(state): State<AppState>) -> ApiResult<Json<Value
 async fn reconcile_clear(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     state.reconcile_log.clear();
     Ok(Json(state.reconcile_log.status().to_value()))
+}
+
+/// The reconcile log with how many songs this sweep forgot
+/// (`monitor_reconcile_forget`).
+fn with_forgotten(status: Value, removed: usize) -> Value {
+    let mut status = status;
+    if let Some(map) = status.as_object_mut() {
+        map.insert("forgotten".into(), Value::from(removed as i64));
+    }
+    status
+}
+
+/// `POST /api/monitor/reconcile/forget` — sweep now and forget every missing
+/// song, however many: what an admin asks for once a held sweep's songs really
+/// are gone (`monitor_reconcile_forget`).
+///
+/// Python refuses with `503` while no downloader is up; the sweep reads the
+/// filesystem only, so it runs without one here. The scan never waits on the
+/// queue with `allow_many` (an admin asked for it), so a fresh [`QueuePause`]
+/// stands in for the downloader's switch.
+async fn reconcile_forget(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+    let pause = QueuePause::new();
+    let roots =
+        ReconcileRoots::from_settings(&state.settings.all(), state.paths.download_dir.clone());
+    let removed =
+        reconcile_downloaded_tracks(&state.monitor, &pause, &state.reconcile_log, &roots, true)
+            .await
+            .map_err(internal)?;
+    Ok(Json(with_forgotten(
+        state.reconcile_log.status().to_value(),
+        removed,
+    )))
 }
 
 /// `GET /api/monitor/wanted` — the wanted list across the enabled artist
@@ -1172,6 +1206,14 @@ mod tests {
         assert_eq!(sizes.len(), 1);
         assert_eq!(sizes["Coldplay/Yellow.mp3"], 5);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn forgetting_reports_how_many_the_sweep_removed() {
+        let status = json!({ "last": null, "held": null, "removed": [] });
+        let with = with_forgotten(status, 3);
+        assert_eq!(with["forgotten"], json!(3));
+        assert!(with.get("last").is_some());
     }
 
     #[test]

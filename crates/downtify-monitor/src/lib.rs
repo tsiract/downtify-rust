@@ -56,7 +56,11 @@ pub use artist_catalogue::{
 pub use artist_release_store::ArtistReleaseStore;
 pub use artist_suggestions::{LISTEN_HALF_LIFE_DAYS, artist_candidates, artist_suggestions};
 pub use check_budget::{CheckBudget, budget_spent, checked_now, start_budget, with_budget};
+// The queue switch the sweeps read, re-exported so a caller of
+// [`reconcile_downloaded_tracks`] or [`monitor_loop`] need not depend on
+// `downtify-download` directly.
 pub use discovery_rotation::{DiscoveryRotation, Navidrome, SongFacts, decide};
+pub use downtify_download::QueuePause;
 pub use monitor_loop::{EngineFuture, WatchEngine, monitor_loop};
 pub use reconcile::{ReconcileRoots, forgotten_rows, reconcile_downloaded_tracks, reconcile_loop};
 pub use reconcile_log::{ReconcileLog, ReconcileStatus};
