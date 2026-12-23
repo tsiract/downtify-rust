@@ -14,6 +14,7 @@ downtify-db.workspace = true
 downtify-sources.workspace = true
 downtify-download.workspace = true
 downtify-library.workspace = true
+downtify-tagging.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

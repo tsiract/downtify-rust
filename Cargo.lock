@@ -604,6 +604,7 @@ dependencies = [
  "downtify-download",
  "downtify-library",
  "downtify-sources",
+ "downtify-tagging",
  "regex",
  "serde",
  "serde_json",

@@ -17,6 +17,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use axum::extract::{Extension, Path as UrlPath, Query, Request, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use serde::Deserialize;
@@ -27,6 +29,7 @@ use downtify_library::catalog::Entry;
 use downtify_library::library_context::{LibraryContext, list_entries_for_stored_paths};
 use downtify_monitor::retry_backoff::Backoff;
 use downtify_monitor::watch::normalize_release_types;
+use downtify_monitor::watch_cover::{saved_watch_cover, watch_cover_url};
 use downtify_monitor::watch_progress::{
     add_up, artist_progress, held_by_watch, playlist_progress, progress_row, repeats_by_watch,
 };
@@ -65,6 +68,10 @@ pub fn router() -> Router<AppState> {
         .route(
             "/api/monitor/playlists/{playlist_id}/tracks",
             get(watch_tracks),
+        )
+        .route(
+            "/api/monitor/playlists/{playlist_id}/cover",
+            get(watch_cover),
         )
         .route(
             "/api/monitor/playlists/{playlist_id}/failures",
@@ -1182,6 +1189,78 @@ async fn failure_rows(state: &AppState, playlist_id: i64) -> Result<Vec<Value>, 
             })
         })
         .collect())
+}
+
+// ── A watched playlist's cover ──────────────────────────────────────────
+
+/// `GET /api/monitor/playlists/{playlist_id}/cover` — the watch's picture.
+///
+/// The cover saved beside its M3U when it is there, else a `302` to the one its
+/// service shows (looked up once and remembered); `404` `No cover` for an artist
+/// or when there is neither, so the page keeps the initials (`API-13-04`).
+async fn watch_cover(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    UrlPath(playlist_id): UrlPath<i64>,
+) -> Response {
+    let watch = match watch_for(&state, &principal, playlist_id).await {
+        Ok(watch) => watch,
+        Err(ApiError::NotFound(_)) => return no_cover(),
+        Err(other) => return other.into_response(),
+    };
+    if watch.kind != KIND_PLAYLIST {
+        return no_cover();
+    }
+    // Where the downloader would have saved the cover (it mirrors the M3U's
+    // placement into artist/album folders or a per-playlist one).
+    let organize = state.settings.flag("organize_by_artist", true)
+        || state.settings.flag("organize_by_album", true);
+    if let Some(saved) = saved_watch_cover(&state.paths.download_dir, organize, &watch)
+        && let Ok(bytes) = tokio::fs::read(&saved).await
+    {
+        return cover_image(bytes);
+    }
+    let url = watch_cover_url(&watch).await;
+    if url.is_empty() {
+        return no_cover();
+    }
+    cover_redirect(&url)
+}
+
+/// A watched playlist's cover is private to the caller and cacheable for an
+/// hour (`monitor.py:464`).
+const MONITOR_COVER_CACHE: &str = "private, max-age=3600";
+
+/// The `404` a watch with no cover answers.
+fn no_cover() -> Response {
+    ApiError::NotFound("No cover".into()).into_response()
+}
+
+/// The saved cover as a JPEG, however the file was named (`image/jpeg`).
+fn cover_image(bytes: Vec<u8>) -> Response {
+    let mut response = bytes.into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(MONITOR_COVER_CACHE),
+    );
+    response
+}
+
+/// A `302` to the cover the service shows.
+fn cover_redirect(url: &str) -> Response {
+    let Ok(location) = HeaderValue::from_str(url) else {
+        return no_cover();
+    };
+    let mut response = StatusCode::FOUND.into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::LOCATION, location);
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(MONITOR_COVER_CACHE),
+    );
+    response
 }
 
 // ── The library listing the release states are counted against ───────────
