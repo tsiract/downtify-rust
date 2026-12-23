@@ -23,15 +23,19 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use downtify_core::paths::resolve_library_file;
+use downtify_library::catalog::Entry;
+use downtify_library::library_context::{LibraryContext, list_entries_for_stored_paths};
+use downtify_monitor::retry_backoff::Backoff;
 use downtify_monitor::watch::normalize_release_types;
 use downtify_monitor::watch_progress::{
     add_up, artist_progress, held_by_watch, playlist_progress, progress_row, repeats_by_watch,
 };
+use downtify_monitor::watch_stats::{first_events, holders_by_file, providers_from_events};
 use downtify_monitor::{
     CHOICES, EventFilter, Holding, KIND_ARTIST, KIND_PLAYLIST, KIND_PODCAST, LibrarySongs,
-    MonitoredPlaylist, QueuePause, ReconcileRoots, WatchEvent, WatchUpdate, artist_releases,
-    artist_watches, musicbrainz_kinds_from, provenance, reads, reconcile_downloaded_tracks,
-    wanted_view, watch_stats,
+    MonitoredPlaylist, OUTCOME_UNKNOWN, QueuePause, ReconcileRoots, WatchEvent, WatchFailure,
+    WatchUpdate, artist_releases, artist_watches, musicbrainz_kinds_from, provenance, reads,
+    reconcile_downloaded_tracks, wanted_view, watch_stats,
 };
 
 use crate::auth::Principal;
@@ -53,6 +57,14 @@ pub fn router() -> Router<AppState> {
         .route(
             "/api/monitor/playlists/{playlist_id}/releases",
             get(watch_releases).patch(switch_releases),
+        )
+        .route(
+            "/api/monitor/playlists/{playlist_id}/releases/tracks",
+            get(release_tracks),
+        )
+        .route(
+            "/api/monitor/playlists/{playlist_id}/tracks",
+            get(watch_tracks),
         )
         .route(
             "/api/monitor/playlists/{playlist_id}/failures",
@@ -941,6 +953,237 @@ async fn switch_releases(
     Ok(Json(view))
 }
 
+// ── A release's tracklist and a watch's own songs ───────────────────────
+
+/// `GET /api/monitor/playlists/{id}/releases/tracks` — one release's tracklist
+/// with the library file holding each track (`artist_watch_release_tracks`).
+///
+/// The release is the first of the repeated `?album_id=` the watch actually
+/// keeps a tracklist for; with none, `tracks` is empty and the requested id is
+/// echoed back. `file` is `null` for a track the library doesn't hold.
+async fn release_tracks(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    UrlPath(playlist_id): UrlPath<i64>,
+    Query(pairs): Query<Vec<(String, String)>>,
+) -> ApiResult<Json<Value>> {
+    let watch = artist_watch_for(&state, &principal, playlist_id).await?;
+    let album_ids: Vec<String> = pairs
+        .into_iter()
+        .filter(|(key, _)| key == "album_id")
+        .map(|(_, value)| value)
+        .collect();
+    let first = match album_ids.first() {
+        Some(first) => first.clone(),
+        None => return Err(ApiError::BadRequest("album_id is required".into())),
+    };
+
+    let kept = state.catalogue.tracks(watch.id).await.map_err(internal)?;
+    let chosen = match album_ids.iter().find(|id| kept.contains_key(*id)) {
+        Some(chosen) => chosen.clone(),
+        None => return Ok(Json(json!({ "album_id": first, "tracks": [] }))),
+    };
+    // `{position: filename}` the watch recorded for the release.
+    let recorded: HashMap<i64, String> = state
+        .monitor
+        .releases()
+        .tracks(watch.id, &chosen)
+        .await
+        .map_err(internal)?
+        .into_iter()
+        .map(|((position, _track), filename)| (position, filename))
+        .collect();
+    let songs = library_songs(&state).await;
+    let tracks = downtify_monitor::artist_catalogue::track_list(
+        &kept[&chosen],
+        Some(&songs as &dyn LibrarySongs),
+        &recorded,
+    );
+    Ok(Json(json!({ "album_id": chosen, "tracks": tracks })))
+}
+
+/// `GET /api/monitor/playlists/{id}/tracks` — the watch's songs, newest first,
+/// as `/tracks` rows, each with how and when it got there, plus the ones
+/// failing (`_monitor_watch_tracks`).
+///
+/// Visibility (`access.visible_entries`) is not carried by this server yet, so
+/// every song on disk is listed; the provider is read off the watch events
+/// (`state.file_providers` is not carried yet).
+async fn watch_tracks(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    UrlPath(playlist_id): UrlPath<i64>,
+) -> ApiResult<Json<Value>> {
+    let watch = watch_for(&state, &principal, playlist_id).await?;
+
+    // The events of this watch keyed the way `first_events` expects.
+    let events: Vec<Value> = state
+        .monitor
+        .history()
+        .events(EventFilter::Watch(watch.id))
+        .await
+        .map_err(internal)?
+        .iter()
+        .filter(|event| event.watch_key == watch.spotify_id)
+        .map(event_value)
+        .collect();
+    let firsts = first_events(&events);
+
+    // `{file: earliest {track_id, added_at, outcome, initial, provider}}`.
+    let filenames = state
+        .monitor
+        .get_track_filenames(watch.id)
+        .await
+        .map_err(internal)?;
+    let mut added: HashMap<String, Value> = HashMap::new();
+    let mut added_at: HashMap<String, String> = HashMap::new();
+    for (track_id, filename) in &filenames {
+        let name = downtify_monitor::watch_stats::norm_path(filename.as_deref().unwrap_or(""));
+        if name.is_empty() {
+            continue;
+        }
+        let first = firsts.get(&(watch.id, watch.spotify_id.clone(), track_id.clone()));
+        let at = first
+            .and_then(|event| event.get("happened_at"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        // Replace only when this is the first sighting or an earlier one.
+        if added_at.get(&name).is_some_and(|known| at >= *known) {
+            continue;
+        }
+        let info = json!({
+            "track_id": track_id,
+            "added_at": at,
+            "outcome": first
+                .and_then(|event| event.get("outcome"))
+                .and_then(Value::as_str)
+                .unwrap_or(OUTCOME_UNKNOWN),
+            "initial": first
+                .and_then(|event| event.get("initial"))
+                .map(truthy)
+                .unwrap_or(false),
+            "provider": first
+                .and_then(|event| event.get("provider"))
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        });
+        added_at.insert(name.clone(), at);
+        added.insert(name, info);
+    }
+    let mut order: Vec<String> = added_at.keys().cloned().collect();
+    order.sort_by(|a, b| added_at[b].cmp(&added_at[a]));
+
+    let ctx = LibraryContext::new(state.paths.download_dir.clone());
+    let on_disk = list_entries_for_stored_paths(&ctx, &order).await;
+
+    let associations: Vec<Value> = state
+        .monitor
+        .list_all_downloaded_tracks()
+        .await
+        .map_err(internal)?
+        .iter()
+        .map(holding_value)
+        .collect();
+    let holders = holders_by_file(&associations, None);
+    let fetched_by = providers_from_events(&events);
+
+    let mut tracks: Vec<Value> = Vec::with_capacity(on_disk.len());
+    for entry in &on_disk {
+        let name = downtify_monitor::watch_stats::norm_path(&entry.file);
+        let info = added.get(&name);
+        tracks.push(watch_track_row(
+            entry,
+            info,
+            fetched_by.get(&name).map(String::as_str),
+            holders
+                .get(&name)
+                .map(|set| set.len().saturating_sub(1))
+                .unwrap_or(0),
+        ));
+    }
+
+    let mut watch_view = watch.to_dict();
+    if let Some(map) = watch_view.as_object_mut() {
+        map.insert(
+            "read_failure".into(),
+            reads().status(watch.id).unwrap_or(Value::Null),
+        );
+    }
+    let failures = failure_rows(&state, watch.id).await?;
+    Ok(Json(json!({
+        "watch": watch_view,
+        "tracks": tracks,
+        "missing": order.len() as i64 - on_disk.len() as i64,
+        "failures": failures,
+    })))
+}
+
+/// A `/tracks` row for one of a watch's songs with its `watch` block: how and
+/// when it arrived, the provider (the events' or the file's) and how many other
+/// watches hold it (`_monitor_watch_tracks`).
+fn watch_track_row(
+    entry: &Entry,
+    info: Option<&Value>,
+    fetched_by: Option<&str>,
+    shared_with: usize,
+) -> Value {
+    let provider = fetched_by
+        .filter(|provider| !provider.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            info.and_then(|info| info.get("provider"))
+                .and_then(Value::as_str)
+                .filter(|provider| !provider.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    let mut watch = info.cloned().unwrap_or_else(|| json!({}));
+    if let Some(map) = watch.as_object_mut() {
+        map.insert("provider".into(), Value::from(provider));
+        map.insert("shared_with".into(), Value::from(shared_with as i64));
+    }
+    let mut row = serde_json::to_value(entry).unwrap_or(Value::Null);
+    if let Some(map) = row.as_object_mut() {
+        map.insert("watch".into(), watch);
+    }
+    row
+}
+
+/// A watch's failing songs, newest first, each with `next_try` — when its watch
+/// tries it again (ISO), `null` on the next check (`_failures_with_next_try`).
+async fn failure_rows(state: &AppState, playlist_id: i64) -> Result<Vec<Value>, ApiError> {
+    let failures: Vec<WatchFailure> = state
+        .monitor
+        .history()
+        .failures(playlist_id)
+        .await
+        .map_err(internal)?;
+    let backoff = Backoff::new();
+    let waiting = backoff.waiting(
+        &failures
+            .iter()
+            .map(WatchFailure::as_failure)
+            .collect::<Vec<_>>(),
+        chrono::Utc::now(),
+    );
+    Ok(failures
+        .iter()
+        .map(|row| {
+            json!({
+                "track_id": row.track_id,
+                "name": row.name,
+                "artists": row.artists,
+                "error": row.error,
+                "attempts": row.attempts,
+                "first_failed_at": row.first_failed_at,
+                "last_failed_at": row.last_failed_at,
+                "next_try": waiting.get(&row.track_id).map(|when| when.to_rfc3339()),
+            })
+        })
+        .collect())
+}
+
 // ── The library listing the release states are counted against ───────────
 
 /// The library as [`LibrarySongs`] sees it, read once for a whole request.
@@ -1245,5 +1488,39 @@ mod tests {
         assert_eq!(row["watch_key"], json!("k"));
         assert_eq!(row["filename"], Value::Null);
         assert_eq!(row["provider"], json!("deezer"));
+    }
+
+    #[test]
+    fn a_watch_track_row_carries_the_watch_block() {
+        let entry = Entry {
+            file: "Coldplay/Yellow.mp3".into(),
+            title: "Yellow".into(),
+            ..Default::default()
+        };
+        let info = json!({
+            "track_id": "t1",
+            "added_at": "2026-01-01T00:00:00Z",
+            "outcome": "downloaded",
+            "initial": false,
+            "provider": "youtube",
+        });
+        let row = watch_track_row(&entry, Some(&info), Some("youtube-music"), 2);
+        assert_eq!(row["file"], json!("Coldplay/Yellow.mp3"));
+        assert_eq!(row["title"], json!("Yellow"));
+        assert_eq!(row["watch"]["track_id"], json!("t1"));
+        // The provider the events recorded wins over the file's own.
+        assert_eq!(row["watch"]["provider"], json!("youtube-music"));
+        assert_eq!(row["watch"]["shared_with"], json!(2));
+    }
+
+    #[test]
+    fn a_song_the_watch_never_logged_keeps_only_the_counts() {
+        let entry = Entry {
+            file: "a.mp3".into(),
+            ..Default::default()
+        };
+        let row = watch_track_row(&entry, None, Some(""), 0);
+        assert_eq!(row["file"], json!("a.mp3"));
+        assert_eq!(row["watch"], json!({ "provider": "", "shared_with": 0 }));
     }
 }

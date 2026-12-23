@@ -15,6 +15,7 @@ path = "src/main.rs"
 [dependencies]
 downtify-core.workspace = true
 downtify-db.workspace = true
+downtify-library.workspace = true
 downtify-monitor.workspace = true
 axum.workspace = true
 tokio.workspace = true
