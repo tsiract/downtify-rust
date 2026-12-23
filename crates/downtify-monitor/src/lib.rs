@@ -21,6 +21,7 @@
 
 pub mod artist_catalogue;
 pub mod artist_release_store;
+pub mod artist_suggestions;
 pub mod discovery_rotation;
 pub mod reconcile_log;
 pub mod release_files;
@@ -36,6 +37,7 @@ pub use artist_catalogue::{
     ArtistCatalogue, CHOICES, CatalogueRow, CatalogueTrack, LibrarySongs, catalogue_view,
 };
 pub use artist_release_store::ArtistReleaseStore;
+pub use artist_suggestions::{LISTEN_HALF_LIFE_DAYS, artist_candidates, artist_suggestions};
 pub use discovery_rotation::{DiscoveryRotation, Navidrome, SongFacts, decide};
 pub use reconcile_log::{ReconcileLog, ReconcileStatus};
 pub use release_files::matches_release;
