@@ -17,7 +17,7 @@ thiserror.workspace = true
 tracing.workspace = true
 reqwest.workspace = true
 percent-encoding.workspace = true
-tokio = { workspace = true, features = ["time"] }
+tokio = { workspace = true, features = ["time", "process"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
