@@ -16,6 +16,7 @@ pub mod error;
 pub mod etag;
 pub mod identity;
 pub mod library;
+pub mod library_only;
 pub mod logging;
 pub mod media;
 pub mod net;
@@ -155,7 +156,14 @@ pub fn build_router(state: AppState) -> Router {
         .merge(routes::system::router())
         .merge(routes::auth::router())
         .merge(routes::accounts::router())
-        .merge(routes::monitor::router())
+        // A remote monitor route (a `POST`/`PATCH`) answers `409` while
+        // library-only mode is on; its reads stay open (`library_only`).
+        .merge(
+            routes::monitor::router().route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                library_only::guard,
+            )),
+        )
         .merge(routes::files::router())
         .merge(routes::stream::router())
         .merge(routes::ws::router())
