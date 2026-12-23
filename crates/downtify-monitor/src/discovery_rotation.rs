@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{Map, Value, json};
 
-use downtify_db::{AnyRow, Backend, Conn, Db, Result as DbResult, StoreGroup, Value as DbValue};
+use downtify_db::{Backend, Conn, Db, Result as DbResult, StoreGroup, Value as DbValue};
 
 /// Keep every song that leaves (the default).
 pub const MODE_KEEP: &str = "keep";

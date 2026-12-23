@@ -29,6 +29,7 @@ pub mod store;
 pub mod watch;
 pub mod watch_history;
 pub mod watch_progress;
+pub mod watch_stats;
 
 pub use artist_catalogue::{
     ArtistCatalogue, CHOICES, CatalogueRow, CatalogueTrack, LibrarySongs, catalogue_view,
@@ -51,4 +52,7 @@ pub use watch_history::{
 pub use watch_progress::{
     Progress, add_up, artist_progress, held_by_watch, playlist_progress, progress_row,
     repeats_by_watch,
+};
+pub use watch_stats::{
+    DEFAULT_DAYS, MAX_DAYS, bucket_days_for, clamp_days, provenance, watch_stats,
 };
