@@ -542,13 +542,17 @@ fn song_duration_seconds(song: &Value) -> i64 {
 }
 
 /// The duration tolerances `duration_tolerances_from_settings` reads.
-struct DurationTolerances {
-    seconds: i64,
-    percent: i64,
-    mix_percent: i64,
+///
+/// Public so the monitor's release check (`downtify_monitor::release_files`)
+/// holds a re-download to the same allowance the download itself used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DurationTolerances {
+    pub seconds: i64,
+    pub percent: i64,
+    pub mix_percent: i64,
 }
 
-fn duration_tolerances_from_settings(settings: Option<&Value>) -> DurationTolerances {
+pub fn duration_tolerances_from_settings(settings: Option<&Value>) -> DurationTolerances {
     let raw = settings.filter(|value| value.is_object());
     DurationTolerances {
         seconds: clamp_int(
@@ -573,7 +577,10 @@ fn duration_tolerances_from_settings(settings: Option<&Value>) -> DurationTolera
 }
 
 /// `media_duration_matches_song`: reject audiobooks and hour-long matches.
-fn media_duration_matches_song(
+///
+/// Public so the monitor's release check can hold a re-download to the same
+/// allowance the download itself used.
+pub fn media_duration_matches_song(
     song: &Value,
     media_seconds: i64,
     tolerance_seconds: i64,

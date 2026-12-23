@@ -21,6 +21,7 @@
 
 pub mod artist_release_store;
 pub mod reconcile_log;
+pub mod release_files;
 pub mod retry_backoff;
 pub mod store;
 pub mod watch;
@@ -28,6 +29,7 @@ pub mod watch_history;
 
 pub use artist_release_store::ArtistReleaseStore;
 pub use reconcile_log::{ReconcileLog, ReconcileStatus};
+pub use release_files::matches_release;
 pub use retry_backoff::{MAX_WAIT, MIN_WAIT, WAIT_SHARE};
 pub use store::{HeldTrack, MissingFile, MonitorStore, WatchUpdate};
 pub use watch::{
