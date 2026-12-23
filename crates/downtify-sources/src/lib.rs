@@ -13,9 +13,12 @@
 //!   services (`RES-01`, `RES-09`, `RES-17`), one module per provider so a
 //!   provider change stays local (TA-103).
 
+pub mod apple_music;
 pub mod audio_formats;
+pub mod deezer;
 pub mod error;
 pub mod http;
+pub mod itunes;
 pub mod matching;
 pub mod quality_ladder;
 pub mod song;
