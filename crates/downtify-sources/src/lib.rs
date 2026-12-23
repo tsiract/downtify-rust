@@ -13,6 +13,8 @@
 //!   services (`RES-01`, `RES-09`, `RES-17`), one module per provider so a
 //!   provider change stays local (TA-103).
 
+pub use error::{Result as SourceResult, SourceError};
+
 pub mod apple_music;
 pub mod audio_formats;
 pub mod deemix;

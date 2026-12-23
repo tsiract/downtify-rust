@@ -1,0 +1,23 @@
+[package]
+name = "downtify-download"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Downtify download pipeline (RES-02, RES-11): the persistent queue, the bounded-concurrency worker, the three pause mechanisms, the disk guard and the in-progress/ -> completed/ staging."
+
+[dependencies]
+downtify-core.workspace = true
+downtify-db.workspace = true
+downtify-sources.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tokio = { workspace = true, features = ["sync", "time", "process", "macros", "rt", "io-util"] }
+libc.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }

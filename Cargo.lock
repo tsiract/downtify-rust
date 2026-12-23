@@ -560,6 +560,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "downtify-download"
+version = "3.16.1"
+dependencies = [
+ "downtify-core",
+ "downtify-db",
+ "downtify-sources",
+ "libc",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "downtify-server"
 version = "3.16.1"
 dependencies = [

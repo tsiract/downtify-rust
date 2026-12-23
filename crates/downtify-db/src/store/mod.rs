@@ -3,6 +3,8 @@
 //! - [`auth`] (DATA-03): accounts, web sessions, paired devices and Subsonic app
 //!   passwords;
 //! - [`activity`] (DATA-04): the audit log and the per-user traffic counters;
+//! - [`downloads`] (DATA-01-3): the download queue, its failed jobs, the queue
+//!   switch and the download log;
 //! - [`subsonic`] (DATA-03-5): the Subsonic app-password bridge on top of the
 //!   auth store.
 //!
@@ -11,12 +13,14 @@
 
 pub mod activity;
 pub mod auth;
+pub mod downloads;
 pub mod subsonic;
 
 pub use activity::{
     ActivityEntry, ActivityLog, ActivityPage, ActivityRecord, TrafficCounters, TrafficTotals,
 };
 pub use auth::{AuthError, AuthResult, AuthStore, Device, DevicePrincipal, PublicUser};
+pub use downloads::{DownloadJob, DownloadLog, FailedJob, LogEntry, QueueStore};
 pub use subsonic::{SubsonicPrincipal, SubsonicStore};
 
 use crate::error::Result;
@@ -31,6 +35,10 @@ pub struct Stores {
     pub activity: ActivityLog,
     /// The per-user traffic counters.
     pub traffic: TrafficCounters,
+    /// The download queue and its switch (DATA-01-3).
+    pub queue: QueueStore,
+    /// The download log (DATA-01-3).
+    pub downloads: DownloadLog,
     /// The Subsonic app-password bridge.
     pub subsonic: SubsonicStore,
 }
@@ -42,6 +50,8 @@ impl Stores {
             auth: AuthStore::new(db.clone()),
             activity: ActivityLog::new(db.clone()),
             traffic: TrafficCounters::new(db.clone()),
+            queue: QueueStore::new(db.clone()),
+            downloads: DownloadLog::new(db.clone()),
             subsonic: SubsonicStore::new(db),
         }
     }
@@ -52,6 +62,8 @@ impl Stores {
         self.auth.ensure_schema().await?;
         self.activity.ensure_schema().await?;
         self.traffic.ensure_schema().await?;
+        self.queue.ensure_schema().await?;
+        self.downloads.ensure_schema().await?;
         Ok(())
     }
 }

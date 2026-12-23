@@ -34,4 +34,7 @@ pub use error::{DbError, Result};
 pub use group::{GROUPS, StoreGroup};
 pub use migrate::Migration;
 pub use pool::Db;
-pub use store::{ActivityLog, AuthStore, Stores, SubsonicStore, TrafficCounters};
+pub use store::{
+    ActivityLog, AuthStore, DownloadJob, DownloadLog, FailedJob, LogEntry, QueueStore, Stores,
+    SubsonicStore, TrafficCounters,
+};

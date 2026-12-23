@@ -4,6 +4,7 @@ members = [
     "crates/downtify-core",
     "crates/downtify-db",
     "crates/downtify-sources",
+    "crates/downtify-download",
     "crates/downtify-server",
     "crates/downtify-cli",
 ]
@@ -85,9 +86,14 @@ reqwest = { version = "0.12", default-features = false, features = [
 ] }
 percent-encoding = "2"
 
+# Free space of the folders the disk guard watches (no std API for it).
+libc = "0.2"
+
 # Internal crates
 downtify-core = { path = "crates/downtify-core" }
 downtify-db = { path = "crates/downtify-db" }
+downtify-sources = { path = "crates/downtify-sources" }
+downtify-download = { path = "crates/downtify-download" }
 downtify-server = { path = "crates/downtify-server" }
 
 [profile.release]
