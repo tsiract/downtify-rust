@@ -126,6 +126,48 @@ Settings can restart the server **within the same OS process** (Docker/tini and
 systemd see one process continuing), which can surprise an orchestrator expecting
 a fresh PID. Evidence: `downtify/core/server_port.py:8-11`, `downtify/cli.py`.
 
+## DEV-13 — The SSG prerender strips the viewport directives (PWA zoom regression)
+
+*Seen in the rebuild frontend (`~/Projects/downtify-rust/frontend`), not the
+original Python system.* The source document requests
+`viewport-fit=cover, maximum-scale=1, user-scalable=no` so an installed app does
+not zoom and a tapped input does not auto-zoom. The static build, however,
+prerenders the shell through a head manager whose **default** viewport
+(`width=device-width, initial-scale=1`) overrides the template, so the served
+`dist/index.html` ships **without** the `viewport-fit`/`maximum-scale`/
+`user-scalable` directives. The iOS gesture guards (`gesture*`, multi-touch
+pinch) still run, but they do not cover the input-focus auto-zoom the removed
+directives suppress. **Deviation:** the page's stated viewport intent is not what
+ships. Evidence: `frontend/index.html:12-15`, `frontend/dist/index.html:15`,
+`frontend/src/pwa/ios.ts:10-41`.
+
+**Rebuild rule:** the prerendered shell MUST emit the full viewport content
+(model the viewport through the same head mechanism the build uses, or emit it
+outside the manager's default), and a build-time check SHOULD assert the served
+`index.html` still carries `maximum-scale=1, user-scalable=no`.
+
+## DEV-14 — The shared config's Vue half is build-time only, and its env overrides are dead
+
+*Seen in the rebuild frontend (`~/Projects/downtify-rust/frontend`).* The shared
+config `config/downtify.config.json` is generated into a TypeScript module for
+the Vue app and a Rust module for the backend. The Rust side consumes its
+generated constants at compile time, but **no module under `frontend/src`
+imports the generated TS module** — it is read only by the build config (manifest
+fields, dev proxy), so the intended runtime hydration of the shared config does
+not happen. Separately, the frontend defines `process.env` as an empty object at
+build time, which makes `config.ts`'s documented `process.env.*` overrides
+(`PROTOCOL`, `BACKEND`, `PORT`, …) permanently fall through to `window.location`;
+and the `WS_PROTOCOL` line (`x || y ? a : b`) has an operator-precedence error
+that forces `wss:` whenever the env value is truthy. **Deviation:** the config
+mechanism and its documented overrides are not what the code delivers. Evidence:
+`scripts/gen-config.mjs:1-23`, `frontend/vite.config.ts:8,14,120-122`,
+`frontend/src/config.ts:23-30`, `frontend/src/generated/app-config.ts`.
+
+**Rebuild rule:** either hydrate the shared config at run time (one module the
+app imports) or state plainly that it is build-time only; and make the
+`WS_PROTOCOL` expression explicit (`process.env.WS_PROTOCOL ||
+(locationIsHttps() ? 'wss:' : 'ws:')`), or drop the dead env overrides.
+
 ## Doc-vs-code items that were checked and found consistent
 
 Recorded so the rebuild team does not chase them:

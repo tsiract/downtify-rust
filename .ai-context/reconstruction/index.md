@@ -121,8 +121,8 @@ inline below its entry point (per the documented expansion rule).
 | ↳ `target-architecture/05-cache-and-coordination-valkey.md` | generated (proposed) | Valkey optional cache/coordination, keyspace/TTL, in-process fallback | `TA-501`–`TA-516` |
 | ↳ `target-architecture/06-server-skeleton-and-startup.md` | generated (proposed) | axum skeleton, middleware order, shared state, loops, shutdown, CLI | `TA-601`–`TA-610` |
 | ↳ `target-architecture/07-authorization-layer-and-parity-risks.md` | generated (proposed) | tower authz layer, denial semantics, parity-risk list, must-not-change | `TA-701`–`TA-720` |
-| ↳ `target-architecture/08-frontend-target-and-migration-path.md` | generated (proposed) | frontend options (Vue parity vs Rust/WASM), migration path, non-claims | `TA-801`–`TA-811` |
-| `known-deviations.md` | generated | doc↔code contradictions | `DEV-*` |
+| ↳ `target-architecture/08-frontend-target-and-migration-path.md` | generated (proposed) + observed status | frontend options (Vue parity vs Rust/WASM), migration path, non-claims; **observed implemented-frontend status** (SSG, shared config, View Transitions, PWA zoom, optimisation, player) | `TA-801`–`TA-818` |
+| `known-deviations.md` | generated | doc↔code contradictions (incl. `DEV-13`/`DEV-14` for the rebuild frontend) | `DEV-*` |
 | `business-rules.md` | expanded into `functional-capabilities.md` | rules are recorded per capability | `RULE-*` |
 | `state-machines.md` | generated (index) | entry point for the stateful-entity lifecycles | `STATE-*` |
 | ↳ `state-machines/01-state-model-overview.md` | generated | every machine, where it lives, durable vs ephemeral | `STATE-01`–`STATE-04` |
@@ -169,7 +169,7 @@ inline below its entry point (per the documented expansion rule).
 | `OPS-*` | Operational requirement | `operational-requirements/*` |
 | `DEP-*` | Deployment record | `deployment-architecture/*` |
 | `FAIL-*` | Failure-behaviour record | `failure-behavior/*` |
-| `TA-*` | Target-architecture decision (**PROPOSED**) | `target-architecture/*` |
+| `TA-*` | Target-architecture decision (**PROPOSED**; `TA-812`–`TA-818` are the **observed** implemented-frontend status) | `target-architecture/*` |
 | `RG-*` | Rebuild-guide gate/step/recipe/verification/migration | `rebuild-guide/*` |
 | `NFR-*` | Non-functional requirement | `non-functional-requirements/*` |
 | `AC-*` | Acceptance criterion / scenario | `acceptance-criteria/*` |
@@ -223,3 +223,7 @@ inline below its entry point (per the documented expansion rule).
   - **New `acceptance-criteria.md` + `acceptance-criteria/` (6):** source-free Given/When/Then scenarios (89 total) with provenance labels, including the hard-parity cases (Subsonic HTTP 200 + `status="failed"`; quota → HTTP 507; every route classified / default-deny; tag byte-parity). New prefix **`AC-*`** (`AC-101`..`AC-617`, per-file hundred bands).
   - **New `cicd-and-release.md` + `cicd-and-release/` (5):** CI pipeline and quality gates (Test on SQLite **and** PostgreSQL, Ruff, frontend Vitest, Docs, Smokeshow coverage threshold, CodSpeed, Codeflash), container build and release (release-triggered multi-arch Buildx, Docker Hub + GHCR, tag strategy, OCI annotations), versioning/changelog/release-highlights, developer tooling (Makefile targets, local run/lint/test, docs toolchain, benchmark runners, DB helpers), and repository automation (Dependabot, CODEOWNERS, labeler, stale, templates, SECURITY policy). New prefix **`CICD-*`** (`CICD-01`..`CICD-40`). This is the "docker and so on" area the maintainers asked for.
   - **Solidity check:** `.ai-context/` previously held only `reconstruction/`; every output listed in the coverage table is now `generated`, so the package is complete against the documented catalog. No `not-yet-investigated` outputs remain.
+- v0.6 — implemented-rebuild-frontend status pass.
+  - **`target-architecture/08-frontend-target-and-migration-path.md`** gains an **observed** status record for the shipped rebuild frontend (`~/Projects/downtify-rust/frontend`), recorded as new ids `TA-812`–`TA-818`, plus a feature-goal scorecard. It answers the six goals the maintainers asked about: **SSG** (`vite-ssg` prerenders the app shell only; `/` hydrates, deeper routes are SPA — `TA-812`), a **shared JSON config** generated for both sides but consumed by Vue at build time only, with no runtime hydration (`TA-813`), the **View Transition API** being absent (`TA-814`), **PWA zoom suppression** present in source but stripped from the prerendered shell (`TA-815`), the **optimisation** posture with two config defects (`TA-818`), and a **player** designed against the original's flakiness — single audio element, gesture unlock, Media Session re-assert, one-ahead prefetch, Range-safe service worker (`TA-816`, `TA-817`).
+  - **`known-deviations.md`** gains `DEV-13` (the SSG prerender strips `maximum-scale`/`user-scalable`/`viewport-fit`, so the served shell loses the input-autozoom guard) and `DEV-14` (the shared config's Vue half is build-time only; `process.env` is blanked so its documented overrides are dead; `WS_PROTOCOL` has an operator-precedence bug).
+  - Scope note: these rows describe the **implemented rebuild repository**, distinct from the original-system investigation and from the (still PROPOSED) target design.
