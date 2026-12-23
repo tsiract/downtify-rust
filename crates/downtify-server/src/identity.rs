@@ -202,6 +202,7 @@ pub fn server_info(
     version: &str,
     require_sign_in: bool,
     password_sign_in: Option<bool>,
+    transcoding: Option<Value>,
 ) -> Value {
     json!({
         "server_id": identity.server_id(),
@@ -211,8 +212,7 @@ pub fn server_info(
         "api_version": API_VERSION,
         "require_sign_in": require_sign_in,
         "capabilities": {
-            // No transcoder in this slice: the app offers original quality only.
-            "transcoding": { "available": false, "formats": [], "bitrates": [] },
+            "transcoding": transcoding.unwrap_or(Value::Null),
             "signed_urls": true,
             "pairing": true,
             "password_sign_in": password_sign_in.unwrap_or(require_sign_in),

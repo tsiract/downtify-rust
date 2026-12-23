@@ -7,14 +7,17 @@
 //! [`scopes`](downtify_core::scopes)) has already decided *who may call* these
 //! routes; the handlers only check *whose* data it is.
 //!
-//! Deferred (they need services a later slice introduces — RG-STEP-07):
-//! `GET /api/users/stats` (`_build_user_stats`: track ownership, likes,
-//! playlists, quota), `GET /api/activity/now` and `POST /api/activity/playback`
-//! (`now_playing`), and the whole `/api/playback/*` family (`sessions`,
-//! `transfer`, `command`, `sync`). Their store dependencies — the now-playing
-//! registry, the playback/sync services and the per-user library stores — do
-//! not exist yet. The `_forget_user_library` fan-out is ported only as far as
-//! the stores already present (traffic) and documented inline.
+//! It also carries the playback half of the same module (RG-STEP-07):
+//! `GET /api/activity/now` and `POST /api/activity/playback` (what every player
+//! reports to [`NowPlaying`](crate::now_playing)), and the `/api/playback`
+//! family — a user's own players (`sessions`, `transfer`, `command`) and
+//! playing in sync (`sync`, delegated to [`SyncGroups`](crate::sync) and pushed
+//! to the sockets by [`PlaybackSync`](crate::playback_sync)).
+//!
+//! Deferred (they need services a later slice introduces): `GET /api/users/stats`
+//! (`_build_user_stats`: track ownership, likes, playlists, quota). The
+//! `_forget_user_library` fan-out is ported only as far as the stores already
+//! present (traffic) and documented inline.
 
 use std::collections::HashMap;
 
@@ -33,12 +36,19 @@ use downtify_db::store::auth::ROLE_USER;
 use crate::activity_service;
 use crate::auth::{self, Principal};
 use crate::error::{ApiError, ApiResult};
+use crate::now_playing::Report;
 use crate::state::AppState;
+use crate::sync::SyncError;
 
 /// The setting that lets users share playlists (`access.sharing_enabled`).
 const ALLOW_PLAYLIST_SHARING: &str = "allow_playlist_sharing";
 
-/// The account, users and activity routes.
+/// The actions `POST /api/playback/command` accepts.
+const COMMANDS: [&str; 7] = [
+    "play", "pause", "next", "previous", "seek", "load", "volume",
+];
+
+/// The account, users, activity and playback routes.
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/me", get(get_me).patch(update_me))
@@ -54,6 +64,20 @@ pub fn router() -> Router<AppState> {
             patch(update_user).delete(delete_user),
         )
         .route("/api/activity", get(get_activity))
+        .route("/api/activity/now", get(get_now_playing))
+        .route("/api/activity/playback", post(report_playback))
+        .route("/api/playback/sessions", get(playback_sessions))
+        .route("/api/playback/transfer", post(transfer_playback))
+        .route("/api/playback/command", post(command_playback))
+        .route(
+            "/api/playback/sync",
+            get(get_playback_sync)
+                .post(start_playback_sync)
+                .delete(stop_playback_sync),
+        )
+        .route("/api/playback/sync/leave", post(leave_playback_sync))
+        .route("/api/playback/sync/lead", post(lead_playback_sync))
+        .route("/api/playback/sync/output", post(output_playback_sync))
 }
 
 // ── Small shared helpers ────────────────────────────────────────────────
@@ -170,6 +194,91 @@ async fn forget_user_library(state: &AppState, user_id: i64) {
     if let Err(err) = state.stores.traffic.remove_user(user_id).await {
         tracing::warn!("Could not release the traffic of deleted user {user_id}: {err}");
     }
+}
+
+// ── Playback helpers ────────────────────────────────────────────────────
+
+/// `_player_key`: how [`NowPlaying`](crate::now_playing) knows a player — its
+/// device and its (at most 64 character) id.
+fn player_key(device_id: &str, player: &str) -> String {
+    format!(
+        "{}:{}",
+        device_id,
+        player.chars().take(64).collect::<String>()
+    )
+}
+
+/// A string field of a JSON object (`''` when it isn't one).
+fn value_text(value: &Value, key: &str) -> String {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string()
+}
+
+/// `_seconds`: *value* as a number of seconds (`>= 0`), or `None`.
+fn seconds_of(value: &Value) -> Option<f64> {
+    let number = value.as_f64()?;
+    if !number.is_finite() || number < 0.0 {
+        return None;
+    }
+    Some(number)
+}
+
+/// `_level`: *value* as a volume from 0 to 1, or `None`.
+fn level_of(value: &Value) -> Option<f64> {
+    let number = value.as_f64()?;
+    if !number.is_finite() || !(0.0..=1.0).contains(&number) {
+        return None;
+    }
+    Some(number)
+}
+
+/// `float(payload.get('position') or 0)` — `0.0` for anything that isn't one.
+fn position_of(value: Option<&Value>) -> f64 {
+    match value {
+        None | Some(Value::Null) => 0.0,
+        Some(value) if !truthy(value) => 0.0,
+        Some(Value::Bool(flag)) => {
+            if *flag {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        Some(Value::Number(number)) => number.as_f64().unwrap_or(0.0),
+        Some(Value::String(text)) => text.trim().parse::<f64>().unwrap_or(0.0),
+        Some(_) => 0.0,
+    }
+}
+
+/// The `detail` and status a [`SyncError`] answers with.
+fn sync_error(err: SyncError) -> ApiError {
+    let message = err.message().to_string();
+    match err.status() {
+        404 => ApiError::NotFound(message),
+        409 => ApiError::Conflict {
+            detail: message,
+            code: None,
+        },
+        _ => ApiError::BadRequest(message),
+    }
+}
+
+/// `_broadcast_playback_state`: tell the user's sockets how the player known as
+/// *key* stands — its session without `queue`, or `stopped`.
+async fn broadcast_playback_state(state: &AppState, user_id: i64, key: &str) {
+    let message = match state.now_playing.session(user_id, key) {
+        None => json!({ "type": "playback_state", "id": key, "stopped": true }),
+        Some(mut session) => {
+            if let Some(object) = session.as_object_mut() {
+                object.remove("queue");
+            }
+            json!({ "type": "playback_state", "session": session })
+        }
+    };
+    state.hub.send_user(user_id, &message);
 }
 
 // ── You ─────────────────────────────────────────────────────────────────
@@ -327,7 +436,7 @@ async fn sign_out_everywhere(
     accounts_on(&state)?;
     let me = me(&principal)?;
     sign_out_user(&state, me.user_id, "").await?;
-    // `state.now_playing.forget_user(me.user_id)` is RG-STEP-07.
+    state.now_playing.forget_user(me.user_id);
     tracing::info!("User {} signed out everywhere", me.username);
 
     let mut response = Json(json!({ "revoked": true })).into_response();
@@ -536,7 +645,7 @@ async fn delete_user(
         .await
         .map_err(delete_error)?;
     sign_out_user(&state, user_id, "").await?;
-    // `state.now_playing.forget_user(user_id)` is RG-STEP-07.
+    state.now_playing.forget_user(user_id);
     forget_user_library(&state, user_id).await;
     activity_service::log_activity(
         &state.stores,
@@ -595,6 +704,393 @@ async fn get_activity(
     Ok(Json(serde_json::to_value(page).unwrap_or(Value::Null)))
 }
 
+/// `GET /api/activity/now` — what every player is playing now.
+async fn get_now_playing(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+    Ok(Json(Value::Array(state.now_playing.active())))
+}
+
+/// `POST /api/activity/playback` — a player says what it's playing.
+async fn report_playback(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    request: Request,
+) -> ApiResult<Json<Value>> {
+    let me = me(&principal)?.clone();
+    let ip = auth::request_ip(&state, &request);
+    let headers = request.headers().clone();
+    let payload = read_json(request).await;
+
+    let state_name = {
+        let given = text_field(&payload, "state");
+        if given.is_empty() {
+            "playing".to_string()
+        } else {
+            given
+        }
+    };
+    if !matches!(state_name.as_str(), "playing" | "paused" | "stopped") {
+        return Err(ApiError::BadRequest("Unknown state".into()));
+    }
+    let raw_track = payload.get("track").cloned().unwrap_or(Value::Null);
+    let track = Value::Object(activity_service::clean_track(&raw_track));
+    if state_name != "stopped" && !(track.get("file").is_some() || track.get("track_id").is_some())
+    {
+        return Err(ApiError::BadRequest("track is required".into()));
+    }
+    let position = position_of(payload.get("position"));
+    let client = activity_service::label_for(
+        &state.stores,
+        &headers,
+        Some(&principal),
+        payload
+            .get("device_name")
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+        &ip,
+    )
+    .await;
+    let given = text_field(&payload, "player");
+    let player = if !given.is_empty() {
+        given
+    } else if !me.device_id.is_empty() {
+        me.device_id.clone()
+    } else {
+        "web".to_string()
+    };
+    let key = player_key(&me.device_id, &player);
+    let started = state.now_playing.report(Report {
+        user_id: me.user_id,
+        username: me.username.clone(),
+        player: key.clone(),
+        client,
+        state: state_name.clone(),
+        track: track.clone(),
+        position,
+        ip: ip.clone(),
+        queue: activity_service::clean_queue(payload.get("queue").unwrap_or(&Value::Null)),
+        volume: activity_service::clean_volume(payload.get("volume").unwrap_or(&Value::Null)),
+    });
+    if started {
+        activity_service::log_activity(
+            &state.stores,
+            &headers,
+            Some(&principal),
+            &ip,
+            "playback",
+            &activity_service::track_label(&track),
+            Some(json!({ "track": track })),
+        )
+        .await;
+    }
+    broadcast_playback_state(&state, me.user_id, &key).await;
+    state
+        .playback_sync
+        .after_report(me.user_id, &key, &state_name)
+        .await;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// The `GET /api/playback/sessions` query.
+#[derive(Debug, serde::Deserialize)]
+struct SessionsQuery {
+    player: Option<String>,
+}
+
+/// `GET /api/playback/sessions?player=` — the user's own players.
+async fn playback_sessions(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Query(query): Query<SessionsQuery>,
+) -> ApiResult<Json<Value>> {
+    let me = me(&principal)?.clone();
+    let own = match query.player.as_deref() {
+        Some(player) if !player.is_empty() => player_key(&me.device_id, player),
+        _ => String::new(),
+    };
+    let mut sessions = state.now_playing.sessions(me.user_id);
+    for session in &mut sessions {
+        let current = session.get("id").and_then(Value::as_str) == Some(own.as_str());
+        if let Some(object) = session.as_object_mut() {
+            object.insert("current".into(), Value::Bool(current));
+        }
+    }
+    Ok(Json(Value::Array(sessions)))
+}
+
+/// `POST /api/playback/transfer` — this device took over that player's song.
+async fn transfer_playback(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    request: Request,
+) -> ApiResult<Json<Value>> {
+    let me = me(&principal)?.clone();
+    let ip = auth::request_ip(&state, &request);
+    let headers = request.headers().clone();
+    let payload = read_json(request).await;
+    let session_id = text_field(&payload, "id");
+    let source = state
+        .now_playing
+        .sessions(me.user_id)
+        .into_iter()
+        .find(|session| session.get("id").and_then(Value::as_str) == Some(session_id.as_str()));
+    let Some(source) = source else {
+        return Err(ApiError::NotFound("No such player".into()));
+    };
+    let client = activity_service::label_for(
+        &state.stores,
+        &headers,
+        Some(&principal),
+        payload
+            .get("device_name")
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+        &ip,
+    )
+    .await;
+    state.hub.send_user(
+        me.user_id,
+        &json!({
+            "type": "playback_transferred",
+            "id": source.get("id").cloned().unwrap_or(Value::Null),
+            "player": source.get("player").cloned().unwrap_or(Value::Null),
+            "to": client,
+        }),
+    );
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// `POST /api/playback/command` — drive one of the user's own players.
+async fn command_playback(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    request: Request,
+) -> ApiResult<Json<Value>> {
+    let me = me(&principal)?.clone();
+    let ip = auth::request_ip(&state, &request);
+    let headers = request.headers().clone();
+    let payload = read_json(request).await;
+
+    let action = text_field(&payload, "action");
+    if !COMMANDS.contains(&action.as_str()) {
+        return Err(ApiError::BadRequest("Unknown action".into()));
+    }
+    let position = seconds_of(payload.get("position").unwrap_or(&Value::Null));
+    if action == "seek" && position.is_none() {
+        return Err(ApiError::BadRequest(
+            "position is required (seconds)".into(),
+        ));
+    }
+    if action == "load"
+        && payload
+            .get("position")
+            .is_some_and(|value| !value.is_null())
+        && position.is_none()
+    {
+        return Err(ApiError::BadRequest("Bad position".into()));
+    }
+    let queue = if action == "load" {
+        activity_service::clean_queue(payload.get("queue").unwrap_or(&Value::Null))
+    } else {
+        None
+    };
+    if action == "load" && !queue.as_ref().is_some_and(|queue| truthy(&queue["items"])) {
+        return Err(ApiError::BadRequest("queue is required".into()));
+    }
+    let level = level_of(payload.get("level").unwrap_or(&Value::Null));
+    if action == "volume" && level.is_none() {
+        return Err(ApiError::BadRequest("level is required (0 to 1)".into()));
+    }
+
+    let session_id = text_field(&payload, "id");
+    let mut chosen = state
+        .now_playing
+        .sessions(me.user_id)
+        .into_iter()
+        .find(|session| session.get("id").and_then(Value::as_str) == Some(session_id.as_str()))
+        .map(|session| (value_text(&session, "id"), value_text(&session, "player")));
+    if chosen.is_none()
+        && action == "volume"
+        && let Some(entry) = state.sync_groups.presence.get(me.user_id, &session_id)
+    {
+        chosen = Some((entry.id, entry.player));
+    }
+    let Some((id, player)) = chosen else {
+        return Err(ApiError::NotFound("No such player".into()));
+    };
+
+    let from = activity_service::label_for(
+        &state.stores,
+        &headers,
+        Some(&principal),
+        payload
+            .get("device_name")
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+        &ip,
+    )
+    .await;
+    let mut message = Map::new();
+    message.insert("type".into(), json!("playback_command"));
+    message.insert("id".into(), json!(id));
+    message.insert("player".into(), json!(player));
+    message.insert("action".into(), json!(action));
+    message.insert("from".into(), json!(from));
+    if action == "seek" {
+        message.insert("position".into(), json!(position));
+    }
+    if action == "volume" {
+        message.insert("level".into(), json!(level));
+    }
+    if let Some(queue) = queue {
+        message.insert("position".into(), json!(position.unwrap_or(0.0)));
+        message.insert("queue".into(), queue);
+    }
+    state.hub.send_user(me.user_id, &Value::Object(message));
+    Ok(Json(json!({ "ok": true })))
+}
+
+// ── Playing in sync ─────────────────────────────────────────────────────
+
+/// `GET /api/playback/sync` — the user's sync group, or `null`.
+async fn get_playback_sync(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+) -> ApiResult<Json<Value>> {
+    let me = me(&principal)?.clone();
+    let outcome = state.sync_groups.check(me.user_id);
+    state
+        .playback_sync
+        .publish(me.user_id, outcome.clone())
+        .await;
+    Ok(Json(outcome.group.unwrap_or(Value::Null)))
+}
+
+/// `POST /api/playback/sync` — the user's players play in sync. Replaces any
+/// group.
+async fn start_playback_sync(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    request: Request,
+) -> ApiResult<Json<Value>> {
+    let me = me(&principal)?.clone();
+    let payload = read_json(request).await;
+    let members: Vec<String> = payload
+        .get("members")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let group = state
+        .sync_groups
+        .create(me.user_id, &text_field(&payload, "leader"), &members)
+        .map_err(sync_error)?;
+    state
+        .playback_sync
+        .send_group(me.user_id, Some(&group), None);
+    state.playback_sync.refresh_queue(me.user_id, &group).await;
+    Ok(Json(group))
+}
+
+/// `POST /api/playback/sync/leave` — that member leaves the group.
+async fn leave_playback_sync(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    request: Request,
+) -> ApiResult<Json<Value>> {
+    let me = me(&principal)?.clone();
+    let payload = read_json(request).await;
+    let outcome = state
+        .sync_groups
+        .leave(me.user_id, &text_field(&payload, "id"));
+    state.playback_sync.send_group(
+        me.user_id,
+        outcome.group.as_ref(),
+        outcome.handover.as_ref(),
+    );
+    Ok(Json(outcome.group.unwrap_or(Value::Null)))
+}
+
+/// `POST /api/playback/sync/lead` — a member asks to become the leader.
+async fn lead_playback_sync(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    request: Request,
+) -> ApiResult<Json<Value>> {
+    let me = me(&principal)?.clone();
+    let payload = read_json(request).await;
+    let claim = payload.get("claim") == Some(&Value::Bool(true));
+    let take = payload.get("take") == Some(&Value::Bool(true));
+    let id = text_field(&payload, "id");
+    if claim || take {
+        state.playback_sync.refresh_leader(me.user_id).await;
+    }
+    let outcome = if claim {
+        state.sync_groups.claim(me.user_id, &id)
+    } else if take {
+        state.sync_groups.take(me.user_id, &id)
+    } else {
+        state.sync_groups.lead(me.user_id, &id)
+    }
+    .map_err(sync_error)?;
+    state
+        .playback_sync
+        .publish(me.user_id, outcome.clone())
+        .await;
+    Ok(Json(outcome.group.unwrap_or(Value::Null)))
+}
+
+/// `POST /api/playback/sync/output` — only those members sound.
+async fn output_playback_sync(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    request: Request,
+) -> ApiResult<Json<Value>> {
+    let me = me(&principal)?.clone();
+    let payload = read_json(request).await;
+    let raw = payload.get("ids").cloned().unwrap_or(Value::Null);
+    let ids = if raw == Value::String("all".to_string()) {
+        raw
+    } else {
+        Value::Array(
+            raw.as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter(|item| item.is_string())
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default(),
+        )
+    };
+    state.playback_sync.refresh_leader(me.user_id).await;
+    let outcome = state
+        .sync_groups
+        .set_output(me.user_id, &ids)
+        .map_err(sync_error)?;
+    state
+        .playback_sync
+        .publish(me.user_id, outcome.clone())
+        .await;
+    Ok(Json(outcome.group.unwrap_or(Value::Null)))
+}
+
+/// `DELETE /api/playback/sync` — ends the user's group.
+async fn stop_playback_sync(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+) -> ApiResult<Json<Value>> {
+    let me = me(&principal)?.clone();
+    state.sync_groups.end(me.user_id);
+    state.playback_sync.send_group(me.user_id, None, None);
+    Ok(Json(json!({ "ok": true })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -622,6 +1118,61 @@ mod tests {
             delete_error(AuthError::Invalid(
                 "The last admin cannot be deleted".into()
             )),
+            ApiError::BadRequest(_)
+        ));
+    }
+
+    #[test]
+    fn a_player_is_known_by_its_device_and_at_most_64_characters() {
+        assert_eq!(player_key("d9", "web"), "d9:web");
+        assert_eq!(player_key("", "web"), ":web");
+        let long = "x".repeat(80);
+        assert_eq!(player_key("d9", &long), format!("d9:{}", "x".repeat(64)));
+    }
+
+    #[test]
+    fn seconds_and_levels_reject_what_is_not_a_number_in_range() {
+        assert_eq!(seconds_of(&json!(12.5)), Some(12.5));
+        assert_eq!(seconds_of(&json!(0)), Some(0.0));
+        assert_eq!(seconds_of(&json!(-1)), None);
+        assert_eq!(seconds_of(&json!(true)), None);
+        assert_eq!(seconds_of(&json!("3")), None);
+
+        assert_eq!(level_of(&json!(0.5)), Some(0.5));
+        assert_eq!(level_of(&json!(1)), Some(1.0));
+        assert_eq!(level_of(&json!(1.5)), None);
+        assert_eq!(level_of(&json!(-0.1)), None);
+        assert_eq!(level_of(&json!(false)), None);
+    }
+
+    #[test]
+    fn a_position_is_a_number_the_way_python_reads_it() {
+        assert_eq!(position_of(None), 0.0);
+        assert_eq!(position_of(Some(&Value::Null)), 0.0);
+        assert_eq!(position_of(Some(&json!(0))), 0.0);
+        assert_eq!(position_of(Some(&json!(4.2))), 4.2);
+        assert_eq!(position_of(Some(&json!(true))), 1.0);
+        assert_eq!(position_of(Some(&json!("7"))), 7.0);
+        assert_eq!(position_of(Some(&json!("nope"))), 0.0);
+        assert_eq!(position_of(Some(&json!({}))), 0.0);
+    }
+
+    #[test]
+    fn a_sync_error_keeps_the_status_the_api_documents() {
+        assert!(matches!(
+            sync_error(SyncError::UnknownPlayer("No such player".into())),
+            ApiError::NotFound(_)
+        ));
+        assert!(matches!(
+            sync_error(SyncError::LeaderStillThere("busy".into())),
+            ApiError::Conflict { .. }
+        ));
+        assert!(matches!(
+            sync_error(SyncError::TooFewPlayers("one".into())),
+            ApiError::BadRequest(_)
+        ));
+        assert!(matches!(
+            sync_error(SyncError::NoOutput("none".into())),
             ApiError::BadRequest(_)
         ));
     }

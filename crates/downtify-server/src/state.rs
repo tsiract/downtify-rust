@@ -13,8 +13,13 @@ use downtify_db::store::Stores;
 use crate::identity::ServerIdentity;
 use crate::media::archive::ArchiveStore;
 use crate::net;
+use crate::now_playing::NowPlaying;
 use crate::pairing::{PairingStore, RateLimiter, TicketStore};
+use crate::playback_sync::PlaybackSync;
 use crate::signing::UrlSigner;
+use crate::stream::StreamCache;
+use crate::sync::SyncGroups;
+use crate::transcode::Transcoder;
 use crate::ws::Hub;
 
 /// The state every route and middleware reads.
@@ -35,10 +40,22 @@ pub struct AppState {
     pub db: Db,
     /// The set of live `/api/ws` connections.
     pub hub: Hub,
+    /// What each player is playing right now (`CAP-07`).
+    pub now_playing: Arc<NowPlaying>,
+    /// The active playback-sync groups of each user (`CAP-07`).
+    pub sync_groups: Arc<SyncGroups>,
+    /// The synchronized-playback service over `/api/ws` (`CAP-07`).
+    pub playback_sync: Arc<PlaybackSync>,
     /// Served bytes, for the traffic counter.
     pub served_bytes: Arc<AtomicU64>,
     /// Prepared "download as ZIP" selections.
     pub archive: Arc<Mutex<ArchiveStore>>,
+    /// The bounded on-disk cache of streamed online audio (`API-11`), shared by
+    /// every stream request so concurrent plays of one track share a download.
+    pub stream_cache: Option<Arc<StreamCache>>,
+    /// The bounded on-disk cache of on-the-fly transcodes (`CAP-07`); `None`
+    /// when not built, otherwise its `available()` says whether ffmpeg exists.
+    pub transcoder: Option<Arc<Transcoder>>,
     /// Every store over the persistence handle.
     pub stores: Stores,
     /// Whether `DOWNTIFY_DISABLE_AUTH` turned sign-in off.
@@ -65,6 +82,14 @@ impl AppState {
     /// Build the state from a resolved configuration and persistence handle.
     pub fn new(paths: Paths, db: Db) -> Self {
         let data_dir = paths.database_dir.clone();
+        let hub = Hub::new();
+        let now_playing = Arc::new(NowPlaying::new());
+        let sync_groups = Arc::new(SyncGroups::new(Arc::clone(&now_playing)));
+        let playback_sync = Arc::new(PlaybackSync::new(
+            Arc::clone(&now_playing),
+            Arc::clone(&sync_groups),
+            hub.clone(),
+        ));
         AppState {
             version: config::app::VERSION,
             listen_host: config::server::DEFAULT_HOST.to_string(),
@@ -72,9 +97,14 @@ impl AppState {
             listen_source: "default".to_string(),
             paths,
             db: db.clone(),
-            hub: Hub::new(),
+            hub,
+            now_playing,
+            sync_groups,
+            playback_sync,
             served_bytes: Arc::new(AtomicU64::new(0)),
             archive: Arc::new(Mutex::new(ArchiveStore::new())),
+            stream_cache: Some(Arc::new(crate::stream::stream_cache_from_env(&data_dir))),
+            transcoder: Some(Arc::new(crate::transcode::transcoder_from_env(&data_dir))),
             stores: Stores::new(db),
             auth_disabled: crate::auth::auth_disabled_from_env(),
             signer: Arc::new(UrlSigner::new(&data_dir.join(".auth_secret"))),

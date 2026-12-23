@@ -8,6 +8,23 @@ holds the rebuild itself: a Rust workspace (`crates/`) and the TypeScript,
 SSG-built PWA frontend (`frontend/`). The required behavior is rebuilt from the
 specifications alone, without access to the original Python source.
 
+## Credits & motivation
+
+This project would not exist without **[Downtify](https://github.com/henriquesebastiao/downtify)**
+by **[henriquesebastiao](https://github.com/henriquesebastiao)** — the original
+self-hosted music downloader + player, written in Python and released under the
+**GNU AGPL-3.0**. All product concept, feature design and behaviour come from
+that project; this rebuild only reimplements its backend in Rust. Please star,
+support and credit the upstream project.
+
+**Why a Rust rebuild?** The original Python stack is comfortable on a full
+server, but its runtime footprint (~**400–500 MB of RAM** while serving) is heavy
+for the low-cost hardware this rebuild targets. This project aims to run the same
+product on **low-cost computers**, and specifically on the author's
+**UGREEN NAS DH4300** (aarch64), where a lean, single-binary Tokio + axum server
+keeps idle and streaming memory dramatically lower. The goal is byte-for-byte
+behavioural parity with the original at a fraction of the memory cost.
+
 ## Status
 
 - **Specifications:** ready. See [`.ai-context/reconstruction/`](.ai-context/reconstruction/).
@@ -98,5 +115,8 @@ or is marked `unknown`. Stable IDs (`CAP-*`, `WF-*`, `RULE-*`, `DATA-*`, `API-*`
 
 ## Licence
 
-The original project is AGPL-3.0. This rebuild inherits that obligation. Confirm
-the licence posture before distributing.
+This rebuild is licensed under the **GNU Affero General Public License v3.0**,
+inherited from the original [Downtify](https://github.com/henriquesebastiao/downtify)
+project, which is also AGPL-3.0. Because this project is derived from and
+compatible with the upstream work, the upstream copyright and licence notice must
+be preserved. Confirm the licence posture before distributing.

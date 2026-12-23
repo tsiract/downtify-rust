@@ -206,6 +206,10 @@ fn server_info_value(state: &AppState) -> Value {
         state.version,
         require_sign_in,
         Some(password_sign_in),
+        state
+            .transcoder
+            .as_ref()
+            .map(|transcoder| transcoder.capability()),
     );
     if let Some(object) = value.as_object_mut() {
         object.insert(

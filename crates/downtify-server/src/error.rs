@@ -40,6 +40,9 @@ pub enum ApiError {
         /// Seconds the client must wait (`Retry-After`).
         retry_after: i64,
     },
+    /// `503` — an upstream dependency (YouTube, the streaming cache) is not
+    /// ready to answer, but the request itself was fine.
+    ServiceUnavailable(String),
     /// `500` — an unexpected failure.
     Internal(String),
 }
@@ -70,6 +73,7 @@ impl std::fmt::Display for ApiError {
             | ApiError::Forbidden(m)
             | ApiError::NotFound(m)
             | ApiError::Internal(m)
+            | ApiError::ServiceUnavailable(m)
             | ApiError::PayloadTooLarge(m) => f.write_str(m),
             ApiError::Conflict { detail, .. } => f.write_str(detail),
             ApiError::TooManyRequests { detail, .. } => f.write_str(detail),
@@ -100,6 +104,9 @@ impl IntoResponse for ApiError {
                 },
             ),
             ApiError::PayloadTooLarge(m) => (StatusCode::PAYLOAD_TOO_LARGE, json!({ "detail": m })),
+            ApiError::ServiceUnavailable(m) => {
+                (StatusCode::SERVICE_UNAVAILABLE, json!({ "detail": m }))
+            }
             ApiError::TooManyRequests {
                 detail,
                 retry_after,

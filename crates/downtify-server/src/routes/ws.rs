@@ -75,6 +75,7 @@ async fn serve(state: AppState, principal: Principal, query: WsQuery, socket: We
         user_id: principal.user_id,
         is_admin: principal.is_admin(),
         label: query.label.unwrap_or_default(),
+        name: String::new(),
         tx,
     });
     tracing::info!("ws: {client_id} connected ({} live)", state.hub.count());
@@ -89,12 +90,22 @@ async fn serve(state: AppState, principal: Principal, query: WsQuery, socket: We
         }
     });
 
+    let recv_state = state.clone();
+    let recv_client_id = client_id.clone();
+    let user_id = principal.user_id;
     let mut recv_task = tokio::spawn(async move {
-        // Incoming frames carry nothing yet (playback signalling is a later
-        // slice); the loop exists to react to a close promptly.
+        // Each text frame is playback-sync signalling (clock, presence, the
+        // leader's state); anything malformed is ignored by the dispatcher.
         while let Some(Ok(message)) = stream.next().await {
-            if matches!(message, Message::Close(_)) {
-                break;
+            match message {
+                Message::Text(text) => {
+                    recv_state
+                        .playback_sync
+                        .handle_message(&recv_client_id, user_id, text.as_str())
+                        .await;
+                }
+                Message::Close(_) => break,
+                _ => {}
             }
         }
     });
@@ -105,5 +116,6 @@ async fn serve(state: AppState, principal: Principal, query: WsQuery, socket: We
     }
 
     state.hub.disconnect(&client_id);
+    state.playback_sync.socket_closed(&client_id, user_id).await;
     tracing::info!("ws: {client_id} disconnected ({} live)", state.hub.count());
 }

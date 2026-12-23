@@ -10,6 +10,7 @@
 
 pub mod activity_service;
 pub mod auth;
+pub mod clock;
 pub mod config;
 pub mod error;
 pub mod etag;
@@ -18,12 +19,18 @@ pub mod library;
 pub mod logging;
 pub mod media;
 pub mod net;
+pub mod now_playing;
 pub mod pairing;
+pub mod playback_sync;
+pub mod presence;
 pub mod routes;
 pub mod signing;
 pub mod state;
 pub mod static_files;
+pub mod stream;
+pub mod sync;
 pub mod traffic;
+pub mod transcode;
 pub mod ws;
 
 pub use config::ServerConfig;
@@ -143,6 +150,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(routes::auth::router())
         .merge(routes::accounts::router())
         .merge(routes::files::router())
+        .merge(routes::stream::router())
         .merge(routes::ws::router())
         .fallback(static_files::serve_spa)
         .with_state(state.clone())

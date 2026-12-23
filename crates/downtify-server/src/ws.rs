@@ -3,9 +3,8 @@
 //! `/api/ws` (documented as `API-30`) carries change pushes — library, queue,
 //! device pairing, playback state — to every connected client. This keeps the
 //! set of connections and lets any part of the server push an event to them.
-//! Playback-sync signalling is a later slice (see
-//! `web-frontend/07-client-state-and-api.md`); the transport and the push
-//! shape live here.
+//! Playback-sync signalling (the received-message half) lives in
+//! [`crate::playback_sync`]; the transport and the push shape live here.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -26,6 +25,8 @@ pub struct Client {
     pub is_admin: bool,
     /// A human label for the connection (browser/OS), for the Activity view.
     pub label: String,
+    /// The name the user gave this web player (`''` when none).
+    pub name: String,
     /// The queue a broadcast is written to.
     pub tx: mpsc::UnboundedSender<String>,
 }
@@ -118,6 +119,31 @@ impl Hub {
             .get(client_id)
             .map(|client| client.device_id.clone())
             .unwrap_or_default()
+    }
+
+    /// The device name: the one its user chose, else the one given when the
+    /// socket connected (`label_of`).
+    pub fn label_of(&self, client_id: &str) -> String {
+        self.inner
+            .lock()
+            .expect("hub lock")
+            .get(client_id)
+            .map(|client| {
+                if client.name.is_empty() {
+                    client.label.clone()
+                } else {
+                    client.name.clone()
+                }
+            })
+            .unwrap_or_default()
+    }
+
+    /// The name the user gave a web player (`''` clears it, `set_name`).
+    pub fn set_name(&self, client_id: &str, name: &str) {
+        let mut map = self.inner.lock().expect("hub lock");
+        if let Some(client) = map.get_mut(client_id) {
+            client.name = name.to_string();
+        }
     }
 
     /// Drop every connection of a device (unpairing closes its sockets).
