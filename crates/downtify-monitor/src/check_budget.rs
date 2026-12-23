@@ -17,11 +17,16 @@
 //! the scheduler. [`checked_now`] is the `last_checked` a check writes at its
 //! end — left out when the check ran out of time, so the watch is still due.
 //!
+//! The budget is shared (`Arc`) so the sweep keeps a handle to it: after the
+//! check returns it reads `ran_out` to say the watch used its whole turn, and
+//! the check itself calls [`start_budget`] once it begins, so the time it spent
+//! waiting for its turn is not counted.
+//!
 //! This ports `CheckBudget`, `_budget_spent` and `_checked_now` from
 //! `downtify/monitor/core.py`.
 
 use std::future::Future;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
@@ -82,25 +87,40 @@ impl CheckBudget {
 tokio::task_local! {
     /// The running scheduled check's budget; unset for a check someone started
     /// (it runs on its own, beside the scheduler). A `ContextVar` in Python.
-    static CHECK_BUDGET: CheckBudget;
+    static CHECK_BUDGET: Arc<CheckBudget>;
 }
 
 /// Within *future*, the running scheduled check's budget is *budget*.
-pub async fn with_budget<F: Future>(budget: CheckBudget, future: F) -> F::Output {
+///
+/// The caller keeps its own handle to the same budget to read `ran_out` once
+/// the check returns.
+pub async fn with_budget<F: Future>(budget: Arc<CheckBudget>, future: F) -> F::Output {
     CHECK_BUDGET.scope(budget, future).await
+}
+
+/// Restart the running check's clock: the time it spent waiting for its turn is
+/// not the check's own (the Python `budget.start()` at the top of a check).
+/// Does nothing with no budget set.
+pub fn start_budget() {
+    let _ = CHECK_BUDGET.try_with(|budget| budget.start());
 }
 
 /// Whether the running scheduled check has run out of time. `false` with no
 /// budget set (a check someone started by hand).
 pub fn budget_spent() -> bool {
-    CHECK_BUDGET.try_with(CheckBudget::spent).unwrap_or(false)
+    CHECK_BUDGET
+        .try_with(|budget| budget.spent())
+        .unwrap_or(false)
 }
 
 /// `last_checked` for the end of a check: left out when the check ran out of
 /// time, so the watch is still due and carries on at the next sweep.
 pub fn checked_now() -> Map<String, Value> {
     let mut out = Map::new();
-    if CHECK_BUDGET.try_with(CheckBudget::ran_out).unwrap_or(false) {
+    if CHECK_BUDGET
+        .try_with(|budget| budget.ran_out())
+        .unwrap_or(false)
+    {
         return out;
     }
     out.insert(
@@ -157,7 +177,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_check_with_time_left_records_its_last_check() {
-        with_budget(CheckBudget::new(60.0), async {
+        with_budget(Arc::new(CheckBudget::new(60.0)), async {
             assert!(!budget_spent());
             let row = checked_now();
             assert!(row.contains_key("last_checked"));
@@ -167,10 +187,25 @@ mod tests {
 
     #[tokio::test]
     async fn a_check_that_ran_out_leaves_the_watch_due() {
-        with_budget(CheckBudget::new(0.0), async {
+        with_budget(Arc::new(CheckBudget::new(0.0)), async {
             assert!(budget_spent());
             assert!(checked_now().is_empty());
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn starting_the_clock_from_within_a_check_restarts_it() {
+        // Built just before the check, then left waiting past its whole
+        // budget: restarting the clock gives the check its time back.
+        let budget = Arc::new(CheckBudget::new(0.05));
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let handle = Arc::clone(&budget);
+        with_budget(budget, async {
+            start_budget();
+            assert!(!budget_spent());
+        })
+        .await;
+        assert!(!handle.ran_out());
     }
 }
