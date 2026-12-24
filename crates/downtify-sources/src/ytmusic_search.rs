@@ -10,7 +10,8 @@
 //!   `ytmusicapi` (`EXT-02`). It posts the same `WEB_REMIX` context, the same
 //!   `songs`/`videos`/`albums` filter params and flattens the deeply nested
 //!   renderer tree into the flat rows `ytmusic.rs` scores
-//!   (`videoId`, `title`, `artists`, `duration_seconds`, `resultType`, `album`).
+//!   (`videoId`, `title`, `artists`, `duration_seconds`, `resultType`,
+//!   `videoType`, `cover_url`, `album`).
 //! * [`YtDlpSearch`] — the standard-YouTube `ytsearch` path (`EXT-01`), which
 //!   shells out to the `yt-dlp` binary and reads its flat JSON, mirroring
 //!   `providers._youtube_search`.
@@ -305,12 +306,14 @@ fn parse_row(renderer: &Value) -> Option<Value> {
 
     if let Some(video_id) = row_video_id(renderer) {
         let duration = row_duration(renderer);
-        let result_type = row_result_type(renderer);
+        let video_type = row_video_type(renderer);
+        let result_type = row_result_type(video_type);
         let mut row = json!({
             "videoId": video_id,
             "title": title,
             "duration_seconds": duration,
             "resultType": result_type,
+            "videoType": video_type,
             "artists": artists,
             "cover_url": row_cover_url(renderer),
         });
@@ -461,9 +464,10 @@ fn row_duration(renderer: &Value) -> i64 {
     0
 }
 
-/// `song` for an album-track upload, `video` for a user-uploaded video.
-fn row_result_type(renderer: &Value) -> &'static str {
-    let music_video_type = nav(
+/// The raw `musicVideoType` YouTube Music types a video row with, `''` when it
+/// says nothing (`MUSIC_VIDEO_TYPE_OMV` for an artist's official video).
+fn row_video_type(renderer: &Value) -> &str {
+    nav(
         renderer,
         &[
             "playNavigationEndpoint",
@@ -473,9 +477,14 @@ fn row_result_type(renderer: &Value) -> &'static str {
             "musicVideoType",
         ],
     )
-    .and_then(Value::as_str);
-    match music_video_type {
-        Some("MUSIC_VIDEO_TYPE_OMV" | "MUSIC_VIDEO_TYPE_UGC") => "video",
+    .and_then(Value::as_str)
+    .unwrap_or("")
+}
+
+/// `song` for an album-track upload, `video` for a user-uploaded video.
+fn row_result_type(video_type: &str) -> &'static str {
+    match video_type {
+        "MUSIC_VIDEO_TYPE_OMV" | "MUSIC_VIDEO_TYPE_UGC" => "video",
         _ => "song",
     }
 }

@@ -12,10 +12,13 @@ pub mod csv_import;
 pub mod error;
 pub mod external;
 pub mod library_context;
+pub mod matcher;
 pub mod metadata;
 pub mod metadata_cache;
+pub mod music_video;
 pub mod reconcile;
 pub mod track_index;
+pub mod video_posters;
 pub mod visibility;
 
 pub use error::{LibraryError, Result};

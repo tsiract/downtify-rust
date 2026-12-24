@@ -33,7 +33,7 @@ pub mod staging;
 pub mod still_missing;
 
 pub use disk_guard::{Decision, DiskGuard, DiskWatch, Low, free_space, lowest, min_free_gb};
-pub use driver::{Acquire, AcquireRequest, Acquired, YtDlpDriver, YtdlpHealth};
+pub use driver::{Acquire, AcquireRequest, Acquired, VideoRequest, YtDlpDriver, YtdlpHealth};
 pub use error::{DownloadError, Result};
 pub use pause::{MemoryLevel, QueuePause, QueueState, QueueStatus};
 pub use progress::{ProgressBus, ProgressEvent, ProgressSink};

@@ -41,6 +41,14 @@ const YTDLP_BINARY: &str = "yt-dlp";
 /// for (`downtify/library/name_index.py: AUDIO_EXTENSIONS`).
 const AUDIO_EXTENSIONS: [&str; 5] = ["mp3", "flac", "ogg", "opus", "m4a"];
 
+/// The containers a music video is saved in, in the order a leftover is looked
+/// for (`music_video.py: VIDEO_EXTENSIONS`).
+const VIDEO_EXTENSIONS: [&str; 3] = ["mp4", "mkv", "webm"];
+
+/// YouTube has H.264, which every browser and media server plays, up to this
+/// height; a taller picture is VP9 or AV1 (`music_video.py: _H264_HEIGHT`).
+const H264_HEIGHT: i64 = 1080;
+
 /// The everyday format spec: best audio, any container (`_ydl_options`).
 const DEFAULT_FORMAT: &str = "bestaudio/best";
 
@@ -125,6 +133,52 @@ impl AcquireRequest {
     /// Ask the conversion for `bitrate` kbps.
     pub fn with_bitrate(mut self, bitrate: impl Into<String>) -> Self {
         self.bitrate = bitrate.into();
+        self
+    }
+}
+
+/// One music-video download to ask for (`_download` + `ydl_video_options`).
+#[derive(Debug, Clone)]
+pub struct VideoRequest {
+    /// The YouTube video id to download.
+    pub video_id: String,
+    /// The folder yt-dlp writes into (the song's own folder).
+    pub target_dir: PathBuf,
+    /// The file's basename, without an extension.
+    pub basename: String,
+    /// The container the streams are merged into (`mp4` / `mkv`).
+    pub container: String,
+    /// How tall the picture may be: a height in pixels, or `best`
+    /// (`clean_quality`).
+    pub quality: String,
+}
+
+impl VideoRequest {
+    /// A request to download `video_id` as `<target_dir>/<basename>.<container>`,
+    /// merging into `mp4` at best quality by default.
+    pub fn new(
+        video_id: impl Into<String>,
+        target_dir: impl Into<PathBuf>,
+        basename: impl Into<String>,
+    ) -> Self {
+        VideoRequest {
+            video_id: video_id.into(),
+            target_dir: target_dir.into(),
+            basename: basename.into(),
+            container: "mp4".to_string(),
+            quality: "best".to_string(),
+        }
+    }
+
+    /// Merge the streams into `container` (`mp4` / `mkv`).
+    pub fn with_container(mut self, container: impl Into<String>) -> Self {
+        self.container = container.into();
+        self
+    }
+
+    /// Cap the picture height at `quality` pixels, or `best` for the tallest.
+    pub fn with_quality(mut self, quality: impl Into<String>) -> Self {
+        self.quality = quality.into();
         self
     }
 }
@@ -545,6 +599,107 @@ impl YtDlpDriver {
         args
     }
 
+    /// The `yt-dlp` arguments one music video of `request` needs
+    /// (`ydl_video_options`): the best picture up to the requested height,
+    /// preferring the H.264/m4a pair every player handles.
+    pub fn video_download_args(&self, request: &VideoRequest) -> Vec<OsString> {
+        let mut args: Vec<OsString> = [
+            "--newline",
+            "--progress",
+            "--no-warnings",
+            "--no-playlist",
+            "--no-check-certificate",
+            "--force-overwrites",
+        ]
+        .iter()
+        .map(OsString::from)
+        .collect();
+
+        let quality = request.quality.trim();
+        let tallest = if quality.is_empty() || quality == "best" {
+            None
+        } else {
+            quality.trim_end_matches('p').parse::<i64>().ok()
+        };
+        let height = match tallest {
+            Some(height) => format!("[height<={height}]"),
+            None => String::new(),
+        };
+        if tallest.is_some_and(|tallest| tallest <= H264_HEIGHT) {
+            // Up to 1080p YouTube really has H.264, which every player, browser
+            // and media server opens without transcoding.
+            let ladder = format!(
+                "bv*{height}[vcodec^=avc1]+ba[ext=m4a]/b{height}[ext=mp4]/bv*{height}+ba/b{height}/b"
+            );
+            pair(&mut args, "--format", ladder);
+        } else {
+            let mut steps = vec![
+                format!("bv*{height}+ba[ext=m4a]"),
+                format!("bv*{height}+ba"),
+            ];
+            if !height.is_empty() {
+                steps.push(format!("b{height}"));
+            }
+            steps.push("b".to_string());
+            pair(&mut args, "--format", steps.join("/"));
+            pair(&mut args, "--format-sort", "res,fps,hdr:SDR,vcodec:h264");
+        }
+        pair(
+            &mut args,
+            "--merge-output-format",
+            request.container.as_str(),
+        );
+        let template = request
+            .target_dir
+            .join(format!("{}.%(ext)s", request.basename));
+        pair(&mut args, "--output", template.as_os_str());
+        self.connection_args(&mut args);
+
+        args.push(OsString::from(format!(
+            "https://www.youtube.com/watch?v={}",
+            request.video_id
+        )));
+        args
+    }
+
+    /// The flags every download shares: resilience, the anti-bot knobs and the
+    /// cookie sources.
+    fn connection_args(&self, args: &mut Vec<OsString>) {
+        // Resilience against flaky DNS/network in containers: googlevideo CDN
+        // hosts are short-lived and a single transient EAI_AGAIN used to abort.
+        pair(args, "--retries", "10");
+        pair(args, "--fragment-retries", "10");
+        pair(args, "--extractor-retries", "3");
+        pair(args, "--socket-timeout", "30");
+        // Light pacing so back-to-back downloads don't trip a 429.
+        pair(args, "--sleep-requests", "1");
+        // `web`/`web_embedded` need the challenge solver, fetched on demand.
+        pair(args, "--remote-components", "ejs:github");
+        if !self.player_clients.is_empty() {
+            pair(
+                args,
+                "--extractor-args",
+                format!("youtube:player_client={}", self.player_clients.join(",")),
+            );
+        }
+        if let Some(deno) = &self.deno {
+            pair(args, "--js-runtimes", format!("deno:{}", deno.display()));
+        }
+        if self.force_ipv4 {
+            pair(args, "--source-address", "0.0.0.0");
+        }
+        if let Some(cookies) = &self.cookies {
+            pair(args, "--cookies", cookies.as_os_str());
+        }
+        if let Some((browser, profile)) = &self.cookies_from_browser {
+            let spec = match profile {
+                Some(profile) => format!("{browser}:{profile}"),
+                None => browser.clone(),
+            };
+            pair(args, "--cookies-from-browser", spec);
+        }
+    }
+
     /// Run yt-dlp once, retrying YouTube's transient "page needs to be
     /// reloaded", and reporting the health signal either way.
     async fn run(&self, request: &AcquireRequest, report: Option<Report<'_>>) -> Result<Acquired> {
@@ -663,6 +818,102 @@ impl YtDlpDriver {
         }
         Ok(Acquired { path })
     }
+
+    /// Download a music video (`_download`): the same transient-reload retry and
+    /// health signal as an audio download, verifying the merged file.
+    pub async fn download_video(&self, request: &VideoRequest) -> Result<Acquired> {
+        let mut reloads = 0;
+        loop {
+            match self.run_once_video(request).await {
+                Ok(acquired) => {
+                    self.health.success();
+                    return Ok(acquired);
+                }
+                Err(error) => {
+                    let text = error.to_string();
+                    if is_page_reload_error(&text) && reloads < PAGE_RELOAD_RETRIES {
+                        reloads += 1;
+                        tracing::warn!(video_id = %request.video_id, reloads, "yt-dlp: YouTube asked to reload");
+                        tokio::time::sleep(Duration::from_secs_f64(
+                            PAGE_RELOAD_BACKOFF_SECONDS * f64::from(reloads),
+                        ))
+                        .await;
+                        continue;
+                    }
+                    self.health.failure(&request.video_id, &text);
+                    return Err(error);
+                }
+            }
+        }
+    }
+
+    /// One yt-dlp run for a music video: spawn, drain its output, and return the
+    /// merged file it left.
+    async fn run_once_video(&self, request: &VideoRequest) -> Result<Acquired> {
+        let args = self.video_download_args(request);
+        let mut child = Command::new(&self.binary)
+            .args(&args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|error| {
+                DownloadError::Message(format!(
+                    "yt-dlp could not be run ({}): {error}",
+                    self.binary.display()
+                ))
+            })?;
+
+        let stdout = child.stdout.take().expect("piped stdout");
+        let stderr = child.stderr.take().expect("piped stderr");
+        // Drain stderr while we read stdout, so a full stderr pipe cannot wedge
+        // the child.
+        let stderr_task = tokio::spawn(async move {
+            let mut buffer = String::new();
+            let _ = BufReader::new(stderr).read_to_string(&mut buffer).await;
+            buffer
+        });
+
+        let mut written: Option<PathBuf> = None;
+        let mut lines = BufReader::new(stdout).lines();
+        while let Some(line) = lines.next_line().await.map_err(|error| {
+            DownloadError::Message(format!("yt-dlp output could not be read: {error}"))
+        })? {
+            if let Some(path) = destination_of(&line) {
+                written = Some(path);
+            }
+        }
+
+        let status = child.wait().await.map_err(|error| {
+            DownloadError::Message(format!("yt-dlp could not be waited on: {error}"))
+        })?;
+        let stderr_text = stderr_task.await.unwrap_or_default();
+
+        if !status.success() {
+            let trimmed = stderr_text.trim();
+            let detail = if trimmed.is_empty() {
+                format!("yt-dlp exited with {status}")
+            } else {
+                format!("yt-dlp exited with {status}: {trimmed}")
+            };
+            return Err(DownloadError::Driver {
+                tool: "yt-dlp",
+                detail,
+            });
+        }
+
+        let path = downloaded_video(&request.target_dir, &request.basename, written.as_deref());
+        if !path.is_file() {
+            return Err(DownloadError::Driver {
+                tool: "yt-dlp",
+                detail: format!(
+                    "yt-dlp reported success but left no video for {}",
+                    request.video_id
+                ),
+            });
+        }
+        Ok(Acquired { path })
+    }
 }
 
 impl Acquire for YtDlpDriver {
@@ -727,6 +978,24 @@ fn downloaded_audio(
         }
     }
     expected
+}
+
+/// The video file a music-video download left: the one yt-dlp named, else the
+/// first `<basename>.<ext>` found among the video containers
+/// (`music_video.saved_video`).
+fn downloaded_video(target_dir: &Path, basename: &str, written: Option<&Path>) -> PathBuf {
+    if let Some(path) = written
+        && path.is_file()
+    {
+        return path.to_path_buf();
+    }
+    for ext in VIDEO_EXTENSIONS {
+        let candidate = target_dir.join(format!("{basename}.{ext}"));
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    target_dir.join(format!("{basename}.{}", VIDEO_EXTENSIONS[0]))
 }
 
 /// The file a yt-dlp `Destination:` line names (the converted one preferred).
@@ -962,6 +1231,105 @@ mod tests {
         let opus = dir.join("other.opus");
         std::fs::write(&opus, b"audio").unwrap();
         assert_eq!(downloaded_audio(&dir, "other", "original", None), opus);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn video_args_for(request: &VideoRequest) -> Vec<String> {
+        driver()
+            .video_download_args(request)
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn a_1080p_music_video_asks_for_h264_and_mp4() {
+        let request = VideoRequest::new("vid12345678", "/library/Coldplay", "Coldplay - Yellow")
+            .with_container("mp4")
+            .with_quality("1080");
+        let args = video_args_for(&request);
+
+        assert_eq!(
+            value_after(&args, "--format"),
+            Some(
+                "bv*[height<=1080][vcodec^=avc1]+ba[ext=m4a]/b[height<=1080][ext=mp4]/bv*[height<=1080]+ba/b[height<=1080]/b"
+            )
+        );
+        assert!(value_after(&args, "--format-sort").is_none());
+        assert_eq!(value_after(&args, "--merge-output-format"), Some("mp4"));
+        assert_eq!(
+            value_after(&args, "--output"),
+            Some("/library/Coldplay/Coldplay - Yellow.%(ext)s")
+        );
+        // The music video is asked of YouTube itself, not YouTube Music.
+        assert_eq!(
+            args.last().map(String::as_str),
+            Some("https://www.youtube.com/watch?v=vid12345678")
+        );
+        // The shared resilience knobs are there too.
+        assert_eq!(value_after(&args, "--retries"), Some("10"));
+        assert!(args.contains(&"--no-playlist".to_string()));
+    }
+
+    #[test]
+    fn a_taller_music_video_falls_back_to_the_format_sort() {
+        let request = VideoRequest::new("vid12345678", "/library", "song")
+            .with_container("mkv")
+            .with_quality("2160");
+        let args = video_args_for(&request);
+
+        assert_eq!(
+            value_after(&args, "--format"),
+            Some("bv*[height<=2160]+ba[ext=m4a]/bv*[height<=2160]+ba/b[height<=2160]/b")
+        );
+        assert_eq!(
+            value_after(&args, "--format-sort"),
+            Some("res,fps,hdr:SDR,vcodec:h264")
+        );
+        assert_eq!(value_after(&args, "--merge-output-format"), Some("mkv"));
+    }
+
+    #[test]
+    fn a_best_music_video_has_no_height_cap() {
+        let request = VideoRequest::new("vid12345678", "/library", "song").with_quality("best");
+        let args = video_args_for(&request);
+
+        assert_eq!(
+            value_after(&args, "--format"),
+            Some("bv*+ba[ext=m4a]/bv*+ba/b")
+        );
+        assert_eq!(
+            value_after(&args, "--format-sort"),
+            Some("res,fps,hdr:SDR,vcodec:h264")
+        );
+    }
+
+    #[test]
+    fn written_video_is_found_by_name_among_the_containers() {
+        let dir = std::env::temp_dir().join(format!(
+            "downtify-driver-video-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Nothing yet: the first container is named even when absent.
+        assert_eq!(
+            downloaded_video(&dir, "song-video", None),
+            dir.join("song-video.mp4")
+        );
+
+        // A merged mkv is found by scanning the containers.
+        let merged = dir.join("song-video.mkv");
+        std::fs::write(&merged, b"video").unwrap();
+        assert_eq!(downloaded_video(&dir, "song-video", None), merged);
+
+        // The file yt-dlp named wins when it is still on disk.
+        let named = dir.join("song-video.webm");
+        std::fs::write(&named, b"video").unwrap();
+        assert_eq!(downloaded_video(&dir, "song-video", Some(&named)), named);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

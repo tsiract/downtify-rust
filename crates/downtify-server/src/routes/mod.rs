@@ -11,6 +11,7 @@ pub mod auth;
 pub mod downloads;
 pub mod files;
 pub mod monitor;
+pub mod music_video;
 pub mod queue;
 pub mod stream;
 pub mod system;

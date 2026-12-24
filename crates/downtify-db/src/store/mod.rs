@@ -5,6 +5,8 @@
 //! - [`activity`] (DATA-04): the audit log and the per-user traffic counters;
 //! - [`downloads`] (DATA-01-3): the download queue, its failed jobs, the queue
 //!   switch and the download log;
+//! - [`music_videos`] (DATA-01-3): which video belongs to which song, and the
+//!   videos looked up but not saved yet;
 //! - [`subsonic`] (DATA-03-5): the Subsonic app-password bridge on top of the
 //!   auth store.
 //!
@@ -14,6 +16,7 @@
 pub mod activity;
 pub mod auth;
 pub mod downloads;
+pub mod music_videos;
 pub mod subsonic;
 
 pub use activity::{
@@ -21,6 +24,7 @@ pub use activity::{
 };
 pub use auth::{AuthError, AuthResult, AuthStore, Device, DevicePrincipal, PublicUser};
 pub use downloads::{DownloadJob, DownloadLog, FailedJob, LogEntry, QueueStore};
+pub use music_videos::{MusicVideo, MusicVideos, SavedVideo, VideoFind};
 pub use subsonic::{SubsonicPrincipal, SubsonicStore};
 
 use crate::error::Result;
@@ -39,6 +43,8 @@ pub struct Stores {
     pub queue: QueueStore,
     /// The download log (DATA-01-3).
     pub downloads: DownloadLog,
+    /// Which video belongs to which song (DATA-01-3).
+    pub music_videos: MusicVideos,
     /// The Subsonic app-password bridge.
     pub subsonic: SubsonicStore,
 }
@@ -52,6 +58,7 @@ impl Stores {
             traffic: TrafficCounters::new(db.clone()),
             queue: QueueStore::new(db.clone()),
             downloads: DownloadLog::new(db.clone()),
+            music_videos: MusicVideos::new(db.clone()),
             subsonic: SubsonicStore::new(db),
         }
     }
@@ -64,6 +71,7 @@ impl Stores {
         self.traffic.ensure_schema().await?;
         self.queue.ensure_schema().await?;
         self.downloads.ensure_schema().await?;
+        self.music_videos.ensure_schema().await?;
         Ok(())
     }
 }

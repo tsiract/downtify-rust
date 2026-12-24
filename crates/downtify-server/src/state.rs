@@ -12,6 +12,7 @@ use downtify_db::store::Stores;
 use downtify_download::driver::YtDlpDriver;
 use downtify_download::queue::QueueOptions;
 use downtify_download::{DiskWatch, DownloadQueue, ProgressBus, QueuePause, SlotPool, Staging};
+use downtify_library::video_posters::VideoPosters;
 use downtify_monitor::{ArtistCatalogue, MonitorStore, ReconcileLog};
 use downtify_sources::http::HttpClient;
 
@@ -19,6 +20,7 @@ use crate::downloader::DownloadRunner;
 use crate::downloads_service::JobRegistry;
 use crate::identity::ServerIdentity;
 use crate::media::archive::ArchiveStore;
+use crate::music_video_save::MusicVideoSaver;
 use crate::net;
 use crate::now_playing::NowPlaying;
 use crate::pairing::{PairingStore, RateLimiter, TicketStore};
@@ -63,6 +65,13 @@ pub struct AppState {
     /// The bounded on-disk cache of on-the-fly transcodes (`CAP-07`); `None`
     /// when not built, otherwise its `available()` says whether ffmpeg exists.
     pub transcoder: Option<Arc<Transcoder>>,
+    /// The bounded on-disk cache of music-video previews (`API-05-10`); `None`
+    /// when not built.
+    pub video_preview_cache: Option<Arc<StreamCache>>,
+    /// The poster/length cache of saved music videos (`API-05-07`/`08`).
+    pub video_posters: Option<Arc<VideoPosters>>,
+    /// Saves a song's hand-picked music video (`API-05-12`).
+    pub music_video_saver: Option<Arc<MusicVideoSaver>>,
     /// Every store over the persistence handle.
     pub stores: Stores,
     /// The download queue and its bounded-concurrency worker (`CAP-03`).
@@ -158,6 +167,14 @@ impl AppState {
             vec![paths.download_dir.clone(), paths.database_dir.clone()],
             Arc::clone(&settings),
         ));
+        // Music videos: the preview cache, the poster cache and the saver. The
+        // saver gets its own yt-dlp transport (the queue took the first one).
+        let video_posters = Arc::new(VideoPosters::new(data_dir.join("video_posters")));
+        let music_video_saver = Arc::new(MusicVideoSaver::new(
+            stores.music_videos.clone(),
+            Arc::clone(&settings),
+            Arc::new(YtDlpDriver::new()),
+        ));
 
         AppState {
             version: config::app::VERSION,
@@ -174,6 +191,11 @@ impl AppState {
             archive: Arc::new(Mutex::new(ArchiveStore::new())),
             stream_cache: Some(Arc::new(crate::stream::stream_cache_from_env(&data_dir))),
             transcoder: Some(Arc::new(crate::transcode::transcoder_from_env(&data_dir))),
+            video_preview_cache: Some(Arc::new(crate::stream::video_preview_cache_from_env(
+                &data_dir,
+            ))),
+            video_posters: Some(video_posters),
+            music_video_saver: Some(music_video_saver),
             stores,
             queue,
             queue_pause: pause,

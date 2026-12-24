@@ -40,6 +40,9 @@ pub enum ApiError {
         /// Seconds the client must wait (`Retry-After`).
         retry_after: i64,
     },
+    /// `502` — an upstream dependency (YouTube) answered badly, so a save
+    /// that reached it could not be completed.
+    BadGateway(String),
     /// `503` — an upstream dependency (YouTube, the streaming cache) is not
     /// ready to answer, but the request itself was fine.
     ServiceUnavailable(String),
@@ -73,6 +76,7 @@ impl std::fmt::Display for ApiError {
             | ApiError::Forbidden(m)
             | ApiError::NotFound(m)
             | ApiError::Internal(m)
+            | ApiError::BadGateway(m)
             | ApiError::ServiceUnavailable(m)
             | ApiError::PayloadTooLarge(m) => f.write_str(m),
             ApiError::Conflict { detail, .. } => f.write_str(detail),
@@ -104,6 +108,7 @@ impl IntoResponse for ApiError {
                 },
             ),
             ApiError::PayloadTooLarge(m) => (StatusCode::PAYLOAD_TOO_LARGE, json!({ "detail": m })),
+            ApiError::BadGateway(m) => (StatusCode::BAD_GATEWAY, json!({ "detail": m })),
             ApiError::ServiceUnavailable(m) => {
                 (StatusCode::SERVICE_UNAVAILABLE, json!({ "detail": m }))
             }

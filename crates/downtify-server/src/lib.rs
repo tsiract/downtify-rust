@@ -21,6 +21,7 @@ pub mod library;
 pub mod library_only;
 pub mod logging;
 pub mod media;
+pub mod music_video_save;
 pub mod net;
 pub mod now_playing;
 pub mod pairing;
@@ -267,6 +268,15 @@ pub fn build_router(state: AppState) -> Router {
         // `409` while that mode is on (its reads stay open).
         .merge(
             routes::downloads::router().route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                library_only::guard,
+            )),
+        )
+        // `/api/music-video…` saves a song's video, so it is a library-only
+        // remote set like the download routes: a `POST` answers `409` while
+        // that mode is on (its reads stay open).
+        .merge(
+            routes::music_video::router().route_layer(axum::middleware::from_fn_with_state(
                 state.clone(),
                 library_only::guard,
             )),

@@ -24,10 +24,33 @@ pub struct Migration {
     pub up: &'static str,
 }
 
-/// Every migration known to the server backend, in declaration order. Empty
-/// until the stores' schemas are added; the runner is complete and exercised by
-/// the tests regardless.
-pub const MIGRATIONS: &[Migration] = &[];
+/// Every migration known to the server backend, in declaration order. The file
+/// backend creates the same tables itself (`Stores::ensure_schemas`); this list
+/// is what brings a PostgreSQL database up to date. The runner is complete and
+/// exercised by the tests regardless.
+pub const MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    name: "music_videos",
+    up: "CREATE TABLE IF NOT EXISTS music_videos (\
+            file TEXT PRIMARY KEY, \
+            video TEXT NOT NULL, \
+            video_id TEXT NOT NULL DEFAULT '', \
+            added_at TEXT NOT NULL, \
+            crop TEXT NOT NULL DEFAULT ''\
+        );
+        CREATE TABLE IF NOT EXISTS music_video_finds (\
+            file TEXT PRIMARY KEY, \
+            video_id TEXT NOT NULL, \
+            video_title TEXT NOT NULL DEFAULT '', \
+            video_artist TEXT NOT NULL DEFAULT '', \
+            seconds BIGINT NOT NULL DEFAULT 0, \
+            official BIGINT NOT NULL DEFAULT 0, \
+            song_title TEXT NOT NULL DEFAULT '', \
+            song_artist TEXT NOT NULL DEFAULT '', \
+            found_at TEXT NOT NULL, \
+            kind TEXT NOT NULL DEFAULT 'video'\
+        );",
+}];
 
 /// Migrations sorted by version; used by the runner and the uniqueness check.
 fn ordered(migrations: &[Migration]) -> Vec<Migration> {
