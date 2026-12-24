@@ -30,6 +30,7 @@ pub mod progress;
 pub mod queue;
 pub mod slots;
 pub mod staging;
+pub mod still_missing;
 
 pub use disk_guard::{Decision, DiskGuard, DiskWatch, Low, free_space, lowest, min_free_gb};
 pub use driver::{Acquire, AcquireRequest, Acquired, YtDlpDriver, YtdlpHealth};

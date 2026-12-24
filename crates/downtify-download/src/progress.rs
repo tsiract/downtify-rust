@@ -20,6 +20,8 @@ pub const STATUS_QUEUED: &str = "queued";
 pub const STATUS_DOWNLOADING: &str = "downloading";
 /// The job finished (or was skipped).
 pub const STATUS_DONE: &str = "done";
+/// The job failed (`services/downloads.py`'s `status='error'`).
+pub const STATUS_ERROR: &str = "error";
 
 /// One progress report for one job, in the shape the client expects.
 #[derive(Debug, Clone, Serialize)]
@@ -36,12 +38,14 @@ pub struct ProgressEvent {
     pub message: String,
     /// The provider that fetched the audio, once known.
     pub provider: String,
-    /// `queued`, `downloading` or `done`.
+    /// The stored library path, once the job produced (or found) a file.
+    pub filename: String,
+    /// `queued`, `downloading`, `done` or `error`.
     pub status: String,
 }
 
 impl ProgressEvent {
-    /// A report with empty message/provider, for a status change.
+    /// A report with empty message/provider/filename, for a status change.
     pub fn new(song_id: impl Into<String>, song: Value, status: impl Into<String>) -> Self {
         ProgressEvent {
             song_id: song_id.into(),
@@ -50,6 +54,7 @@ impl ProgressEvent {
             progress: 0.0,
             message: String::new(),
             provider: String::new(),
+            filename: String::new(),
             status: status.into(),
         }
     }
@@ -69,6 +74,12 @@ impl ProgressEvent {
     /// Set the provider.
     pub fn with_provider(mut self, provider: impl Into<String>) -> Self {
         self.provider = provider.into();
+        self
+    }
+
+    /// Set the stored library path.
+    pub fn with_filename(mut self, filename: impl Into<String>) -> Self {
+        self.filename = filename.into();
         self
     }
 

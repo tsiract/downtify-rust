@@ -27,7 +27,9 @@ use serde_json::Value;
 
 use crate::error::{DownloadError, Result};
 use crate::pause::{QueuePause, QueueStatus};
-use crate::progress::{ProgressBus, ProgressEvent, STATUS_DONE, STATUS_DOWNLOADING, STATUS_QUEUED};
+use crate::progress::{
+    ProgressBus, ProgressEvent, STATUS_DONE, STATUS_DOWNLOADING, STATUS_ERROR, STATUS_QUEUED,
+};
 use crate::slots::SlotPool;
 use crate::staging::Staging;
 
@@ -264,6 +266,14 @@ impl DownloadQueue {
         self.store.clear_failed().await.map_err(DownloadError::from)
     }
 
+    /// Drop the jobs with these ids from the failed list.
+    pub async fn forget_failed(&self, song_ids: &[String]) -> Result<()> {
+        self.store
+            .forget_failed(song_ids)
+            .await
+            .map_err(DownloadError::from)
+    }
+
     /// Put every saved failed job back in the queue; how many were moved.
     pub async fn retry_failed(&self) -> Result<u64> {
         let moved = self.store.requeue_failed().await?;
@@ -354,13 +364,22 @@ impl DownloadQueue {
         let song_id = job.song_id.clone();
         let users = job.user_ids.clone();
         if self.pause.blocked() {
-            self.report(&song_id, &job.song, &users, 0.0, "", "", STATUS_QUEUED);
+            self.report(&song_id, &job.song, &users, 0.0, "", "", "", STATUS_QUEUED);
         }
         // A waiting job keeps its slot, so take the slot first (like the
         // Python `async with sem` around `queue_turn`).
         let _slot = self.pool.acquire(maintenance, false).await;
         self.pause.wait_for_start(maintenance).await;
-        self.report(&song_id, &job.song, &users, 0.0, "", "", STATUS_DOWNLOADING);
+        self.report(
+            &song_id,
+            &job.song,
+            &users,
+            0.0,
+            "",
+            "",
+            "",
+            STATUS_DOWNLOADING,
+        );
 
         let progress = self.progress.clone();
         let outcome = self
@@ -384,8 +403,9 @@ impl DownloadQueue {
                     &job.song,
                     &users,
                     100.0,
-                    &filename,
+                    "Done",
                     &provider,
+                    &filename,
                     STATUS_DONE,
                 );
                 JobOutcome::Completed {
@@ -409,8 +429,9 @@ impl DownloadQueue {
                     &job.song,
                     &users,
                     100.0,
-                    &filename,
+                    "Done",
                     &provider,
+                    &filename,
                     STATUS_DONE,
                 );
                 JobOutcome::Skipped {
@@ -448,10 +469,11 @@ impl DownloadQueue {
             &job.song_id,
             &job.song,
             &job.user_ids,
-            100.0,
+            0.0,
+            message,
             "",
             "",
-            STATUS_DONE,
+            STATUS_ERROR,
         );
     }
 
@@ -464,6 +486,7 @@ impl DownloadQueue {
         progress: f64,
         message: &str,
         provider: &str,
+        filename: &str,
         status: &str,
     ) {
         self.progress.publish(
@@ -471,6 +494,7 @@ impl DownloadQueue {
                 .with_progress(progress)
                 .with_message(message)
                 .with_provider(provider)
+                .with_filename(filename)
                 .with_users(users.to_vec()),
         );
     }

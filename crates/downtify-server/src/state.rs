@@ -16,6 +16,7 @@ use downtify_monitor::{ArtistCatalogue, MonitorStore, ReconcileLog};
 use downtify_sources::http::HttpClient;
 
 use crate::downloader::DownloadRunner;
+use crate::downloads_service::JobRegistry;
 use crate::identity::ServerIdentity;
 use crate::media::archive::ArchiveStore;
 use crate::net;
@@ -70,6 +71,8 @@ pub struct AppState {
     pub queue_pause: Arc<QueuePause>,
     /// Where a job's progress reports are pushed (`RULE-12`).
     pub progress: Arc<ProgressBus>,
+    /// The in-memory queue rows every request reads (`state.download_jobs`).
+    pub downloads: Arc<JobRegistry>,
     /// Watches the free space and pauses the queue before the disk is full
     /// (`FAIL-104`, `OPS-06`).
     pub disk: Arc<DiskWatch>,
@@ -118,8 +121,10 @@ impl AppState {
         let settings = Arc::new(Settings::load(&data_dir));
         let pause = Arc::new(QueuePause::new());
         let pool = Arc::new(SlotPool::new(Arc::clone(&settings), Arc::clone(&pause)));
+        let downloads = Arc::new(JobRegistry::new());
         let progress = Arc::new(ProgressBus::with_sink(Arc::new(JobProgressSink::new(
             hub.clone(),
+            Arc::clone(&downloads),
         ))));
         let runner = Arc::new(DownloadRunner::new(
             Arc::new(HttpClient::new()),
@@ -173,6 +178,7 @@ impl AppState {
             queue,
             queue_pause: pause,
             progress,
+            downloads,
             disk,
             monitor: Arc::new(MonitorStore::new(db.clone())),
             catalogue: Arc::new(ArtistCatalogue::new(db.clone())),

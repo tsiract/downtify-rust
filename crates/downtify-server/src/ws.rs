@@ -14,6 +14,8 @@ use downtify_download::progress::{ProgressEvent, ProgressSink};
 use serde::Serialize;
 use tokio::sync::mpsc;
 
+use crate::downloads_service::JobRegistry;
+
 /// One connected client.
 #[derive(Debug)]
 pub struct Client {
@@ -209,30 +211,34 @@ pub fn queue_state_frame(status: &QueueStatus) -> serde_json::Value {
     })
 }
 
-/// The download-progress sink the queue reports through: it turns each
-/// [`ProgressEvent`] into the flat `{song, status, progress, message, provider}`
-/// frame the SPA reads (`services/downloads.py`'s progress callback) and hands
-/// it to the job's waiters and the admins.
+/// The download-progress sink the queue reports through: it folds each
+/// [`ProgressEvent`] into the shared [`JobRegistry`] (so `GET /api/queue` reads
+/// the live rows), turns it into the flat `{song, status, progress, message,
+/// provider, filename}` frame the SPA reads (`services/downloads.py`'s progress
+/// callback) and hands it to the job's waiters and the admins.
 #[derive(Clone)]
 pub struct JobProgressSink {
     hub: Hub,
+    jobs: Arc<JobRegistry>,
 }
 
 impl JobProgressSink {
-    /// A sink writing to `hub`.
-    pub fn new(hub: Hub) -> Self {
-        JobProgressSink { hub }
+    /// A sink writing to `hub` and folding rows into `jobs`.
+    pub fn new(hub: Hub, jobs: Arc<JobRegistry>) -> Self {
+        JobProgressSink { hub, jobs }
     }
 }
 
 impl ProgressSink for JobProgressSink {
     fn publish(&self, event: ProgressEvent) {
+        self.jobs.apply(&event);
         let frame = serde_json::json!({
             "song": event.song,
             "progress": event.progress,
             "message": event.message,
             "provider": event.provider,
             "status": event.status,
+            "filename": event.filename,
         });
         self.hub.broadcast_job(&event.user_ids, &frame);
     }

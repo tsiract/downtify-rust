@@ -13,6 +13,7 @@ pub mod auth;
 pub mod clock;
 pub mod config;
 pub mod downloader;
+pub mod downloads_service;
 pub mod error;
 pub mod etag;
 pub mod identity;
@@ -272,6 +273,9 @@ pub fn build_router(state: AppState) -> Router {
         )
         .merge(routes::files::router())
         .merge(routes::stream::router())
+        // The queue is not part of the library-only remote set: its reads are
+        // open and its two controls are admin-scoped by the rule table.
+        .merge(routes::queue::router())
         .merge(routes::ws::router())
         .fallback(static_files::serve_spa)
         .with_state(state.clone())

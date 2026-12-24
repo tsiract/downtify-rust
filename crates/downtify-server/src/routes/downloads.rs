@@ -39,6 +39,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use downtify_db::DownloadJob;
+use downtify_download::progress::STATUS_QUEUED;
 use downtify_download::queue::JobOutcome;
 use downtify_sources::deezer;
 use downtify_sources::http::HttpClient;
@@ -83,13 +84,18 @@ async fn download_url(
 
     let mut song = resolve_song(&url, &hints).await?;
 
-    let song_id = song_key(&song).unwrap_or_else(|| url.clone());
     let playlist_name = text_hint(hints.get("playlist_name")).unwrap_or_default();
     if playlist_name.is_empty() {
         mark_queued_by(&mut song, "song", "", &url);
     } else {
         mark_queued_by(&mut song, "playlist", &playlist_name, &url);
     }
+
+    // Register the queue row first (`register_job`), so the Queue page shows
+    // the job as `queued` while it runs; its key is the job's `song_id`.
+    let song_id = state
+        .downloads
+        .register(&song, STATUS_QUEUED, principal.user_id);
 
     let mut job = DownloadJob::new(song_id, song.clone());
     if principal.user_id != 0 {
@@ -278,11 +284,6 @@ fn mark_queued_by(song: &mut Value, kind: &str, name: &str, url: &str) {
         origin["url"] = Value::String(truncate(url, 500));
     }
     map.insert("queued_by".to_string(), origin);
-}
-
-/// The queue key of a song: its `song_id`, else its `url`.
-fn song_key(song: &Value) -> Option<String> {
-    text_hint(song.get("song_id")).or_else(|| text_hint(song.get("url")))
 }
 
 /// `"<artist> - <name>"`, else the name (`activity_service.song_label`).
