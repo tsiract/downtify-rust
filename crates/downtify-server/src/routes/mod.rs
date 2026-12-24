@@ -10,6 +10,7 @@ pub mod accounts;
 pub mod auth;
 pub mod downloads;
 pub mod files;
+pub mod library;
 pub mod monitor;
 pub mod music_video;
 pub mod queue;

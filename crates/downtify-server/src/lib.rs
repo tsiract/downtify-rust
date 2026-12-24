@@ -81,6 +81,9 @@ pub async fn serve(cli_port: Option<u16>, cli_host: Option<String>) -> anyhow::R
     if let Err(err) = state.catalogue.ensure_schema().await {
         tracing::warn!(error = %err, "could not create the artist catalogue schema");
     }
+    if let Err(err) = state.visibility.ensure_schema().await {
+        tracing::warn!(error = %err, "could not create the library visibility schema");
+    }
 
     // Bring the download queue back up before serving: clear what unfinished
     // downloads left behind, move finished staging songs into the library, then
@@ -277,6 +280,15 @@ pub fn build_router(state: AppState) -> Router {
         // that mode is on (its reads stay open).
         .merge(
             routes::music_video::router().route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                library_only::guard,
+            )),
+        )
+        // The catalogue routes carry the Python router's `library_only_guard`
+        // too: every route here has a local answer, so the guard only
+        // future-proofs `albums/complete`, which reaches out.
+        .merge(
+            routes::library::router().route_layer(axum::middleware::from_fn_with_state(
                 state.clone(),
                 library_only::guard,
             )),

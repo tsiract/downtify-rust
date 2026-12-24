@@ -13,6 +13,7 @@ use downtify_download::driver::YtDlpDriver;
 use downtify_download::queue::QueueOptions;
 use downtify_download::{DiskWatch, DownloadQueue, ProgressBus, QueuePause, SlotPool, Staging};
 use downtify_library::video_posters::VideoPosters;
+use downtify_library::visibility::LibraryVisibility;
 use downtify_monitor::{ArtistCatalogue, MonitorStore, ReconcileLog};
 use downtify_sources::http::HttpClient;
 
@@ -91,6 +92,9 @@ pub struct AppState {
     pub catalogue: Arc<ArtistCatalogue>,
     /// What the hourly reconcile sweep forgot lately, and a sweep it held back.
     pub reconcile_log: Arc<ReconcileLog>,
+    /// What admins hide from the other users' view of the library (`CAP-06`,
+    /// `RULE-20`).
+    pub visibility: Arc<LibraryVisibility>,
     /// Whether `DOWNTIFY_DISABLE_AUTH` turned sign-in off.
     pub auth_disabled: bool,
     /// Signs (and verifies) URLs a player can fetch without a header.
@@ -205,6 +209,7 @@ impl AppState {
             monitor: Arc::new(MonitorStore::new(db.clone())),
             catalogue: Arc::new(ArtistCatalogue::new(db.clone())),
             reconcile_log: Arc::new(ReconcileLog::new()),
+            visibility: Arc::new(LibraryVisibility::new(db.clone())),
             auth_disabled: crate::auth::auth_disabled_from_env(),
             signer: Arc::new(UrlSigner::new(&data_dir.join(".auth_secret"))),
             tickets: Arc::new(TicketStore::new()),
