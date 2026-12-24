@@ -4,17 +4,18 @@
 //! The store-backed half of `downtify/web/routes/monitor.py` and the read half
 //! of `downtify/web/routes/wanted.py`. Every route here answers from what the
 //! monitor sweeps already kept and from the library as it stands; nothing is
-//! fetched, checked or downloaded. The routes that start work — adding or
-//! editing a watch, an immediate check, "check what I have", downloading what a
-//! watch misses, and the `wanted` job family — belong to the slice that brings
-//! the check/download engine and are not mounted yet.
+//! fetched, checked or downloaded — except "check what I have", which reads a
+//! release's tracklist in the background and stores it, downloading nothing.
+//! The routes that start a download — adding or editing a watch, an immediate
+//! check, downloading what a watch misses, and the `wanted` job family — belong
+//! to the slice that brings the check/download engine and are not mounted yet.
 //!
 //! Deferred with them and documented inline: the running-check registry
-//! (`check_running`) so `checking` is always `false` for now, and the per-release
-//! `inventory` state, which no route writes yet.
+//! (`check_running`) so `checking` is always `false` for now.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::{LazyLock, Mutex};
 
 use axum::extract::{Extension, Path as UrlPath, Query, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
@@ -39,7 +40,7 @@ use downtify_monitor::{
     CHOICES, EventFilter, Holding, KIND_ARTIST, KIND_PLAYLIST, KIND_PODCAST, LibrarySongs,
     MonitoredPlaylist, OUTCOME_UNKNOWN, QueuePause, ReconcileRoots, WatchEvent, WatchFailure,
     WatchUpdate, artist_releases, artist_watches, musicbrainz_kinds_from, provenance, reads,
-    reconcile_downloaded_tracks, wanted_view, watch_stats,
+    reconcile_downloaded_tracks, source_tracks, take_inventory, wanted_view, watch_stats,
 };
 use downtify_sources::http::HttpClient;
 use downtify_sources::ytmusic_artists::search_artists;
@@ -71,6 +72,10 @@ pub fn router() -> Router<AppState> {
         .route(
             "/api/monitor/playlists/{playlist_id}/releases/tracks",
             get(release_tracks),
+        )
+        .route(
+            "/api/monitor/playlists/{playlist_id}/releases/inventory",
+            post(check_inventory),
         )
         .route(
             "/api/monitor/playlists/{playlist_id}/tracks",
@@ -251,12 +256,103 @@ async fn watch_releases(
         &watch,
         &settings_value(&state),
         Some(&songs as &dyn LibrarySongs),
-        None,
+        inventory_of(watch.id),
         false,
     )
     .await
     .map_err(internal)?;
     Ok(Json(view))
+}
+
+/// "Check what I have" per artist watch: `{running, done, total, checked,
+/// failed, started_at, finished_at}`, the last one kept (`inventories`).
+static INVENTORIES: LazyLock<Mutex<HashMap<i64, Value>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Watch *playlist_id*'s last "check what I have" state, if any
+/// (`inventories.get(id)`).
+fn inventory_of(playlist_id: i64) -> Option<Value> {
+    INVENTORIES.lock().ok()?.get(&playlist_id).cloned()
+}
+
+/// Change watch *playlist_id*'s inventory state in place, if it is still there.
+fn update_inventory(playlist_id: i64, change: impl FnOnce(&mut Value)) {
+    let Ok(mut jobs) = INVENTORIES.lock() else {
+        return;
+    };
+    if let Some(job) = jobs.get_mut(&playlist_id) {
+        change(job);
+    }
+}
+
+/// `POST /api/monitor/playlists/{id}/releases/inventory` — "Check what I
+/// have": read, in the background, the tracklist of every release of the
+/// watch's catalogue that has none kept, so `GET …/releases` counts what the
+/// library has of each (`check_artist_watch_inventory`). Downloads nothing.
+/// A second call while it runs returns the running state.
+async fn check_inventory(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    UrlPath(playlist_id): UrlPath<i64>,
+) -> ApiResult<Json<Value>> {
+    let watch = artist_watch_for(&state, &principal, playlist_id).await?;
+    if let Some(job) = inventory_of(watch.id)
+        && job["running"].as_bool().unwrap_or(false)
+    {
+        return Ok(Json(json!({ "inventory": job })));
+    }
+    let job = json!({
+        "running": true,
+        "done": 0,
+        "total": 0,
+        "checked": 0,
+        "failed": 0,
+        "started_at": downtify_db::time::now_iso(),
+        "finished_at": "",
+    });
+    update_or_insert_inventory(watch.id, job.clone());
+
+    let catalogue = state.catalogue.clone();
+    let id = watch.id;
+    let name = watch.name.clone();
+    tokio::spawn(async move {
+        let progress = move |done: usize, total: usize| {
+            update_inventory(id, |job| {
+                job["done"] = json!(done);
+                job["total"] = json!(total);
+            });
+        };
+        let result =
+            take_inventory(&catalogue, source_tracks(), &watch, Some(&progress), None).await;
+        match result {
+            Ok(fields) => {
+                let checked = fields["checked"].clone();
+                let failed = fields["failed"].clone();
+                update_inventory(id, |job| {
+                    job["checked"] = checked;
+                    job["failed"] = failed;
+                });
+            }
+            Err(err) => {
+                tracing::error!("checking what the library has of \"{name}\" failed: {err}");
+                update_inventory(id, |job| {
+                    job["error"] = json!(true);
+                });
+            }
+        }
+        update_inventory(id, |job| {
+            job["running"] = json!(false);
+            job["finished_at"] = json!(downtify_db::time::now_iso());
+        });
+    });
+    Ok(Json(json!({ "inventory": job })))
+}
+
+/// Seed watch *playlist_id*'s inventory state.
+fn update_or_insert_inventory(playlist_id: i64, job: Value) {
+    if let Ok(mut jobs) = INVENTORIES.lock() {
+        jobs.insert(playlist_id, job);
+    }
 }
 
 /// `GET /api/monitor/progress` — how far each watch has got: songs in the
@@ -1456,6 +1552,22 @@ mod tests {
         assert!(truthy(&json!([0])));
         assert!(!truthy(&json!({})));
         assert!(truthy(&json!({ "a": 1 })));
+    }
+
+    #[test]
+    fn the_inventory_state_is_kept_per_watch() {
+        let watch_id = 900_001;
+        assert_eq!(inventory_of(watch_id), None);
+        update_or_insert_inventory(
+            watch_id,
+            json!({ "running": true, "done": 0, "total": 0, "checked": 0 }),
+        );
+        assert_eq!(inventory_of(watch_id).unwrap()["running"], json!(true));
+        update_inventory(watch_id, |job| job["done"] = json!(2));
+        assert_eq!(inventory_of(watch_id).unwrap()["done"], json!(2));
+        // A watch with no state is left alone.
+        update_inventory(watch_id + 1, |job| job["done"] = json!(9));
+        assert_eq!(inventory_of(watch_id + 1), None);
     }
 
     #[test]
