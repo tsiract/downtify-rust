@@ -21,6 +21,9 @@
 //! * [`reconcile`] — the hourly sweep that forgets a watch's downloaded song
 //!   once its file is gone, and the held sweep that waits for an admin when a
 //!   folder looks away rather than deleted (`FAIL-209`, `FAIL-210`, `OPS-09`);
+//! * [`playlists`] — reading a watched playlist's songs and current name off
+//!   its public service, and the names noted in [`playlist_names`] so a check
+//!   can notice a playlist was renamed on its source (`RULE-24`);
 //! * [`store`] — the `monitor` database: the watches themselves, what each has
 //!   downloaded and which releases an artist watch has already dealt with;
 //! * [`wanted`] — the "Wanted" list: what the artist watches still miss, across
@@ -38,6 +41,8 @@ pub mod check_budget;
 pub mod discovery_rotation;
 pub mod inventory;
 pub mod monitor_loop;
+pub mod playlist_names;
+pub mod playlists;
 pub mod reconcile;
 pub mod reconcile_log;
 pub mod release_files;
@@ -67,6 +72,9 @@ pub use inventory::{
     ReleaseTracks, TracklistFuture, credited_release, source_tracks, take_inventory,
 };
 pub use monitor_loop::{EngineFuture, WatchEngine, monitor_loop};
+pub use playlists::{
+    fetch_playlist, fetch_playlist_named, fetch_playlist_tracks, parse_playlist_url,
+};
 pub use reconcile::{ReconcileRoots, forgotten_rows, reconcile_downloaded_tracks, reconcile_loop};
 pub use reconcile_log::{ReconcileLog, ReconcileStatus};
 pub use release_files::matches_release;
