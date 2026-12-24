@@ -45,6 +45,7 @@ use std::time::Duration;
 use axum::Router;
 use downtify_download::Staging;
 use downtify_download::disk_guard::{CHECK_SECONDS, Decision, human};
+use downtify_monitor::{RECONCILE_LOOP_INTERVAL, ReconcileRoots, reconcile_loop};
 use tower_http::compression::CompressionLayer;
 use tower_http::compression::predicate::SizeAbove;
 use tower_http::cors::{Any, CorsLayer};
@@ -106,6 +107,7 @@ pub async fn serve(cli_port: Option<u16>, cli_host: Option<String>) -> anyhow::R
 
     let backend = state.db.backend().as_str();
     spawn_disk_watch(state.clone());
+    spawn_reconcile_watch(state.clone());
     let app = build_router(state);
 
     let listener = tokio::net::TcpListener::bind(config.bind_addr()).await?;
@@ -216,6 +218,35 @@ fn spawn_disk_watch(state: AppState) {
                 }
             }
         }
+    });
+}
+
+/// Hourly sweep: forget a watch's downloaded-track record once its file is
+/// gone from every registered library folder, so the next check re-downloads it
+/// (`FAIL-209`, `FAIL-210`, `OPS-09`). A folder that looks away rather than
+/// deleted holds the sweep back for an admin (the Monitor page's *reconcile*
+/// buttons). The roots are re-read from the settings on every sweep, so a
+/// folder added later is covered without a restart.
+fn spawn_reconcile_watch(state: AppState) {
+    let store = state.monitor.clone();
+    let pause = state.queue_pause.clone();
+    let log = state.reconcile_log.clone();
+    let settings = state.settings.clone();
+    let download_dir = state.paths.download_dir.clone();
+    tokio::spawn(async move {
+        reconcile_loop(
+            &store,
+            &pause,
+            &log,
+            move || {
+                Some(ReconcileRoots::from_settings(
+                    &settings.all(),
+                    download_dir.clone(),
+                ))
+            },
+            RECONCILE_LOOP_INTERVAL,
+        )
+        .await;
     });
 }
 
