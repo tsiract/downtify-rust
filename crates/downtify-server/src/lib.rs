@@ -21,6 +21,7 @@ pub mod library;
 pub mod library_only;
 pub mod logging;
 pub mod media;
+pub mod monitor_engine;
 pub mod music_video_save;
 pub mod net;
 pub mod now_playing;
@@ -40,15 +41,21 @@ pub mod ws;
 pub use config::ServerConfig;
 pub use state::AppState;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
 use downtify_download::Staging;
 use downtify_download::disk_guard::{CHECK_SECONDS, Decision, human};
-use downtify_monitor::{RECONCILE_LOOP_INTERVAL, ReconcileRoots, reconcile_loop};
+use downtify_monitor::{
+    Emit, MONITOR_LOOP_INTERVAL, RECONCILE_LOOP_INTERVAL, ReconcileRoots, monitor_loop,
+    reconcile_loop,
+};
 use tower_http::compression::CompressionLayer;
 use tower_http::compression::predicate::SizeAbove;
 use tower_http::cors::{Any, CorsLayer};
+
+use crate::monitor_engine::MonitorEngine;
 
 /// Boot the server: resolve the configuration from the CLI overrides and the
 /// environment, create the two volumes, publish the port, build the layered
@@ -107,6 +114,7 @@ pub async fn serve(cli_port: Option<u16>, cli_host: Option<String>) -> anyhow::R
 
     let backend = state.db.backend().as_str();
     spawn_disk_watch(state.clone());
+    spawn_monitor_watch(&state);
     spawn_reconcile_watch(state.clone());
     let app = build_router(state);
 
@@ -218,6 +226,46 @@ fn spawn_disk_watch(state: AppState) {
                 }
             }
         }
+    });
+}
+
+/// The 60 s sweep that checks every watched playlist, artist or podcast that is
+/// due and downloads what it misses (`RG-STEP-08`, `RULE-24`, `OPS-08`).
+///
+/// Each due watch is handed to the live [`MonitorEngine`], which reads the
+/// playlist off its public service and downloads through the queue; the sweep
+/// itself only owns the scheduling (`monitor_loop`). The failed-read notes
+/// (`watch_reads`) are pointed at `<data>/watch_reads.json` first, so a watch
+/// that can't be read keeps showing as such across a restart
+/// (`downtify/monitor/watch_reads.py`).
+fn spawn_monitor_watch(state: &AppState) {
+    let store = state.monitor.clone();
+    let catalogue = state.catalogue.clone();
+    let pause = state.queue_pause.clone();
+    downtify_monitor::watch_reads::reads().configure(Some(
+        &state
+            .paths
+            .database_dir
+            .join(downtify_monitor::watch_reads::FILE_NAME),
+    ));
+    let engine = MonitorEngine::new(state);
+    // The `watch_done` / `watch_failing` events go to the notification channels
+    // (`notifications.emit`). Those are not ported yet (`RG-STEP-10`), so the
+    // event is logged — exactly what a Python server whose channels are all off
+    // does with it (nothing else).
+    let emit: Emit = Arc::new(|event: &str, title: &str, body: &str| {
+        tracing::info!("notification {event}: {title} — {body}");
+    });
+    tokio::spawn(async move {
+        monitor_loop(
+            &store,
+            &catalogue,
+            &pause,
+            &engine,
+            &emit,
+            MONITOR_LOOP_INTERVAL,
+        )
+        .await;
     });
 }
 

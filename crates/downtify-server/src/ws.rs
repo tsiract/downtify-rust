@@ -218,6 +218,13 @@ pub fn queue_state_frame(status: &QueueStatus) -> serde_json::Value {
     })
 }
 
+/// The `playlists_changed` frame a playlist edit or a watch that followed a
+/// rename on its source broadcasts, so the Library and Monitor pages refetch
+/// their playlists.
+pub fn playlists_changed_frame() -> serde_json::Value {
+    serde_json::json!({ "type": "playlists_changed" })
+}
+
 /// The download-progress sink the queue reports through: it folds each
 /// [`ProgressEvent`] into the shared [`JobRegistry`] (so `GET /api/queue` reads
 /// the live rows), turns it into the flat `{song, status, progress, message,
