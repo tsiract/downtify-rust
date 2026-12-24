@@ -168,6 +168,18 @@ impl InnerTubeSearch {
         }
         body
     }
+
+    /// The InnerTube `context` for a caller building its own request body (the
+    /// artist surface in [`crate::ytmusic_artists`]).
+    pub(crate) fn request_context(&self) -> Value {
+        self.context()
+    }
+
+    /// POST any InnerTube route (`search`, `browse`,
+    /// `navigation/resolve_url`) with *body* and read its JSON response.
+    pub(crate) async fn send(&self, route: &str, body: &Value) -> Result<Value> {
+        post_json(&self.client, &self.request_url(route), self.headers(), body).await
+    }
 }
 
 impl YtMusicSearch for InnerTubeSearch {

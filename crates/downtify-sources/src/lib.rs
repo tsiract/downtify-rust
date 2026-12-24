@@ -31,4 +31,5 @@ pub mod soundcloud;
 pub mod spotify;
 pub mod urls;
 pub mod ytmusic;
+pub mod ytmusic_artists;
 pub mod ytmusic_search;

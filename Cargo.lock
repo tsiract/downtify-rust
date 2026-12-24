@@ -626,6 +626,7 @@ dependencies = [
  "downtify-db",
  "downtify-library",
  "downtify-monitor",
+ "downtify-sources",
  "futures-util",
  "hmac",
  "lofty",

@@ -27,6 +27,7 @@ use serde_json::{Value, json};
 use downtify_core::paths::resolve_library_file;
 use downtify_library::catalog::Entry;
 use downtify_library::library_context::{LibraryContext, list_entries_for_stored_paths};
+use downtify_monitor::artist_suggestions::artist_candidates;
 use downtify_monitor::retry_backoff::Backoff;
 use downtify_monitor::watch::normalize_release_types;
 use downtify_monitor::watch_cover::{saved_watch_cover, watch_cover_url};
@@ -40,6 +41,8 @@ use downtify_monitor::{
     WatchUpdate, artist_releases, artist_watches, musicbrainz_kinds_from, provenance, reads,
     reconcile_downloaded_tracks, wanted_view, watch_stats,
 };
+use downtify_sources::http::HttpClient;
+use downtify_sources::ytmusic_artists::search_artists;
 
 use crate::auth::Principal;
 use crate::error::{ApiError, ApiResult};
@@ -49,6 +52,10 @@ use crate::state::AppState;
 /// The monitor read routes.
 pub fn router() -> Router<AppState> {
     Router::new()
+        .route(
+            "/api/monitor/artist-suggestions/resolve",
+            get(resolve_artist_suggestion),
+        )
         .route(
             "/api/monitor/playlists",
             get(list_playlists).patch(update_playlists),
@@ -190,6 +197,43 @@ async fn list_playlists(
         })
         .collect();
     Ok(Json(Value::Array(rows)))
+}
+
+/// `?name=` — the artist name a suggestion is resolved for.
+#[derive(Debug, Deserialize)]
+struct ResolveQuery {
+    name: Option<String>,
+}
+
+/// Most candidates a suggestion resolver offers (`artist_candidates`).
+const ARTIST_CANDIDATE_LIMIT: usize = 10;
+
+/// `GET /api/monitor/artist-suggestions/resolve` — the YouTube Music artist to
+/// follow for a suggested *name*, or the ones to choose from
+/// (`resolve_monitor_artist_suggestion`).
+///
+/// Searched for only when the user clicks Follow; it never adds the watch — the
+/// page then posts the chosen link to `POST /api/monitor/playlists`, as a pasted
+/// one. The companion list route (`GET /api/monitor/artist-suggestions`) stays
+/// deferred: it needs the discover store and the library access layer this
+/// server does not carry yet.
+async fn resolve_artist_suggestion(
+    Extension(principal): Extension<Principal>,
+    Query(query): Query<ResolveQuery>,
+) -> ApiResult<Json<Value>> {
+    if principal.user_id == 0 {
+        return Err(ApiError::Unauthorized("Sign in required".into()));
+    }
+    let name = query.name.unwrap_or_default().trim().to_string();
+    if name.is_empty() {
+        return Err(ApiError::BadRequest("Artist name required".into()));
+    }
+    let results = search_artists(&HttpClient::new(), &name, ARTIST_CANDIDATE_LIMIT).await;
+    Ok(Json(artist_candidates(
+        &name,
+        &results,
+        ARTIST_CANDIDATE_LIMIT,
+    )))
 }
 
 /// `GET /api/monitor/playlists/{id}/releases` — an artist watch's whole
