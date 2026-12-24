@@ -36,6 +36,7 @@ pub mod artist_release_store;
 pub mod artist_suggestions;
 pub mod check_budget;
 pub mod discovery_rotation;
+pub mod inventory;
 pub mod monitor_loop;
 pub mod reconcile;
 pub mod reconcile_log;
@@ -62,6 +63,9 @@ pub use check_budget::{CheckBudget, budget_spent, checked_now, start_budget, wit
 // `downtify-download` directly.
 pub use discovery_rotation::{DiscoveryRotation, Navidrome, SongFacts, decide};
 pub use downtify_download::QueuePause;
+pub use inventory::{
+    ReleaseTracks, TracklistFuture, credited_release, source_tracks, take_inventory,
+};
 pub use monitor_loop::{EngineFuture, WatchEngine, monitor_loop};
 pub use reconcile::{ReconcileRoots, forgotten_rows, reconcile_downloaded_tracks, reconcile_loop};
 pub use reconcile_log::{ReconcileLog, ReconcileStatus};
