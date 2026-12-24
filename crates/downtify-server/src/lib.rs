@@ -12,6 +12,7 @@ pub mod activity_service;
 pub mod auth;
 pub mod clock;
 pub mod config;
+pub mod downloader;
 pub mod error;
 pub mod etag;
 pub mod identity;
@@ -37,7 +38,11 @@ pub mod ws;
 pub use config::ServerConfig;
 pub use state::AppState;
 
+use std::time::Duration;
+
 use axum::Router;
+use downtify_download::Staging;
+use downtify_download::disk_guard::{CHECK_SECONDS, Decision, human};
 use tower_http::compression::CompressionLayer;
 use tower_http::compression::predicate::SizeAbove;
 use tower_http::cors::{Any, CorsLayer};
@@ -74,7 +79,28 @@ pub async fn serve(cli_port: Option<u16>, cli_host: Option<String>) -> anyhow::R
     if let Err(err) = state.catalogue.ensure_schema().await {
         tracing::warn!(error = %err, "could not create the artist catalogue schema");
     }
+
+    // Bring the download queue back up before serving: clear what unfinished
+    // downloads left behind, move finished staging songs into the library, then
+    // re-queue what a restart interrupted (`FAIL-102`, `FAIL-113`).
+    recover_staging(&state);
+    match state.queue.restore().await {
+        Ok(report) if report.restored > 0 || report.paused => {
+            tracing::info!(
+                restored = report.restored,
+                paused = report.paused,
+                "restored the download queue"
+            );
+        }
+        Ok(_) => {}
+        Err(err) => tracing::warn!(error = %err, "could not restore the download queue"),
+    }
+    if let Err(err) = state.queue.prune_log_default().await {
+        tracing::warn!(error = %err, "could not prune the download log");
+    }
+
     let backend = state.db.backend().as_str();
+    spawn_disk_watch(state.clone());
     let app = build_router(state);
 
     let listener = tokio::net::TcpListener::bind(config.bind_addr()).await?;
@@ -123,6 +149,78 @@ async fn run_startup_migrations(db: &downtify_db::Db) {
     }
 }
 
+/// At start-up: clear what unfinished downloads left in `in-progress/` and move
+/// what `completed/` holds into the library, so no half-done or untagged file
+/// survives a restart (`FAIL-113`). A failure is reported, never fatal.
+fn recover_staging(state: &AppState) {
+    let staging = Staging::new(state.paths.ytdlp_dir.clone());
+    if let Err(err) = staging.ensure() {
+        tracing::warn!(error = %err, "could not create the download staging folders");
+        return;
+    }
+    match staging.recover(&state.paths.download_dir) {
+        Ok((0, 0)) => {}
+        Ok((removed, moved)) => {
+            tracing::info!(removed, moved, "recovered the download staging folders");
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "could not recover the download staging folders");
+        }
+    }
+}
+
+/// Watch the disks the download folder and the data folder sit on every
+/// [`CHECK_SECONDS`] and pause the queue before the disk is full, resuming it
+/// once there is room again (`FAIL-104`, `OPS-06`). The guard only ever decides;
+/// the queue is paused or resumed here, and a pause or resume is announced.
+fn spawn_disk_watch(state: AppState) {
+    tokio::spawn(async move {
+        // The first tick fires at once, which is the reading at startup.
+        let mut ticker = tokio::time::interval(Duration::from_secs(CHECK_SECONDS));
+        loop {
+            ticker.tick().await;
+            let (decision, worst) = state.disk.check(state.queue.paused());
+            let free = worst
+                .as_ref()
+                .map(|low| human(low.free))
+                .unwrap_or_else(|| "?".to_string());
+            let folder = worst
+                .as_ref()
+                .map(|low| low.path.clone())
+                .unwrap_or_else(|| "?".to_string());
+            match decision {
+                Decision::Nothing => {}
+                Decision::Pause | Decision::Repause => {
+                    if let Err(err) = state.queue.pause().await {
+                        tracing::warn!(error = %err, "could not pause the download queue");
+                    }
+                    if decision == Decision::Pause {
+                        tracing::warn!("only {free} free in {folder}; download queue paused");
+                    }
+                    announce_queue_state(&state);
+                }
+                Decision::Resume => {
+                    if let Err(err) = state.queue.resume().await {
+                        tracing::warn!(error = %err, "could not resume the download queue");
+                    }
+                    tracing::info!("{free} free in {folder}; download queue resumed");
+                    announce_queue_state(&state);
+                }
+                Decision::Warn => {
+                    tracing::warn!("only {free} free in {folder}; the queue stays paused");
+                }
+            }
+        }
+    });
+}
+
+/// Tell every open page the queue's state (`_broadcast_queue_state`).
+fn announce_queue_state(state: &AppState) {
+    state
+        .hub
+        .send_all(&ws::queue_state_frame(&state.queue.status()));
+}
+
 /// Build the fully layered application router.
 ///
 /// Layer order (outermost first) matches `api-contracts.md` §"middleware
@@ -160,6 +258,14 @@ pub fn build_router(state: AppState) -> Router {
         // library-only mode is on; its reads stay open (`library_only`).
         .merge(
             routes::monitor::router().route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                library_only::guard,
+            )),
+        )
+        // `/api/download/…` is a library-only remote set too: a `POST` answers
+        // `409` while that mode is on (its reads stay open).
+        .merge(
+            routes::downloads::router().route_layer(axum::middleware::from_fn_with_state(
                 state.clone(),
                 library_only::guard,
             )),

@@ -9,8 +9,13 @@ use downtify_core::env::Paths;
 use downtify_core::settings::Settings;
 use downtify_db::Db;
 use downtify_db::store::Stores;
+use downtify_download::driver::YtDlpDriver;
+use downtify_download::queue::QueueOptions;
+use downtify_download::{DiskWatch, DownloadQueue, ProgressBus, QueuePause, SlotPool, Staging};
 use downtify_monitor::{ArtistCatalogue, MonitorStore, ReconcileLog};
+use downtify_sources::http::HttpClient;
 
+use crate::downloader::DownloadRunner;
 use crate::identity::ServerIdentity;
 use crate::media::archive::ArchiveStore;
 use crate::net;
@@ -21,7 +26,7 @@ use crate::signing::UrlSigner;
 use crate::stream::StreamCache;
 use crate::sync::SyncGroups;
 use crate::transcode::Transcoder;
-use crate::ws::Hub;
+use crate::ws::{Hub, JobProgressSink};
 
 /// The state every route and middleware reads.
 #[derive(Clone)]
@@ -59,6 +64,15 @@ pub struct AppState {
     pub transcoder: Option<Arc<Transcoder>>,
     /// Every store over the persistence handle.
     pub stores: Stores,
+    /// The download queue and its bounded-concurrency worker (`CAP-03`).
+    pub queue: Arc<DownloadQueue>,
+    /// The queue's pause switch, for a route or a background loop to read.
+    pub queue_pause: Arc<QueuePause>,
+    /// Where a job's progress reports are pushed (`RULE-12`).
+    pub progress: Arc<ProgressBus>,
+    /// Watches the free space and pauses the queue before the disk is full
+    /// (`FAIL-104`, `OPS-06`).
+    pub disk: Arc<DiskWatch>,
     /// The playlist monitor's watches and download records (`RG-STEP-08`).
     pub monitor: Arc<MonitorStore>,
     /// What each artist watch has released, from its last check.
@@ -97,6 +111,49 @@ impl AppState {
             Arc::clone(&sync_groups),
             hub.clone(),
         ));
+
+        // The download pipeline: the switch, the slot pool, the progress fan-out
+        // (over the live channel), the runner and the database-backed queue.
+        let stores = Stores::new(db.clone());
+        let settings = Arc::new(Settings::load(&data_dir));
+        let pause = Arc::new(QueuePause::new());
+        let pool = Arc::new(SlotPool::new(Arc::clone(&settings), Arc::clone(&pause)));
+        let progress = Arc::new(ProgressBus::with_sink(Arc::new(JobProgressSink::new(
+            hub.clone(),
+        ))));
+        let runner = Arc::new(DownloadRunner::new(
+            Arc::new(HttpClient::new()),
+            Arc::new(YtDlpDriver::new()),
+            Arc::clone(&settings),
+            paths.clone(),
+        ));
+        let queue = Arc::new(DownloadQueue::new(
+            stores.queue.clone(),
+            stores.downloads.clone(),
+            Arc::clone(&pause),
+            pool,
+            Arc::clone(&progress),
+            QueueOptions {
+                library_root: Some(paths.download_dir.clone()),
+                staging: Staging::new(paths.ytdlp_dir.clone()),
+                after_resume: 0.0,
+            },
+            runner,
+        ));
+        // A drain means the last download of a paused queue just ended, so
+        // everyone learns the new state (`queue_pause.on_drained`).
+        {
+            let hub = hub.clone();
+            let queue = Arc::clone(&queue);
+            pause.set_on_drained(Some(Arc::new(move || {
+                hub.send_all(&crate::ws::queue_state_frame(&queue.status()));
+            })));
+        }
+        let disk = Arc::new(DiskWatch::new(
+            vec![paths.download_dir.clone(), paths.database_dir.clone()],
+            Arc::clone(&settings),
+        ));
+
         AppState {
             version: config::app::VERSION,
             listen_host: config::server::DEFAULT_HOST.to_string(),
@@ -112,7 +169,11 @@ impl AppState {
             archive: Arc::new(Mutex::new(ArchiveStore::new())),
             stream_cache: Some(Arc::new(crate::stream::stream_cache_from_env(&data_dir))),
             transcoder: Some(Arc::new(crate::transcode::transcoder_from_env(&data_dir))),
-            stores: Stores::new(db.clone()),
+            stores,
+            queue,
+            queue_pause: pause,
+            progress,
+            disk,
             monitor: Arc::new(MonitorStore::new(db.clone())),
             catalogue: Arc::new(ArtistCatalogue::new(db.clone())),
             reconcile_log: Arc::new(ReconcileLog::new()),
@@ -122,7 +183,7 @@ impl AppState {
             pairing: Arc::new(PairingStore::new()),
             trusted_proxies: net::trusted_proxies_from_env(),
             identity: Arc::new(ServerIdentity::new(&data_dir)),
-            settings: Arc::new(Settings::load(&data_dir)),
+            settings,
             login_limiter: Arc::new(RateLimiter::new(10, Duration::from_secs(300))),
             pair_limiter: Arc::new(RateLimiter::new(10, Duration::from_secs(300))),
         }

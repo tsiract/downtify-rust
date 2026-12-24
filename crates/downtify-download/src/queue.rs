@@ -332,8 +332,25 @@ impl DownloadQueue {
         }
     }
 
-    /// The body of one job: hold a slot, wait out the switches, run, record.
+    /// The body of one spawned job: run it, then drop it from the running set.
     async fn work(&self, job: DownloadJob, maintenance: bool) {
+        let song_id = job.song_id.clone();
+        self.execute(&job, maintenance).await;
+        self.jobs.lock().expect("jobs lock").remove(&song_id);
+    }
+
+    /// Run one job in the caller's task and answer its outcome — the awaiting
+    /// path `POST /api/download/url` needs, which returns the stored filename.
+    /// The job is saved first, so the queue view sees it while it runs.
+    pub async fn run_now(&self, job: DownloadJob, maintenance: bool) -> Result<JobOutcome> {
+        self.store.add(std::slice::from_ref(&job)).await?;
+        Ok(self.execute(&job, maintenance).await)
+    }
+
+    /// Hold a slot, wait out the switches, run the runner and record how it
+    /// ended. Shared by the spawned path ([`Self::work`]) and the awaiting one
+    /// ([`Self::run_now`]).
+    async fn execute(&self, job: &DownloadJob, maintenance: bool) -> JobOutcome {
         let song_id = job.song_id.clone();
         let users = job.user_ids.clone();
         if self.pause.blocked() {
@@ -348,7 +365,7 @@ impl DownloadQueue {
         let progress = self.progress.clone();
         let outcome = self
             .pause
-            .running(maintenance, self.runner.run(&job, &self.options, &progress))
+            .running(maintenance, self.runner.run(job, &self.options, &progress))
             .await;
 
         match outcome {
@@ -371,6 +388,11 @@ impl DownloadQueue {
                     &provider,
                     STATUS_DONE,
                 );
+                JobOutcome::Completed {
+                    filename,
+                    provider,
+                    bytes,
+                }
             }
             Ok(JobOutcome::Skipped {
                 filename,
@@ -391,15 +413,22 @@ impl DownloadQueue {
                     &provider,
                     STATUS_DONE,
                 );
+                JobOutcome::Skipped {
+                    filename,
+                    provider,
+                    bytes,
+                }
             }
             Ok(JobOutcome::Failed { message }) => {
-                self.record_failure(&job, &message).await;
+                self.record_failure(job, &message).await;
+                JobOutcome::Failed { message }
             }
             Err(err) => {
-                self.record_failure(&job, &err.to_string()).await;
+                let message = err.to_string();
+                self.record_failure(job, &message).await;
+                JobOutcome::Failed { message }
             }
         }
-        self.jobs.lock().expect("jobs lock").remove(&song_id);
     }
 
     /// Record a failed job (`FAIL-101`) and tell its waiters.

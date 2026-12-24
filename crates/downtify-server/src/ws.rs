@@ -9,6 +9,8 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use downtify_download::pause::QueueStatus;
+use downtify_download::progress::{ProgressEvent, ProgressSink};
 use serde::Serialize;
 use tokio::sync::mpsc;
 
@@ -111,6 +113,38 @@ impl Hub {
         map.retain(|_, client| client.user_id != user_id || client.tx.send(text.clone()).is_ok());
     }
 
+    /// Write one already-shaped message to every connection (`connections.
+    /// broadcast`). The frame is the flat `{"type": ...}` shape the SPA reads;
+    /// sends to closed channels are dropped.
+    pub fn send_all(&self, value: &serde_json::Value) {
+        let text = match serde_json::to_string(value) {
+            Ok(text) => text,
+            Err(_) => return,
+        };
+        let mut map = self.inner.lock().expect("hub lock");
+        map.retain(|_, client| client.tx.send(text.clone()).is_ok());
+    }
+
+    /// A download-job event: the job's waiters and the admins, nobody else
+    /// (`connections.broadcast_job`) — the titles would otherwise tell every
+    /// connected client what someone else is downloading. With no waiter
+    /// recorded, everyone.
+    pub fn broadcast_job(&self, user_ids: &[i64], value: &serde_json::Value) {
+        let text = match serde_json::to_string(value) {
+            Ok(text) => text,
+            Err(_) => return,
+        };
+        let mut map = self.inner.lock().expect("hub lock");
+        if user_ids.is_empty() {
+            map.retain(|_, client| client.tx.send(text.clone()).is_ok());
+            return;
+        }
+        map.retain(|_, client| {
+            let targeted = client.is_admin || user_ids.contains(&client.user_id);
+            !targeted || client.tx.send(text.clone()).is_ok()
+        });
+    }
+
     /// The paired device a connection acts as (`''` for a browser).
     pub fn device_of(&self, client_id: &str) -> String {
         self.inner
@@ -159,5 +193,47 @@ impl Hub {
     pub fn close_user(&self, user_id: i64) {
         let mut map = self.inner.lock().expect("hub lock");
         map.retain(|_, client| client.user_id != user_id);
+    }
+}
+
+/// The `queue_state` frame a pause, a resume or a drained pause broadcasts
+/// (`_broadcast_queue_state`): the switch's status, flat, with its `type`.
+pub fn queue_state_frame(status: &QueueStatus) -> serde_json::Value {
+    serde_json::json!({
+        "type": "queue_state",
+        "paused": status.paused,
+        "focus": status.focus,
+        "state": status.state.as_str(),
+        "active": status.active,
+        "memory": status.memory.as_str(),
+    })
+}
+
+/// The download-progress sink the queue reports through: it turns each
+/// [`ProgressEvent`] into the flat `{song, status, progress, message, provider}`
+/// frame the SPA reads (`services/downloads.py`'s progress callback) and hands
+/// it to the job's waiters and the admins.
+#[derive(Clone)]
+pub struct JobProgressSink {
+    hub: Hub,
+}
+
+impl JobProgressSink {
+    /// A sink writing to `hub`.
+    pub fn new(hub: Hub) -> Self {
+        JobProgressSink { hub }
+    }
+}
+
+impl ProgressSink for JobProgressSink {
+    fn publish(&self, event: ProgressEvent) {
+        let frame = serde_json::json!({
+            "song": event.song,
+            "progress": event.progress,
+            "message": event.message,
+            "provider": event.provider,
+            "status": event.status,
+        });
+        self.hub.broadcast_job(&event.user_ids, &frame);
     }
 }

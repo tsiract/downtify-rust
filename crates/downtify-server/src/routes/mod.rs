@@ -8,6 +8,7 @@
 
 pub mod accounts;
 pub mod auth;
+pub mod downloads;
 pub mod files;
 pub mod monitor;
 pub mod stream;
