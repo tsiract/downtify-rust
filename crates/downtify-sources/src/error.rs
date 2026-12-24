@@ -43,6 +43,15 @@ pub enum SourceError {
     )]
     PlaylistNotPublic { playlist_id: String },
 
+    /// The provider answered "there is no such thing" (a `404`): the caller
+    /// decides whether that is fatal or just "nothing matched".
+    #[error("{provider} has no {kind} {id}")]
+    NotFound {
+        provider: &'static str,
+        kind: &'static str,
+        id: String,
+    },
+
     /// A provider refused the request in a way the caller must surface as-is.
     #[error("{0}")]
     Message(String),
@@ -62,6 +71,15 @@ impl SourceError {
         Self::Http {
             url: url.into(),
             source,
+        }
+    }
+
+    /// Build a [`SourceError::NotFound`] for a provider's missing entity.
+    pub fn not_found(provider: &'static str, kind: &'static str, id: impl Into<String>) -> Self {
+        Self::NotFound {
+            provider,
+            kind,
+            id: id.into(),
         }
     }
 }

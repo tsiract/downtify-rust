@@ -20,4 +20,4 @@ percent-encoding.workspace = true
 tokio = { workspace = true, features = ["time", "process"] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
