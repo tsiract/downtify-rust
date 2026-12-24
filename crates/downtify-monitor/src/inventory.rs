@@ -14,12 +14,6 @@
 //!
 //! The reading itself is a [`ReleaseTracks`], so the pass stays testable with a
 //! fake; the live one is [`source_tracks`].
-//!
-//! **Deferred.** [`SourceTracks`]' `mb:` branch needs
-//! `musicbrainz.release_group_tracks`, which the sources crate does not carry
-//! yet. No sweep writes an `mb:` release either (the MusicBrainz discography is
-//! unported), so such a release is reported as a failed read and retried at the
-//! next check.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -33,6 +27,7 @@ use downtify_core::naming::file_name_key;
 use downtify_db::Result as DbResult;
 use downtify_sources::deezer;
 use downtify_sources::http::HttpClient;
+use downtify_sources::musicbrainz;
 use downtify_sources::song::Song;
 use downtify_sources::ytmusic;
 use downtify_sources::ytmusic_search::InnerTubeSearch;
@@ -238,8 +233,8 @@ pub fn source_tracks() -> &'static SourceTracks {
 }
 
 /// Reads a release's tracklist from the catalogue that listed it
-/// (`_release_tracks`). Deezer's album credits and YouTube Music's browse are
-/// covered; the MusicBrainz branch is deferred.
+/// (`_release_tracks`). Deezer's album credits, YouTube Music's browse and a
+/// MusicBrainz release group's best official edition are all covered.
 pub struct SourceTracks {
     http: HttpClient,
 }
@@ -267,9 +262,16 @@ impl ReleaseTracks for SourceTracks {
         artist: &'a str,
     ) -> TracklistFuture<'a> {
         Box::pin(async move {
-            if album_id.starts_with(MUSICBRAINZ_RELEASE) {
-                // Deferred: the sources crate has no `release_group_tracks`.
-                return Err("a MusicBrainz release group is not read yet".to_string());
+            if let Some(id) = album_id.strip_prefix(MUSICBRAINZ_RELEASE) {
+                // A MusicBrainz release group: its best official edition.
+                let web = musicbrainz::HttpWeb::with_client(self.http.clone());
+                let (_edition, songs) = musicbrainz::release_group_tracks(&web, id)
+                    .await
+                    .map_err(|err| err.to_string())?;
+                if songs.is_empty() {
+                    return Ok(None);
+                }
+                return Ok(Some(songs));
             }
             if !album_id.starts_with(DEEZER_RELEASE) {
                 // A YouTube Music release: read its browse tracklist.
