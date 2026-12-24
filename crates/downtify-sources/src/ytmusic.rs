@@ -25,6 +25,7 @@ use crate::matching::{
     STRONG_MATCH_MAX_DURATION_DIFF, artists_overlap, duration_diff, pick_best, text_or_empty,
     titles_match,
 };
+use crate::song::Song;
 
 /// A standard-YouTube match is capped at this many seconds off the source.
 const YOUTUBE_MAX_DURATION_DIFF: i64 = 30;
@@ -409,6 +410,75 @@ where
     None
 }
 
+/// Resolve a YouTube Music album/browse id into Spotify-shaped song rows
+/// (`providers.album_tracks_from_browse_id`).
+///
+/// The album's tracklist is one browse response ([`YtMusicSearch::album_tracks`]);
+/// each row becomes a [`Song`] the batch download and the M3U writer accept:
+/// the video id is the `song_id`, the row's own title, artists, length and
+/// cover are copied, its album name becomes `album_name`, and the row's place
+/// in the listing numbers the album (`track_number` / `album_track_total`).
+///
+/// Deferred with the album's own metadata capability: the flattened rows do not
+/// carry the release year, the release type or the album's own credited artist,
+/// so those fields (`year`, `release_date`, `release_type` and the album-artist
+/// / hidden-song handling) stay empty until a browse that returns the album
+/// header is ported. A row without a video id — an album header, an artist
+/// entry — is skipped, like the Python `_row_video_id` guard.
+pub async fn album_tracks_from_browse_id<S>(ytm: &S, browse_id: &str) -> Vec<Song>
+where
+    S: YtMusicSearch + Sync,
+{
+    let tracks = ytm.album_tracks(browse_id).await.unwrap_or_default();
+    let total = tracks.len() as i64;
+    let mut songs = Vec::new();
+    for (index, track) in tracks.iter().enumerate() {
+        let Some(video_id) = row_video_id(track) else {
+            continue;
+        };
+        songs.push(album_track_song(track, &video_id, index as i64 + 1, total));
+    }
+    songs
+}
+
+/// One album-track browse row as a [`Song`] (`_album_track_song`), given its
+/// video id and 1-based place in the album.
+fn album_track_song(track: &Value, video_id: &str, position: i64, total: i64) -> Song {
+    let artists: Vec<String> = track
+        .get("artists")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .map(|item| match item.get("name") {
+                    Some(name) => text_or_empty(Some(name)),
+                    None => text_or_empty(Some(item)),
+                })
+                .filter(|name| !name.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let album_name = track
+        .get("album")
+        .and_then(|album| album.get("name"))
+        .map(|name| text_or_empty(Some(name)))
+        .unwrap_or_default();
+    Song {
+        song_id: video_id.to_string(),
+        name: text_or_empty(track.get("title")),
+        artist: artists.join(", "),
+        artists,
+        album_name,
+        cover_url: text_or_empty(track.get("cover_url")),
+        duration: int_field(track.get("duration_seconds")),
+        url: format!("https://music.youtube.com/watch?v={video_id}"),
+        source: "youtube".to_string(),
+        track_number: Some(position),
+        album_track_total: Some(total),
+        ..Song::default()
+    }
+}
+
 fn row_artist_names(row: &Value) -> Vec<String> {
     row.get("artists")
         .and_then(Value::as_array)
@@ -605,6 +675,7 @@ mod tests {
         songs: Mutex<Vec<(String, Vec<Value>)>>,
         videos: Mutex<Vec<(String, Vec<Value>)>>,
         albums: Mutex<Vec<(String, Vec<Value>)>>,
+        album_rows: Mutex<Vec<(String, Vec<Value>)>>,
     }
 
     impl YtMusicSearch for FakeYtm {
@@ -628,8 +699,13 @@ mod tests {
                 .unwrap_or_default())
         }
 
-        async fn album_tracks(&self, _browse_id: &str) -> Result<Vec<Value>> {
-            Ok(Vec::new())
+        async fn album_tracks(&self, browse_id: &str) -> Result<Vec<Value>> {
+            let guard = self.album_rows.lock().unwrap();
+            Ok(guard
+                .iter()
+                .find(|(key, _)| key == browse_id)
+                .map(|(_, rows)| rows.clone())
+                .unwrap_or_default())
         }
     }
 
@@ -657,6 +733,67 @@ mod tests {
             "resultType": "song",
             "album": {"name": "Parachutes"},
         })
+    }
+
+    fn album_row(video_id: &str, title: &str, artist: &str, seconds: i64) -> Value {
+        json!({
+            "videoId": video_id,
+            "title": title,
+            "artists": [{"name": artist}],
+            "duration_seconds": seconds,
+            "album": {"name": "Parachutes"},
+            "cover_url": "https://cover/x.jpg",
+        })
+    }
+
+    #[tokio::test]
+    async fn album_rows_become_numbered_songs() {
+        let ytm = FakeYtm::default();
+        ytm.album_rows.lock().unwrap().push((
+            "MPREb_1".into(),
+            vec![
+                album_row("v1", "Don't Panic", "Coldplay", 169),
+                album_row("v2", "Shiver", "Coldplay", 300),
+            ],
+        ));
+        let songs = album_tracks_from_browse_id(&ytm, "MPREb_1").await;
+        assert_eq!(songs.len(), 2);
+        assert_eq!(songs[0].song_id, "v1");
+        assert_eq!(songs[0].name, "Don't Panic");
+        assert_eq!(songs[0].artist, "Coldplay");
+        assert_eq!(songs[0].album_name, "Parachutes");
+        assert_eq!(songs[0].cover_url, "https://cover/x.jpg");
+        assert_eq!(songs[0].duration, 169);
+        assert_eq!(songs[0].source, "youtube");
+        assert_eq!(songs[0].url, "https://music.youtube.com/watch?v=v1");
+        assert_eq!(songs[0].track_number, Some(1));
+        assert_eq!(songs[1].track_number, Some(2));
+        assert_eq!(songs[1].album_track_total, Some(2));
+    }
+
+    #[tokio::test]
+    async fn an_album_row_without_a_video_id_is_skipped() {
+        let ytm = FakeYtm::default();
+        ytm.album_rows.lock().unwrap().push((
+            "MPREb_1".into(),
+            vec![
+                json!({"title": "Parachutes"}), // an album header, not a track
+                album_row("v1", "Don't Panic", "Coldplay", 169),
+            ],
+        ));
+        let songs = album_tracks_from_browse_id(&ytm, "MPREb_1").await;
+        assert_eq!(songs.len(), 1);
+        assert_eq!(songs[0].song_id, "v1");
+    }
+
+    #[tokio::test]
+    async fn an_unknown_album_yields_no_songs() {
+        let ytm = FakeYtm::default();
+        assert!(
+            album_tracks_from_browse_id(&ytm, "MPREb_none")
+                .await
+                .is_empty()
+        );
     }
 
     #[tokio::test]

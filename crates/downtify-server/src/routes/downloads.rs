@@ -18,8 +18,17 @@
 //!   be the answer, and `NoAudioMatchError`/`TrackTooLongError` become `404`/`400`
 //!   while anything else is a `500`.
 //!
-//! The route is a library-only remote route, mounted behind `library_only`, so
-//! it answers `409` while the app is serving a read-only library.
+//! It also carries the batch family (`API-05-02/03/04`): `POST
+//! /api/download/batch` (a list of songs, optionally a named playlist saved as
+//! one album), `POST /api/download/csv` (a library-export file imported row by
+//! row) and `POST /api/download/album` (a YouTube Music album/browse URL, waited
+//! for or queued at once). They register a queue row per song, announce
+//! `queue_reload` once and hand the jobs to the queue. The M3U rewrite, the
+//! resumable playlist-batch store and the `skip_if_in_library` library match are
+//! deferred with their own capabilities (noted where they would sit).
+//!
+//! The router is a library-only remote set, mounted behind `library_only`, so a
+//! `POST` answers `409` while the app is serving a read-only library.
 //!
 //! Deferred, each its own capability, and documented here so nothing is silently
 //! missing: the `skip_if_in_library` early return and the `{status:
@@ -36,29 +45,39 @@ use axum::Router;
 use axum::extract::{Extension, Query, Request, State};
 use axum::routing::post;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
+use downtify_core::naming::VARIOUS_ARTISTS;
 use downtify_db::DownloadJob;
-use downtify_download::progress::STATUS_QUEUED;
+use downtify_db::crypto::{hex, random_bytes};
+use downtify_download::progress::{STATUS_DOWNLOADING, STATUS_QUEUED};
 use downtify_download::queue::JobOutcome;
+use downtify_library::csv_import::parse_library_csv;
 use downtify_sources::deezer;
 use downtify_sources::http::HttpClient;
 use downtify_sources::song::Song;
 use downtify_sources::soundcloud::parse_soundcloud_url;
 use downtify_sources::spotify::{self, SpotifyClient};
 use downtify_sources::urls::{YouTubeRef, parse_youtube_url};
+use downtify_sources::ytmusic::album_tracks_from_browse_id;
+use downtify_sources::ytmusic_search::InnerTubeSearch;
 
 use crate::activity_service;
 use crate::auth::{self, Principal};
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
+use crate::ws::queue_reload_frame;
 
 /// Sources whose rows are already resolved and have no URL this app can fetch.
 const CLIENT_RESOLVED_SOURCES: [&str; 2] = ["text_search", "deezer"];
 
 /// The download routes.
 pub fn router() -> Router<AppState> {
-    Router::new().route("/api/download/url", post(download_url))
+    Router::new()
+        .route("/api/download/url", post(download_url))
+        .route("/api/download/batch", post(download_batch))
+        .route("/api/download/csv", post(download_csv))
+        .route("/api/download/album", post(download_album))
 }
 
 /// A store or provider failure the API reports as `500`.
@@ -122,11 +141,332 @@ async fn download_url(
     }
 }
 
+/// `POST /api/download/batch` — queue a list of songs as one batch
+/// (`API-05-02`, `submit_playlist_batch`).
+///
+/// Body `{songs, playlist_url?, playlist_name?, cover_url?, as_album?}`:
+/// `songs` must be a non-empty list. With `as_album` and a `playlist_name` the
+/// tracks are filed as one various-artists album (`as_playlist_album`). Each
+/// song records what queued it (`playlist`, or `album`), gets its queue row,
+/// and the whole batch is announced with a single `queue_reload` before the
+/// jobs are handed to the queue. Answers `{job_ids, count}`. `skip_if_in_library`
+/// is deferred (see the module doc).
+async fn download_batch(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    request: Request,
+) -> ApiResult<Json<Value>> {
+    let headers = request.headers().clone();
+    let ip = auth::request_ip(&state, &request);
+    let body = read_json_strict(request).await?;
+
+    let wanted = body
+        .get("songs")
+        .and_then(Value::as_array)
+        .filter(|songs| !songs.is_empty())
+        .ok_or_else(|| ApiError::BadRequest("songs must be a non-empty list".to_string()))?;
+    let mut songs = wanted.clone();
+
+    let playlist_url = text_hint(body.get("playlist_url")).unwrap_or_default();
+    let playlist_name = text_hint(body.get("playlist_name")).unwrap_or_default();
+    let cover_url = text_hint(body.get("cover_url")).unwrap_or_default();
+    let as_album = body.get("as_album") == Some(&Value::Bool(true));
+    if as_album {
+        apply_playlist_album(&mut songs, &playlist_name, &cover_url);
+    }
+
+    let first_song = songs.first().cloned().unwrap_or(Value::Null);
+    let summary = if playlist_name.is_empty() {
+        text_hint(first_song.get("album_name"))
+            .or_else(|| song_label(&first_song))
+            .unwrap_or_default()
+    } else {
+        playlist_name.clone()
+    };
+    activity_service::log_activity(
+        &state.stores,
+        &headers,
+        Some(&principal),
+        &ip,
+        "download",
+        &summary,
+        Some(json!({ "songs": songs.len(), "url": truncate(&playlist_url, 500) })),
+    )
+    .await;
+
+    let kind = if as_album { "album" } else { "playlist" };
+    let (job_ids, jobs) = queue_batch(
+        &state,
+        &mut songs,
+        kind,
+        &playlist_name,
+        &playlist_url,
+        principal.user_id,
+    );
+    state.hub.send_all(&queue_reload_frame());
+    state.queue.submit(jobs, false).await.map_err(internal)?;
+    Ok(Json(json!({ "job_ids": job_ids, "count": job_ids.len() })))
+}
+
+/// `POST /api/download/csv` — import a library-export CSV (`API-05-03`).
+///
+/// Body `{csv, playlist_name?, generate_m3u?}`: `csv` must be the file's raw
+/// text. Its rows are resolved the way a free-text search would be, one job
+/// each. The parser restarts its `csv:N` ids at zero per file, so every id is
+/// re-scoped with a token unique to this import (two imports would otherwise
+/// share the queue's `csv:0` keys). Answers `{job_ids, count, playlist_name}`.
+async fn download_csv(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    request: Request,
+) -> ApiResult<Json<Value>> {
+    let body = read_json_strict(request).await?;
+    let Some(payload) = body.as_object() else {
+        return Err(ApiError::BadRequest("Invalid payload".to_string()));
+    };
+    let csv = payload
+        .get("csv")
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty())
+        .ok_or_else(|| ApiError::BadRequest("csv must be a non-empty string".to_string()))?;
+
+    let mut songs = parse_library_csv(csv).map_err(|err| ApiError::BadRequest(err.to_string()))?;
+    let playlist_name =
+        text_hint(payload.get("playlist_name")).unwrap_or_else(|| "Imported Library".to_string());
+    scope_csv_song_ids(&mut songs);
+
+    let (job_ids, jobs) = queue_batch(
+        &state,
+        &mut songs,
+        "csv",
+        &playlist_name,
+        "",
+        principal.user_id,
+    );
+    state.hub.send_all(&queue_reload_frame());
+    state.queue.submit(jobs, false).await.map_err(internal)?;
+    Ok(Json(json!({
+        "job_ids": job_ids,
+        "count": job_ids.len(),
+        "playlist_name": playlist_name,
+    })))
+}
+
+/// `POST /api/download/album?url=…&wait=…` — download a YouTube Music album
+/// (`API-05-04`).
+///
+/// The album's full tracklist is resolved once (`album_tracks_from_browse_id`)
+/// so every track is tagged from the same consistent metadata, instead of being
+/// re-matched video by video. With `wait=false` one job per track is queued and
+/// the answer is `{album, album_artist, track_count, job_ids}`; otherwise each
+/// track runs to completion and the answer is `{song_id: filename}` for the
+/// tracks that downloaded (failures are omitted, not raised).
+/// `skip_if_in_library` is deferred (see the module doc).
+async fn download_album(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Query(params): Query<AlbumQuery>,
+    request: Request,
+) -> ApiResult<Json<Value>> {
+    let headers = request.headers().clone();
+    let ip = auth::request_ip(&state, &request);
+    let url = params.url.trim().to_string();
+
+    let Some(YouTubeRef::Album(browse_id)) = parse_youtube_url(&url) else {
+        return Err(ApiError::BadRequest(
+            "Only YouTube Music album/browse URLs are supported here".to_string(),
+        ));
+    };
+    let songs = album_tracks_from_browse_id(&InnerTubeSearch::new(), &browse_id).await;
+    if songs.is_empty() {
+        return Err(ApiError::NotFound(
+            "Album not found or has no tracks".to_string(),
+        ));
+    }
+    let total = songs.len();
+    let mut rows: Vec<Value> = songs
+        .iter()
+        .map(|song| serde_json::to_value(song).unwrap_or(Value::Null))
+        .collect();
+    for row in rows.iter_mut() {
+        let album_name = text_hint(row.get("album_name")).unwrap_or_default();
+        mark_queued_by(row, "album", &album_name, &url);
+    }
+
+    let first = rows.first().cloned().unwrap_or(Value::Null);
+    let summary = text_hint(first.get("album_name")).unwrap_or_else(|| truncate(&url, 200));
+    activity_service::log_activity(
+        &state.stores,
+        &headers,
+        Some(&principal),
+        &ip,
+        "download",
+        &summary,
+        Some(json!({ "songs": total, "url": truncate(&url, 500) })),
+    )
+    .await;
+
+    if params.wait {
+        return Ok(Json(
+            download_album_now(&state, rows, principal.user_id).await,
+        ));
+    }
+
+    let (job_ids, jobs) = queue_batch(&state, &mut rows, "album", "", "", principal.user_id);
+    state.hub.send_all(&queue_reload_frame());
+    state.queue.submit(jobs, false).await.map_err(internal)?;
+    let album = text_hint(first.get("album_name")).unwrap_or_default();
+    let album_artist = text_hint(first.get("album_artist"))
+        .or_else(|| text_hint(first.get("artist")))
+        .unwrap_or_default();
+    Ok(Json(json!({
+        "album": album,
+        "album_artist": album_artist,
+        "track_count": total,
+        "job_ids": job_ids,
+    })))
+}
+
+/// Run every album track to completion and answer `{song_id: filename}` for the
+/// successes (`download_album_endpoint`'s `wait` path).
+async fn download_album_now(state: &AppState, songs: Vec<Value>, user_id: i64) -> Value {
+    let mut set = tokio::task::JoinSet::new();
+    for song in songs {
+        let state = state.clone();
+        set.spawn(async move {
+            let Some(song_id) = text_hint(song.get("song_id")) else {
+                return (String::new(), None);
+            };
+            state.downloads.register(&song, STATUS_DOWNLOADING, user_id);
+            let mut job = DownloadJob::new(song_id.clone(), song);
+            if user_id != 0 {
+                job.user_ids = vec![user_id];
+            }
+            match state.queue.run_now(job, false).await {
+                Ok(JobOutcome::Completed { filename, .. })
+                | Ok(JobOutcome::Skipped { filename, .. }) => (song_id, Some(filename)),
+                Ok(JobOutcome::Failed { .. }) | Err(_) => (song_id, None),
+            }
+        });
+    }
+    let mut done = Map::new();
+    while let Some(joined) = set.join_next().await {
+        if let Ok((song_id, Some(filename))) = joined
+            && !song_id.is_empty()
+        {
+            done.insert(song_id, Value::String(filename));
+        }
+    }
+    Value::Object(done)
+}
+
+/// Stamp each song with its origin (`submit_playlist_batch`'s loop), register a
+/// queue row per song and build the jobs. `kind` is `playlist`, `album` or
+/// `csv`; for an album without a name the song's own `album_name` is used.
+fn queue_batch(
+    state: &AppState,
+    songs: &mut [Value],
+    kind: &str,
+    playlist_name: &str,
+    playlist_url: &str,
+    user_id: i64,
+) -> (Vec<String>, Vec<DownloadJob>) {
+    let mut job_ids = Vec::with_capacity(songs.len());
+    let mut jobs = Vec::with_capacity(songs.len());
+    for song in songs.iter_mut() {
+        let mut name = playlist_name.to_string();
+        if kind == "album" && name.is_empty() {
+            name = text_hint(song.get("album_name")).unwrap_or_default();
+        }
+        mark_queued_by(song, kind, &name, playlist_url);
+        let song_id = state.downloads.register(song, STATUS_QUEUED, user_id);
+        let mut job = DownloadJob::new(song_id.clone(), song.clone());
+        if user_id != 0 {
+            job.user_ids = vec![user_id];
+        }
+        job_ids.push(song_id);
+        jobs.push(job);
+    }
+    (job_ids, jobs)
+}
+
+/// Re-scope the parser's per-file `csv:N` ids to ids unique to this import
+/// (`_scope_csv_song_ids`): `csv:<12-char token>:N`.
+fn scope_csv_song_ids(songs: &mut [Value]) {
+    let token = hex(&random_bytes(6));
+    for (index, song) in songs.iter_mut().enumerate() {
+        if let Some(map) = song.as_object_mut() {
+            map.insert("song_id".to_string(), json!(format!("csv:{token}:{index}")));
+        }
+    }
+}
+
+/// File a list of songs as one various-artists album (`as_playlist_album`): the
+/// album name, the "Various Artists" owner, the compilation flag, and each
+/// track numbered in playlist order. A blank name is ignored.
+fn apply_playlist_album(songs: &mut [Value], name: &str, cover_url: &str) {
+    let album = name.trim();
+    if album.is_empty() {
+        return;
+    }
+    let order = |song: &Value, index: usize| {
+        int_hint(song.get("downtify_track_order")).unwrap_or(index as i64)
+    };
+    let mut positions: Vec<(i64, usize)> = (0..songs.len())
+        .map(|index| (order(&songs[index], index), index))
+        .collect();
+    positions.sort();
+    let total = songs.len() as i64;
+    for (offset, (_order, index)) in positions.into_iter().enumerate() {
+        let Some(map) = songs[index].as_object_mut() else {
+            continue;
+        };
+        map.insert("album_name".to_string(), Value::String(album.to_string()));
+        map.insert(
+            "album_artist".to_string(),
+            Value::String(VARIOUS_ARTISTS.to_string()),
+        );
+        map.insert("compilation".to_string(), Value::Bool(true));
+        map.insert("playlist_album".to_string(), Value::Bool(true));
+        map.insert("track_number".to_string(), json!(offset as i64 + 1));
+        map.insert("album_track_total".to_string(), json!(total));
+        if !cover_url.is_empty() {
+            map.insert(
+                "cover_url".to_string(),
+                Value::String(cover_url.to_string()),
+            );
+        }
+    }
+}
+
 /// `?url=` — the song to download. `client_id` is accepted and ignored, like the
 /// original.
 #[derive(Debug, Deserialize)]
 struct DownloadQuery {
     url: String,
+}
+
+/// `?url=…&wait=…` — the album to download. `wait` defaults to `true`; any
+/// other query parameter (`skip_if_in_library`) is accepted and ignored.
+#[derive(Debug, Deserialize)]
+struct AlbumQuery {
+    url: String,
+    #[serde(default = "default_true")]
+    wait: bool,
+}
+
+/// The `wait` default (`Query(True)`).
+fn default_true() -> bool {
+    true
+}
+
+/// The body as JSON, `400 Invalid JSON` when it does not parse (the batch family
+/// refuses a malformed body, unlike the single-download route).
+async fn read_json_strict(request: Request) -> ApiResult<Value> {
+    let bytes = axum::body::to_bytes(request.into_body(), 1 << 20)
+        .await
+        .map_err(|_| ApiError::BadRequest("Invalid JSON".to_string()))?;
+    serde_json::from_slice(&bytes).map_err(|_| ApiError::BadRequest("Invalid JSON".to_string()))
 }
 
 /// The body of a request as an object (`{}` for anything else).
@@ -433,5 +773,52 @@ mod tests {
             failure_status("yt-dlp could not be run"),
             ApiError::Internal(_)
         ));
+    }
+
+    #[test]
+    fn a_batch_is_filed_as_one_album_in_playlist_order() {
+        let mut songs = vec![
+            json!({"song_id": "c", "name": "Third", "downtify_track_order": 7}),
+            json!({"song_id": "a", "name": "First", "downtify_track_order": 0}),
+            json!({"song_id": "b", "name": "Second", "downtify_track_order": 3}),
+        ];
+        apply_playlist_album(&mut songs, "My Playlist", "https://cover/x.jpg");
+        // Ordered by downtify_track_order, not by position in the list.
+        assert_eq!(songs[1]["track_number"], 1);
+        assert_eq!(songs[2]["track_number"], 2);
+        assert_eq!(songs[0]["track_number"], 3);
+        for song in &songs {
+            assert_eq!(song["album_name"], "My Playlist");
+            assert_eq!(song["album_artist"], VARIOUS_ARTISTS);
+            assert_eq!(song["compilation"], true);
+            assert_eq!(song["playlist_album"], true);
+            assert_eq!(song["album_track_total"], 3);
+            assert_eq!(song["cover_url"], "https://cover/x.jpg");
+        }
+    }
+
+    #[test]
+    fn a_blank_playlist_album_is_ignored() {
+        let mut songs = vec![json!({"song_id": "a"})];
+        apply_playlist_album(&mut songs, "   ", "https://cover/x.jpg");
+        assert!(songs[0].get("album_artist").is_none());
+        assert!(songs[0].get("compilation").is_none());
+    }
+
+    #[test]
+    fn csv_ids_are_re_scoped_with_one_token() {
+        let mut songs = vec![
+            json!({"song_id": "csv:0", "name": "A"}),
+            json!({"song_id": "csv:1", "name": "B"}),
+        ];
+        scope_csv_song_ids(&mut songs);
+        let first = songs[0]["song_id"].as_str().unwrap();
+        let second = songs[1]["song_id"].as_str().unwrap();
+        assert!(first.ends_with(":0"));
+        assert!(second.ends_with(":1"));
+        let token = |id: &str| id.split(':').nth(1).unwrap().to_string();
+        assert_eq!(token(first), token(second), "one token per import");
+        assert_eq!(token(first).len(), 12, "a uuid4().hex[:12] shape");
+        assert_ne!(first, "csv:0", "the per-file id is replaced");
     }
 }

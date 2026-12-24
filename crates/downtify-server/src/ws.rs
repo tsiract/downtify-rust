@@ -198,6 +198,13 @@ impl Hub {
     }
 }
 
+/// The `queue_reload` frame a queued batch, an import or a queue edit
+/// broadcasts once, so a page refetches `GET /api/queue` in a single go. The
+/// rows are already in the registry; the client fetches them itself.
+pub fn queue_reload_frame() -> serde_json::Value {
+    serde_json::json!({ "type": "queue_reload" })
+}
+
 /// The `queue_state` frame a pause, a resume or a drained pause broadcasts
 /// (`_broadcast_queue_state`): the switch's status, flat, with its `type`.
 pub fn queue_state_frame(status: &QueueStatus) -> serde_json::Value {

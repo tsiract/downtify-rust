@@ -8,6 +8,7 @@
 
 pub mod cache_keys;
 pub mod catalog;
+pub mod csv_import;
 pub mod error;
 pub mod external;
 pub mod library_context;
