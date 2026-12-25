@@ -30,7 +30,7 @@ use serde_json::{Map, Value as Json, json};
 use lofty::file::AudioFile;
 
 use downtify_core::paths::locate_library_file;
-use downtify_db::JobInput;
+use downtify_db::{JobInput, UpgradeCheck, check_is_fresh};
 use downtify_tagging::cover::{ARTWORK_SOURCES, PREFERENCE_HIGHEST};
 
 use crate::catalog::Entry;
@@ -363,6 +363,46 @@ pub fn summarize(jobs: &[JobInput], recently_checked: i64, plain_lyrics_only: i6
 fn bump(totals: &mut Map<String, Json>, name: &str, amount: i64) {
     let current = totals.get(name).and_then(Json::as_i64).unwrap_or(0);
     totals.insert(name.to_string(), json!(current + amount));
+}
+
+// ── Scan helpers ──────────────────────────────────────────────────────
+/// `entries` narrowed to `files` (a scan's `files`); all of them when none
+/// are named, in library order (Python `_only_files`).
+pub fn only_files(entries: Vec<Entry>, files: &[String]) -> Vec<Entry> {
+    if files.is_empty() {
+        return entries;
+    }
+    let wanted: BTreeSet<&str> = files.iter().map(String::as_str).collect();
+    entries
+        .into_iter()
+        .filter(|entry| wanted.contains(entry.file.as_str()))
+        .collect()
+}
+
+/// The categories a track hasn't had looked at recently (Python
+/// `_categories_due`).
+///
+/// Kept per category: repairing a track's artwork says nothing about whether
+/// anyone ever went looking for its lyrics, so a later run for another
+/// category must still consider it. With `synced_only`, only a lyrics check
+/// made that way counts.
+pub fn categories_due(
+    track_checks: &BTreeMap<String, UpgradeCheck>,
+    version: &str,
+    recheck_days: i64,
+    synced_only: bool,
+) -> BTreeSet<String> {
+    CATEGORIES
+        .iter()
+        .filter(|name| {
+            !check_is_fresh(
+                track_checks.get(&check_key(name, synced_only)),
+                version,
+                recheck_days,
+            )
+        })
+        .map(|name| (*name).to_string())
+        .collect()
 }
 
 // ── Safe file replacement ─────────────────────────────────────────────
@@ -755,6 +795,84 @@ mod tests {
             staged.file_name().unwrap().to_string_lossy().to_string(),
             format!("a{UPGRADE_STAGING_MARKER}.mp3")
         );
+    }
+
+    // ── Scan helpers ───────────────────────────────────────────────────
+    fn entry_named(file: &str) -> Entry {
+        Entry {
+            file: file.into(),
+            ..Default::default()
+        }
+    }
+
+    /// A check made a day ago by `version`, so [`check_is_fresh`] sees it as
+    /// recent for a thirty-day window.
+    fn recent_check(version: &str) -> UpgradeCheck {
+        UpgradeCheck {
+            checked_at: (chrono::Utc::now() - chrono::Duration::days(1)).to_rfc3339(),
+            app_version: version.into(),
+            artwork_px: 1200,
+            artwork_source: PREFERENCE_HIGHEST.into(),
+        }
+    }
+
+    #[test]
+    fn only_files_narrows_to_the_named_tracks() {
+        let entries = vec![
+            entry_named("a.mp3"),
+            entry_named("b.mp3"),
+            entry_named("c.mp3"),
+        ];
+        let all = only_files(entries.clone(), &[]);
+        assert_eq!(all.len(), 3);
+
+        let named = vec!["c.mp3".to_string(), "a.mp3".to_string()];
+        let narrowed = only_files(entries, &named);
+        let files: Vec<String> = narrowed.into_iter().map(|entry| entry.file).collect();
+        // Library order is kept; the request's order does not matter.
+        assert_eq!(files, vec!["a.mp3".to_string(), "c.mp3".to_string()]);
+    }
+
+    #[test]
+    fn a_check_leaves_only_its_own_category_fresh() {
+        let mut checks: BTreeMap<String, UpgradeCheck> = BTreeMap::new();
+        checks.insert(CATEGORY_ARTWORK.to_string(), recent_check("3.0.0"));
+
+        let due = categories_due(&checks, "3.0.0", 30, false);
+        // Artwork was looked at, so it is not due...
+        assert!(!due.contains(CATEGORY_ARTWORK));
+        // ...but lyrics and metadata never were.
+        assert!(due.contains(CATEGORY_LYRICS));
+        assert!(due.contains(CATEGORY_METADATA));
+    }
+
+    #[test]
+    fn a_check_is_only_fresh_for_the_version_that_made_it() {
+        let mut checks: BTreeMap<String, UpgradeCheck> = BTreeMap::new();
+        checks.insert(CATEGORY_ARTWORK.to_string(), recent_check("3.0.0"));
+
+        // A newer Downtify may do better, so its checks start over.
+        assert!(categories_due(&checks, "3.1.0", 30, false).contains(CATEGORY_ARTWORK));
+        // A zero recheck window expires everything.
+        assert!(categories_due(&checks, "3.0.0", 0, false).contains(CATEGORY_ARTWORK));
+        // A track with no checks at all has every category due.
+        let empty: BTreeMap<String, UpgradeCheck> = BTreeMap::new();
+        assert_eq!(
+            categories_due(&empty, "3.0.0", 30, false).len(),
+            CATEGORIES.len()
+        );
+    }
+
+    #[test]
+    fn synced_lyrics_are_remembered_apart() {
+        let mut checks: BTreeMap<String, UpgradeCheck> = BTreeMap::new();
+        checks.insert(CHECK_LYRICS_SYNCED.to_string(), recent_check("3.0.0"));
+
+        // Looked at with Time-synced lyrics only on: with it on, lyrics are
+        // fresh...
+        assert!(!categories_due(&checks, "3.0.0", 30, true).contains(CATEGORY_LYRICS));
+        // ...but an ordinary run still wants to look at them.
+        assert!(categories_due(&checks, "3.0.0", 30, false).contains(CATEGORY_LYRICS));
     }
 
     // ── Safe file replacement ──────────────────────────────────────────
