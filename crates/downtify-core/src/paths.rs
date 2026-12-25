@@ -403,6 +403,22 @@ pub fn locate_library_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    /// Serialises the tests that set `DOWNTIFY_SLSKD_SOURCE_DIR` (a
+    /// process-global) so parallel runs cannot race on its value.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "downtify-paths-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     #[test]
     fn rejects_traversal() {
@@ -505,5 +521,45 @@ mod tests {
             library_file_root("slskd/e/f.mp3", &download, None, &[]),
             (download, "slskd/e/f.mp3".to_string())
         );
+    }
+
+    #[test]
+    fn locate_library_file_finds_an_external_slskd_mount() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let root = temp_dir("locate-env");
+        let download_dir = root.join("downloads");
+        let slskd_mount = root.join("slskd_vol");
+        std::fs::create_dir_all(&download_dir).unwrap();
+        let track = slskd_mount.join("Album").join("song.mp3");
+        std::fs::create_dir_all(track.parent().unwrap()).unwrap();
+        std::fs::write(&track, b"\x00").unwrap();
+
+        // SAFETY: `ENV_LOCK` serialises the only writer in this binary, and the
+        // variable is cleared before the next holder runs.
+        unsafe { std::env::set_var("DOWNTIFY_SLSKD_SOURCE_DIR", &slskd_mount) };
+        let found = locate_library_file("slskd/Album/song.mp3", &download_dir, None, &[]);
+        unsafe { std::env::remove_var("DOWNTIFY_SLSKD_SOURCE_DIR") };
+
+        assert_eq!(found, Some(resolved(&track)));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn locate_prefers_a_configured_slskd_dir_over_the_legacy_copy() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let root = temp_dir("locate-configured");
+        let download_dir = root.join("downloads");
+        let slskd_dir = root.join("slskd");
+        std::fs::create_dir_all(download_dir.join("slskd")).unwrap();
+        std::fs::create_dir_all(&slskd_dir).unwrap();
+        let legacy = download_dir.join("slskd").join("song.mp3");
+        let external = slskd_dir.join("song.mp3");
+        std::fs::write(&legacy, b"legacy").unwrap();
+        std::fs::write(&external, b"external").unwrap();
+
+        let found = locate_library_file("slskd/song.mp3", &download_dir, Some(&slskd_dir), &[]);
+
+        assert_eq!(found, Some(resolved(&external)));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

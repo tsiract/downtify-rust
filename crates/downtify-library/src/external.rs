@@ -20,9 +20,10 @@ use regex::Regex;
 use serde_json::{Map, Value};
 use unicode_normalization::UnicodeNormalization;
 
-use downtify_core::paths::{EXTERNAL_LIBRARY_PREFIX, resolved};
+use downtify_core::paths::{EXTERNAL_LIBRARY_PREFIX, default_slskd_source_roots, resolved};
 
 use crate::catalog::Entry;
+use crate::usage::truthy;
 
 /// Most extra folders a settings file may list.
 pub const MAX_EXTERNAL_FOLDERS: usize = 20;
@@ -556,16 +557,33 @@ pub fn effective_external_library(settings: &Map<String, Value>) -> ExternalLibr
 }
 
 /// The configured slskd source folder (`settings.slskd.source_dir`), trimmed,
-/// when it names one.
+/// when it names one. When the source folder is blank and slskd is `enabled`,
+/// the first of the default mount locations that exists
+/// (`DOWNTIFY_SLSKD_SOURCE_DIR`, `/slskd`, `<download_dir>/slskd`). Mirrors
+/// `slskd_dir_from_downloader` in `downtify/library/paths.py`.
 pub fn slskd_dir_from_settings(settings: &Map<String, Value>) -> Option<PathBuf> {
-    settings
-        .get("slskd")
-        .and_then(Value::as_object)
+    let block = settings.get("slskd").and_then(Value::as_object);
+    let source = block
         .and_then(|block| block.get("source_dir"))
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|source| !source.is_empty())
+        .unwrap_or("");
+    if !source.is_empty() {
+        return Some(PathBuf::from(source));
+    }
+    if !truthy(block.and_then(|block| block.get("enabled"))) {
+        return None;
+    }
+    let download_dir = block
+        .and_then(|block| block.get("download_dir"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/downloads"));
+    default_slskd_source_roots(&download_dir)
+        .into_iter()
+        .find(|candidate| candidate.is_dir())
 }
 
 /// Folders to scan, skipping ones already covered by downloads/slskd.
@@ -638,6 +656,22 @@ pub fn count_audio_files(root: &Path, extensions: &[&str]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    /// Serialises the tests that set `DOWNTIFY_SLSKD_SOURCE_DIR` (a
+    /// process-global) so parallel runs cannot race on its value.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "downtify-external-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     fn entry(file: &str, artist: &str, title: &str) -> Entry {
         Entry {
@@ -745,5 +779,32 @@ mod tests {
             sanitize_external_folders(Some(&single)),
             vec!["/music/a".to_string()]
         );
+    }
+
+    #[test]
+    fn slskd_dir_from_settings_falls_back_to_the_env_mount() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let root = temp_dir("slskd-env");
+        let mount = root.join("slskd_vol");
+        std::fs::create_dir_all(&mount).unwrap();
+
+        let settings: Map<String, Value> = serde_json::from_value(serde_json::json!({
+            "slskd": {
+                "enabled": true,
+                "source_dir": "",
+                "download_dir": root.join("downloads"),
+                "leave_in_place": true,
+            }
+        }))
+        .unwrap();
+
+        // SAFETY: `ENV_LOCK` serialises the only writer in this binary, and the
+        // variable is cleared before the next holder runs.
+        unsafe { std::env::set_var("DOWNTIFY_SLSKD_SOURCE_DIR", &mount) };
+        let found = slskd_dir_from_settings(&settings);
+        unsafe { std::env::remove_var("DOWNTIFY_SLSKD_SOURCE_DIR") };
+
+        assert_eq!(found, Some(mount.clone()));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
