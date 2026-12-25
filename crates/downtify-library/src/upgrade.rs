@@ -31,7 +31,9 @@ use lofty::file::AudioFile;
 
 use downtify_core::paths::locate_library_file;
 use downtify_db::{JobInput, UpgradeCheck, check_is_fresh};
+use downtify_sources::song::Song;
 use downtify_tagging::cover::{ARTWORK_SOURCES, PREFERENCE_HIGHEST};
+use downtify_tagging::lyrics::{LrcSettings, has_synced_lyrics, read_track_lyrics};
 
 use crate::catalog::Entry;
 use crate::library_context::{LibraryContext, UPGRADE_STAGING_MARKER};
@@ -315,6 +317,192 @@ pub fn metadata_gaps(entry: &Entry) -> Vec<String> {
         gaps.push("track_number".to_string());
     }
     gaps
+}
+
+/// Whether a track has lyrics: any, or — with `synced_only` — time-synced
+/// ones (a `.lrc` sidecar or synced lyrics in its tags). Python `has_lyrics`.
+pub fn has_lyrics(path: &Path, settings: &LrcSettings, synced_only: bool) -> bool {
+    if synced_only {
+        return has_synced_lyrics(path, settings);
+    }
+    let existing = read_track_lyrics(path, settings, false);
+    !existing.synced.is_empty() || !existing.plain.is_empty()
+}
+
+/// Which categories this track is behind on (Python `track_findings`).
+pub fn track_findings(
+    entry: &Entry,
+    path: &Path,
+    artwork_min_px: i64,
+    settings: &LrcSettings,
+    synced_only: bool,
+) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    if entry.cover_px < artwork_min_px {
+        found.push(CATEGORY_ARTWORK.to_string());
+    }
+    if !has_lyrics(path, settings, synced_only) {
+        found.push(CATEGORY_LYRICS.to_string());
+    }
+    if !metadata_gaps(entry).is_empty() {
+        found.push(CATEGORY_METADATA.to_string());
+    }
+    found
+}
+
+// ── The song a track describes ────────────────────────────────────────
+/// The file's own tags as a [`Song`] (Python `_song_from_tags`).
+pub fn song_from_tags(entry: &Entry) -> Song {
+    let artist = entry.artist.clone();
+    let artists: Vec<String> = artist
+        .split(';')
+        .map(|part| part.trim().to_string())
+        .filter(|part| !part.is_empty())
+        .collect();
+    // No artist parts at all: the whole (non-empty) artist stands alone.
+    let artists = if artists.is_empty() && !artist.is_empty() {
+        vec![artist.clone()]
+    } else {
+        artists
+    };
+    Song {
+        name: entry.title.clone(),
+        artists,
+        artist,
+        album_name: entry.album.clone(),
+        album_artist: Some(entry.album_artist.clone()).filter(|value| !value.is_empty()),
+        year: entry.year.clone(),
+        track_number: Some(entry.track_number),
+        duration: entry.duration as i64,
+        explicit: entry.explicit,
+        ..Song::default()
+    }
+}
+
+/// Remote metadata wins, but never blanks something the file has (Python
+/// `_merge_remote`).
+///
+/// The original skips any remote value in `(None, '', [], 0)`, so a remote
+/// zero/false/blank is ignored and — because `False == 0` in Python — a
+/// remote `false` flag is skipped too. It then guards that the name is never
+/// blank; that guard is a no-op here, as [`Song::name`] is a plain string
+/// that only a non-empty remote name ever replaces.
+pub fn merge_remote(mut local: Song, remote: &Song) -> Song {
+    if !remote.song_id.is_empty() {
+        local.song_id = remote.song_id.clone();
+    }
+    if !remote.name.is_empty() {
+        local.name = remote.name.clone();
+    }
+    if !remote.artists.is_empty() {
+        local.artists = remote.artists.clone();
+    }
+    if !remote.artist.is_empty() {
+        local.artist = remote.artist.clone();
+    }
+    if !remote.album_name.is_empty() {
+        local.album_name = remote.album_name.clone();
+    }
+    if !remote.cover_url.is_empty() {
+        local.cover_url = remote.cover_url.clone();
+    }
+    if remote.duration != 0 {
+        local.duration = remote.duration;
+    }
+    if !remote.url.is_empty() {
+        local.url = remote.url.clone();
+    }
+    if remote.explicit {
+        local.explicit = true;
+    }
+    if !remote.release_date.is_empty() {
+        local.release_date = remote.release_date.clone();
+    }
+    if !remote.year.is_empty() {
+        local.year = remote.year.clone();
+    }
+    if !remote.source.is_empty() {
+        local.source = remote.source.clone();
+    }
+    if remote.artists_unverified == Some(true) {
+        local.artists_unverified = Some(true);
+    }
+    if remote.track_number.is_some_and(|number| number != 0) {
+        local.track_number = remote.track_number;
+    }
+    if remote.album_track_total.is_some_and(|total| total != 0) {
+        local.album_track_total = remote.album_track_total;
+    }
+    if let Some(value) = remote
+        .album_artist
+        .as_ref()
+        .filter(|value| !value.is_empty())
+    {
+        local.album_artist = Some(value.clone());
+    }
+    if let Some(value) = remote.genre.as_ref().filter(|value| !value.is_empty()) {
+        local.genre = Some(value.clone());
+    }
+    if let Some(value) = remote
+        .release_type
+        .as_ref()
+        .filter(|value| !value.is_empty())
+    {
+        local.release_type = Some(value.clone());
+    }
+    if remote.compilation == Some(true) {
+        local.compilation = Some(true);
+    }
+    if remote.playlist_album == Some(true) {
+        local.playlist_album = Some(true);
+    }
+    if remote.downtify_track_order.is_some_and(|order| order != 0) {
+        local.downtify_track_order = remote.downtify_track_order;
+    }
+    if let Some(value) = remote
+        .preview_url
+        .as_ref()
+        .filter(|value| !value.is_empty())
+    {
+        local.preview_url = Some(value.clone());
+    }
+    if remote.play_count.is_some_and(|count| count != 0) {
+        local.play_count = remote.play_count;
+    }
+    if remote.match_by_metadata == Some(true) {
+        local.match_by_metadata = Some(true);
+    }
+    if remote.download_by_metadata == Some(true) {
+        local.download_by_metadata = Some(true);
+    }
+    local
+}
+
+/// The track as Downtify would describe it when tagging it today (Python
+/// `song_for_track`).
+///
+/// Without `refresh_metadata` this is only what the file's own tags say,
+/// which is what an artwork- or lyrics-only upgrade writes back: nothing else
+/// about the file then changes. `lookup` is the Spotify track lookup, called
+/// only with `refresh_metadata` and a known id; `None` means it failed, and
+/// the file's own tags stand.
+pub fn song_for_track(
+    entry: &Entry,
+    spotify_id: &str,
+    refresh_metadata: bool,
+    lookup: impl FnOnce(&str, bool) -> Option<Song>,
+) -> Song {
+    let mut song = song_from_tags(entry);
+    if !spotify_id.is_empty() {
+        song.song_id = spotify_id.to_string();
+    }
+    if !(refresh_metadata && !spotify_id.is_empty()) {
+        return song;
+    }
+    // The album lookup costs two more requests; only a file with no album
+    // tag of its own needs it.
+    let remote = lookup(spotify_id, song.album_name.is_empty()).unwrap_or_default();
+    merge_remote(song, &remote)
 }
 
 /// How many tracks (and bytes) each category accounts for.
@@ -602,6 +790,8 @@ fn json_scalar(value: &Json) -> String {
 mod tests {
     use super::*;
 
+    use downtify_core::paths::ResolvedLibraryRoots;
+
     fn entry() -> Entry {
         Entry {
             title: "Track".into(),
@@ -742,6 +932,186 @@ mod tests {
                 "track_number".to_string()
             ]
         );
+    }
+
+    // ── test_library_upgrade: what counts as behind ────────────────────
+    /// The LRC placement settings a `track_findings` / `has_lyrics` call
+    /// uses, with sidecars kept beside the audio.
+    fn lrc_beside(dir: &Path) -> LrcSettings {
+        LrcSettings {
+            beside: true,
+            dir: dir.join("lyrics"),
+            roots: ResolvedLibraryRoots::from_dirs(dir, None, &[]),
+        }
+    }
+
+    #[test]
+    fn a_small_cover_and_missing_lyrics_are_findings() {
+        let temp = TempDir::new("findings");
+        let track = temp.0.join("a.wav");
+        write_wav(&track, 1.0);
+        let settings = lrc_beside(&temp.0);
+        let mut source = entry();
+        source.cover_px = 300;
+
+        let found = track_findings(&source, &track, 600, &settings, false);
+        assert_eq!(
+            found,
+            vec![CATEGORY_ARTWORK.to_string(), CATEGORY_LYRICS.to_string()]
+        );
+    }
+
+    #[test]
+    fn a_large_cover_is_not_a_finding() {
+        let temp = TempDir::new("large-cover");
+        let track = temp.0.join("a.wav");
+        write_wav(&track, 1.0);
+        let settings = lrc_beside(&temp.0);
+        let mut source = entry();
+        source.cover_px = 1200;
+
+        let found = track_findings(&source, &track, 600, &settings, false);
+        assert!(!found.contains(&CATEGORY_ARTWORK.to_string()));
+    }
+
+    #[test]
+    fn a_cover_exactly_at_the_target_is_left_alone() {
+        let temp = TempDir::new("at-target");
+        let track = temp.0.join("a.wav");
+        write_wav(&track, 1.0);
+        let settings = lrc_beside(&temp.0);
+        let mut source = entry();
+        source.cover_px = 600;
+
+        let found = track_findings(&source, &track, 600, &settings, false);
+        assert!(!found.contains(&CATEGORY_ARTWORK.to_string()));
+    }
+
+    #[test]
+    fn an_lrc_sidecar_counts_as_having_lyrics() {
+        let temp = TempDir::new("sidecar");
+        let track = temp.0.join("a.wav");
+        write_wav(&track, 1.0);
+        std::fs::write(temp.0.join("a.lrc"), "[00:01.00] line").unwrap();
+        let settings = lrc_beside(&temp.0);
+        let mut source = entry();
+        source.cover_px = 1200;
+
+        // Complete tags, a big cover and a sidecar: nothing is behind.
+        assert!(track_findings(&source, &track, 600, &settings, false).is_empty());
+    }
+
+    #[test]
+    fn synced_only_wants_a_timed_sidecar() {
+        let temp = TempDir::new("synced");
+        let track = temp.0.join("a.wav");
+        write_wav(&track, 1.0);
+        let settings = lrc_beside(&temp.0);
+
+        // No lyrics at all: neither reading finds any.
+        assert!(!has_lyrics(&track, &settings, false));
+        assert!(!has_lyrics(&track, &settings, true));
+
+        // A timed sidecar counts for both the plain and the synced-only read.
+        std::fs::write(temp.0.join("a.lrc"), "[00:01.00] line").unwrap();
+        assert!(has_lyrics(&track, &settings, false));
+        assert!(has_lyrics(&track, &settings, true));
+    }
+
+    // ── test_library_upgrade: describing the track ─────────────────────
+    #[test]
+    fn song_from_tags_splits_the_artists_on_the_semicolon() {
+        let mut source = entry();
+        source.artist = "A ; B".into();
+        let song = song_from_tags(&source);
+
+        assert_eq!(song.artists, vec!["A".to_string(), "B".to_string()]);
+        assert_eq!(song.artist, "A ; B");
+        assert_eq!(song.name, "Track");
+        assert_eq!(song.album_name, "Album");
+        assert_eq!(song.album_artist.as_deref(), Some("Artist"));
+        assert_eq!(song.year, "1999");
+        assert_eq!(song.track_number, Some(3));
+        assert!(song.song_id.is_empty());
+    }
+
+    #[test]
+    fn song_without_a_spotify_id_is_only_the_files_own_tags() {
+        let song = song_for_track(&entry(), "", false, |_, _| None);
+
+        assert_eq!(song.name, "Track");
+        assert_eq!(song.artists, vec!["Artist".to_string()]);
+        assert_eq!(song.album_name, "Album");
+        // The original guards `'song_id' not in song`; here it stays empty.
+        assert!(song.song_id.is_empty());
+    }
+
+    #[test]
+    fn refreshed_metadata_never_blanks_what_the_file_has() {
+        let id = "1".repeat(22);
+        let song = song_for_track(&entry(), &id, true, |_id, _with_album| {
+            Some(Song {
+                album_name: String::new(),
+                year: "1999".to_string(),
+                track_number: Some(7),
+                ..Song::default()
+            })
+        });
+
+        assert_eq!(song.album_name, "Album"); // kept, the remote had none
+        assert_eq!(song.year, "1999");
+        assert_eq!(song.track_number, Some(7));
+    }
+
+    #[test]
+    fn a_failing_spotify_lookup_falls_back_to_the_tags() {
+        let id = "1".repeat(22);
+        let song = song_for_track(&entry(), &id, true, |_id, _with_album| None);
+
+        assert_eq!(song.album_name, "Album");
+        assert_eq!(song.song_id, id);
+    }
+
+    #[test]
+    fn the_album_is_only_looked_up_when_the_file_has_none() {
+        use std::cell::Cell;
+
+        let id = "1".repeat(22);
+        let asked = Cell::new(None);
+        let _ = song_for_track(&entry(), &id, true, |_, with_album| {
+            asked.set(Some(with_album));
+            None
+        });
+        // The file already has an album, so the extra lookup is skipped.
+        assert_eq!(asked.get(), Some(false));
+
+        let mut bare = entry();
+        bare.album = String::new();
+        let asked = Cell::new(None);
+        let _ = song_for_track(&bare, &id, true, |_, with_album| {
+            asked.set(Some(with_album));
+            None
+        });
+        assert_eq!(asked.get(), Some(true));
+    }
+
+    #[test]
+    fn merge_remote_keeps_local_values_the_remote_leaves_empty() {
+        let local = song_from_tags(&entry());
+        // Everything empty/false/zero, plus one real value.
+        let remote = Song {
+            year: "2001".to_string(),
+            track_number: Some(0),
+            explicit: false,
+            ..Song::default()
+        };
+
+        let merged = merge_remote(local, &remote);
+        assert_eq!(merged.name, "Track"); // remote had none
+        assert_eq!(merged.album_name, "Album"); // remote had none
+        assert_eq!(merged.year, "2001"); // remote filled it
+        // A remote zero is ignored, like the original's `0 in (None, '', [], 0)`.
+        assert_eq!(merged.track_number, Some(3));
     }
 
     #[test]
