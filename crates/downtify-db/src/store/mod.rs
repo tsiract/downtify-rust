@@ -16,6 +16,8 @@
 //!   the play counts Subsonic apps show;
 //! - [`library_sync`] (DATA-01-10): stable track ids and the change feed clients
 //!   sync their library from;
+//! - [`library_upgrade`] (DEV-23): a library upgrade's runs, its queued tracks
+//!   and the per-track check history;
 //! - [`saved_links`] (DATA-01, API-09-10…12): the playlist and album links an
 //!   account keeps to stream, per account;
 //! - [`slskd_misses`] (API-16): why slskd wasn't used, one row per fall-through;
@@ -34,6 +36,7 @@ pub mod auth;
 pub mod downloads;
 pub mod file_providers;
 pub mod library_sync;
+pub mod library_upgrade;
 pub mod likes;
 pub mod music_videos;
 pub mod play_history;
@@ -53,6 +56,12 @@ pub use auth::{AuthError, AuthResult, AuthStore, Device, DevicePrincipal, Public
 pub use downloads::{DownloadJob, DownloadLog, FailedJob, LogEntry, QueueStore};
 pub use file_providers::{FOLDER, FileProviders, ProviderDetails, guess_provider};
 pub use library_sync::{ChangeSet, LibrarySync, SyncInput, SyncTrack, TOMBSTONE_DAYS};
+pub use library_upgrade::{
+    JOB_DONE, JOB_FAILED, JOB_QUEUED, JOB_RUNNING, JOB_SKIPPED, JobInput, LibraryUpgradeStore,
+    LyricsOutcome, STATE_CANCELLED, STATE_DONE, STATE_PAUSED, STATE_READY, STATE_RUNNING,
+    STATE_SCANNING, UpgradeCheck, UpgradeCounts, UpgradeJob, UpgradeRun, check_is_fresh,
+    lyrics_outcome,
+};
 pub use likes::{LIKED_PLAYLIST_NAME, LikeRow, LikedTracks, is_liked_playlist};
 pub use music_videos::{MusicVideo, MusicVideos, SavedVideo, VideoFind};
 pub use play_history::{FirstPlay, PlayCount, PlayHistory, PlayRow};
@@ -101,6 +110,9 @@ pub struct Stores {
     pub play_history: PlayHistory,
     /// Stable track ids and the change feed clients sync from (DATA-01-10).
     pub library_sync: LibrarySync,
+    /// A library upgrade's runs, its queued tracks and the per-track checks
+    /// (DEV-23).
+    pub library_upgrade: LibraryUpgradeStore,
     /// The saved playlist/album links, per account (DATA-01).
     pub saved_links: SavedLinks,
     /// Why slskd wasn't used: the fall-through reasons, per download (API-16).
@@ -131,6 +143,7 @@ impl Stores {
             likes: LikedTracks::new(db.clone()),
             play_history: PlayHistory::new(db.clone()),
             library_sync: LibrarySync::new(db.clone()),
+            library_upgrade: LibraryUpgradeStore::new(db.clone()),
             saved_links: SavedLinks::new(db.clone()),
             slskd_misses: SlskdMisses::new(db.clone()),
             storage_quotas: StorageQuotas::new(db.clone()),
@@ -155,6 +168,7 @@ impl Stores {
         self.likes.ensure_schema().await?;
         self.play_history.ensure_schema().await?;
         self.library_sync.ensure_schema().await?;
+        self.library_upgrade.ensure_schema().await?;
         self.saved_links.ensure_schema().await?;
         self.slskd_misses.ensure_schema().await?;
         self.storage_quotas.ensure_schema().await?;

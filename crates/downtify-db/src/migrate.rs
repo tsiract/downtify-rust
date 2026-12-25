@@ -171,6 +171,46 @@ pub const MIGRATIONS: &[Migration] = &[
         CREATE INDEX IF NOT EXISTS idx_track_owners_path \
             ON track_owners (stored_path);",
     },
+    Migration {
+        version: 6,
+        name: "library_upgrade",
+        up: "CREATE TABLE IF NOT EXISTS library_upgrade_runs (\
+            id BIGSERIAL PRIMARY KEY, \
+            state TEXT NOT NULL, \
+            categories TEXT NOT NULL DEFAULT '[]', \
+            options TEXT NOT NULL DEFAULT '{}', \
+            total_tracks BIGINT NOT NULL DEFAULT 0, \
+            total_bytes BIGINT NOT NULL DEFAULT 0, \
+            summary TEXT NOT NULL DEFAULT '{}', \
+            created_at TEXT NOT NULL, \
+            finished_at TEXT NOT NULL DEFAULT ''\
+        );
+        CREATE TABLE IF NOT EXISTS library_upgrade_jobs (\
+            run_id BIGINT NOT NULL, \
+            stored_path TEXT NOT NULL, \
+            status TEXT NOT NULL, \
+            stage TEXT NOT NULL DEFAULT '', \
+            categories TEXT NOT NULL DEFAULT '[]', \
+            size_bytes BIGINT NOT NULL DEFAULT 0, \
+            title TEXT NOT NULL DEFAULT '', \
+            artist TEXT NOT NULL DEFAULT '', \
+            detail TEXT NOT NULL DEFAULT '', \
+            changed TEXT NOT NULL DEFAULT '[]', \
+            updated_at TEXT NOT NULL, \
+            PRIMARY KEY (run_id, stored_path)\
+        );
+        CREATE INDEX IF NOT EXISTS idx_upgrade_jobs_status \
+            ON library_upgrade_jobs (run_id, status);
+        CREATE TABLE IF NOT EXISTS library_upgrade_checks (\
+            stored_path TEXT NOT NULL, \
+            category TEXT NOT NULL, \
+            checked_at TEXT NOT NULL, \
+            app_version TEXT NOT NULL DEFAULT '', \
+            artwork_px BIGINT NOT NULL DEFAULT 0, \
+            artwork_source TEXT NOT NULL DEFAULT '', \
+            PRIMARY KEY (stored_path, category)\
+        );",
+    },
 ];
 
 /// Migrations sorted by version; used by the runner and the uniqueness check.

@@ -26,6 +26,7 @@ pub mod storage_scan;
 pub mod sync;
 pub mod track_index;
 pub mod trash;
+pub mod upgrade;
 pub mod usage;
 pub mod video_posters;
 pub mod visibility;
