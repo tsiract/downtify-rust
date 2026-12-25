@@ -39,6 +39,7 @@ pub mod artist_release_store;
 pub mod artist_suggestions;
 pub mod check_budget;
 pub mod discovery_rotation;
+pub mod download_policy;
 pub mod inventory;
 pub mod monitor_loop;
 pub mod playlist_names;
@@ -67,6 +68,9 @@ pub use check_budget::{CheckBudget, budget_spent, checked_now, start_budget, wit
 // [`reconcile_downloaded_tracks`] or [`monitor_loop`] need not depend on
 // `downtify-download` directly.
 pub use discovery_rotation::{DiscoveryRotation, Navidrome, SongFacts, decide};
+pub use download_policy::{
+    Attempt, DownloadPolicy, Exclusion, PolicyError, PolicySong, Recording, Suppression,
+};
 pub use downtify_download::QueuePause;
 pub use inventory::{
     ReleaseTracks, TracklistFuture, credited_release, source_tracks, take_inventory,

@@ -162,16 +162,9 @@ fragment ArtistSocial on Artist {
 // above the real band). Recognising that hash is the only tell.
 const NO_PICTURE_HASH: &str = "d41d8cd98f00b204e9800998ecf8427e";
 
-/// The cover size Deezer's four fixed image sizes are picked against - the
-/// "Cover size" setting read from `downtify.sources.providers.cover_resolution`
-/// (its default, `DEFAULT_COVER_RESOLUTION`). A Deezer image can't be resized
-/// by editing its URL the way a YouTube Music thumbnail can, so the smallest
-/// size that still meets it is chosen instead.
-const COVER_RESOLUTION: i64 = 1200;
-
-// Deezer's four fixed image sizes, smallest first - unlike a YouTube Music
-// thumbnail (any pixel size, by editing its URL), these are separately served
-// images at exactly these dimensions and nothing in between.
+/// Deezer's four fixed image sizes, smallest first - unlike a YouTube Music
+/// thumbnail (any pixel size, by editing its URL), these are separately served
+/// images at exactly these dimensions and nothing in between.
 const COVER_SIZES: [(&str, i64); 4] = [("small", 56), ("medium", 250), ("big", 500), ("xl", 1000)];
 
 /// Deezer's own release-type classification (`record_type`), title-cased the
@@ -463,6 +456,29 @@ async fn search_rows(client: &HttpClient, text: &str, limit: usize) -> Result<Ve
     Ok(array(data.get("data")))
 }
 
+/// A search row as an artist-photo candidate (`source: 'deezer'`), or `None`
+/// when it has no name, no image URL, or only Deezer's placeholder photo.
+fn search_artist_row(row: &Value) -> Option<Value> {
+    if !row.is_object() {
+        return None;
+    }
+    let name = str_opt(row.get("name")).trim().to_string();
+    let image = first_truthy_string(&[
+        row.get("picture_xl"),
+        row.get("picture_big"),
+        row.get("picture_medium"),
+    ]);
+    if name.is_empty() || image.is_empty() || !has_real_picture(row) {
+        return None;
+    }
+    Some(json!({
+        "source": "deezer",
+        "name": name,
+        "image_url": image,
+        "url": str_opt(row.get("link")),
+    }))
+}
+
 /// Artist photo candidates for *query*, largest Deezer offers each.
 pub async fn search_artist(client: &HttpClient, query: &str, limit: usize) -> Result<Vec<Value>> {
     let text = query.trim();
@@ -473,29 +489,13 @@ pub async fn search_artist(client: &HttpClient, query: &str, limit: usize) -> Re
         Ok(rows) => rows,
         Err(_) => return Ok(Vec::new()),
     };
+    Ok(rows.iter().filter_map(search_artist_row).collect())
+}
 
-    let mut results = Vec::new();
-    for row in &rows {
-        if !row.is_object() {
-            continue;
-        }
-        let name = str_opt(row.get("name")).trim().to_string();
-        let image = first_truthy_string(&[
-            row.get("picture_xl"),
-            row.get("picture_big"),
-            row.get("picture_medium"),
-        ]);
-        if name.is_empty() || image.is_empty() || !has_real_picture(row) {
-            continue;
-        }
-        results.push(json!({
-            "source": "deezer",
-            "name": name,
-            "image_url": image,
-            "url": str_opt(row.get("link")),
-        }));
-    }
-    Ok(results)
+/// The numeric artist id of the exact name match in `rows`, or `None`.
+fn lookup_artist_id_in(rows: &[Value], name: &str) -> Option<String> {
+    most_popular_exact_match(rows, name)
+        .and_then(|row| row.get("id").filter(|value| !value.is_null()).map(str_of))
 }
 
 /// Deezer's numeric artist id for an exact name match, or `None`.
@@ -504,8 +504,10 @@ pub async fn lookup_artist_id(client: &HttpClient, name: &str) -> Result<Option<
     if file_name_key(text).is_empty() {
         return Ok(None);
     }
-    let match_ = most_popular_exact_match(&search_rows(client, text, 25).await?, text);
-    Ok(match_.and_then(|row| row.get("id").filter(|value| !value.is_null()).map(str_of)))
+    Ok(lookup_artist_id_in(
+        &search_rows(client, text, 25).await?,
+        text,
+    ))
 }
 
 /// [`lookup_artist_id`], with a failed lookup reading as `None`.
@@ -516,6 +518,20 @@ pub async fn resolve_artist_id(client: &HttpClient, name: &str) -> Result<Option
     }
 }
 
+/// The medium-size profile photo of the exact name match in `rows`, or `None`
+/// (no namesake, or the most popular namesake has only a placeholder photo).
+fn exact_artist_picture_in(rows: &[Value], name: &str) -> Option<String> {
+    let match_ = most_popular_exact_match(rows, name)?;
+    if !has_real_picture(&match_) {
+        return None;
+    }
+    match_
+        .get("picture_medium")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(String::from)
+}
+
 /// Deezer's medium-size profile photo URL for an exact artist name match, or
 /// `None`.
 pub async fn exact_artist_picture(client: &HttpClient, name: &str) -> Result<Option<String>> {
@@ -523,17 +539,10 @@ pub async fn exact_artist_picture(client: &HttpClient, name: &str) -> Result<Opt
     if file_name_key(text).is_empty() {
         return Ok(None);
     }
-    let Some(match_) = most_popular_exact_match(&search_rows(client, text, 25).await?, text) else {
-        return Ok(None);
-    };
-    if !has_real_picture(&match_) {
-        return Ok(None);
-    }
-    Ok(match_
-        .get("picture_medium")
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-        .map(String::from))
+    Ok(exact_artist_picture_in(
+        &search_rows(client, text, 25).await?,
+        text,
+    ))
 }
 
 /// A row's largest real photo, or `""` for Deezer's placeholder.
@@ -887,10 +896,13 @@ fn chart_section(data: &Value, key: &str, mapper: impl Fn(&Value) -> Option<Valu
     map_rows(&array(section.and_then(|value| value.get("data"))), mapper)
 }
 
+/// Deezer caps the chart window at 50 (`test_fetch_chart_clamps_limit`).
+const CHART_LIMIT_MAX: usize = 50;
+
 /// Deezer's global "what's trending" chart:
 /// `{tracks, albums, artists, playlists}`.
 pub async fn fetch_chart(client: &HttpClient, limit: usize) -> Result<Value> {
-    let data = chart_payload(client, limit.clamp(1, 50)).await?;
+    let data = chart_payload(client, limit.clamp(1, CHART_LIMIT_MAX)).await?;
     Ok(json!({
         "tracks": chart_section(&data, "tracks", chart_track_song),
         "albums": chart_section(&data, "albums", chart_album_release),
@@ -932,10 +944,11 @@ fn artists_from_track_row(row: &Value) -> Vec<String> {
 }
 
 /// The smallest of Deezer's four image sizes that still meets the configured
-/// cover size, or the largest present when none does. `prefix` is `cover` for
-/// a track/album/playlist, `picture` for an artist.
+/// cover size (`downtify.sources.providers.cover_resolution`), or the largest
+/// present when none does. `prefix` is `cover` for a track/album/playlist,
+/// `picture` for an artist.
 fn cover_from_images(d: &Value, prefix: &str) -> String {
-    cover_from_images_at(d, prefix, COVER_RESOLUTION)
+    cover_from_images_at(d, prefix, crate::providers::cover_resolution())
 }
 
 fn cover_from_images_at(d: &Value, prefix: &str, wanted: i64) -> String {
@@ -1043,10 +1056,24 @@ fn song_from_full_track(
     Some(song)
 }
 
+/// Whether a resolved song is a Deezer album/playlist row still naming only
+/// its lead artist and so worth a lookup (`test_enrich_leaves_other_songs_alone`).
+fn is_sparse_deezer_song(song: &Song) -> bool {
+    song.source == "deezer" && song.artists_unverified == Some(true)
+}
+
+/// *song* with every artist *row* credits, `artists_unverified` cleared.
+fn with_credited_artists(song: &Song, row: &Value) -> Song {
+    let mut enriched = song.clone();
+    enriched.set_artists(artists_from_track_row(row));
+    enriched.artists_unverified = None;
+    enriched
+}
+
 /// *song* with every credited artist, for a Deezer album or playlist row that
 /// only named its lead artist; anything else is returned as it is.
 pub async fn enrich_track_from_deezer_if_sparse(client: &HttpClient, song: &Song) -> Song {
-    if song.source != "deezer" || song.artists_unverified != Some(true) {
+    if !is_sparse_deezer_song(song) {
         return song.clone();
     }
     let track_id = song
@@ -1063,14 +1090,10 @@ pub async fn enrich_track_from_deezer_if_sparse(client: &HttpClient, song: &Song
             return song.clone();
         }
     };
-    let artists = artists_from_track_row(&row);
-    if artists.is_empty() {
+    if artists_from_track_row(&row).is_empty() {
         return song.clone();
     }
-    let mut enriched = song.clone();
-    enriched.set_artists(artists);
-    enriched.artists_unverified = None;
-    enriched
+    with_credited_artists(song, &row)
 }
 
 /// A single Deezer track, as a downloadable Downtify song.
@@ -1173,34 +1196,51 @@ fn next_page_url(page: &Value) -> Option<String> {
 // playlist's own answer holds - as many as Deezer puts in a playlist answer.
 const TRACKLIST_PAGE: usize = 400;
 
+/// The `GET /{kind}/{id}/tracks` request that reads the tracklist rows an
+/// album/playlist answer left out - `(url, index)`, *index* the first row to
+/// ask for - or `None` when the answer already holds every row
+/// (`test_album_from_id_asks_once_when_the_answer_holds_every_track`).
+fn tracklist_rest_request(kind: &str, payload: &Value, fetched: usize) -> Option<(String, usize)> {
+    let resource_id = payload.get("id");
+    if !truthy_opt(resource_id) || int_opt(payload.get("nb_tracks")) <= fetched as i64 {
+        return None;
+    }
+    Some((
+        format!("{BASE_URL}/{kind}/{}/tracks", id_str(resource_id)),
+        fetched,
+    ))
+}
+
 /// Every tracklist row of an already-fetched `GET /album/{id}` or
 /// `GET /playlist/{id}` response (*kind*).
 async fn every_track(client: &HttpClient, payload: &Value, kind: &str) -> Result<Vec<Value>> {
     let tracks = payload.get("tracks").filter(|value| value.is_object());
     let mut rows = paginate_tracks(client, tracks.unwrap_or(&NULL)).await?;
-    let resource_id = payload.get("id");
-    if !truthy_opt(resource_id) || int_opt(payload.get("nb_tracks")) <= rows.len() as i64 {
-        return Ok(rows);
+    if let Some((url, index)) = tracklist_rest_request(kind, payload, rows.len()) {
+        throttle().await;
+        let rest = get_json(
+            client,
+            &url,
+            &[
+                ("index", &index.to_string()),
+                ("limit", &TRACKLIST_PAGE.to_string()),
+            ],
+        )
+        .await?;
+        rows.extend(paginate_tracks(client, &rest).await?);
     }
-    throttle().await;
-    let rest = get_json(
-        client,
-        &format!("{BASE_URL}/{kind}/{}/tracks", id_str(resource_id)),
-        &[
-            ("index", &rows.len().to_string()),
-            ("limit", &TRACKLIST_PAGE.to_string()),
-        ],
-    )
-    .await?;
-    rows.extend(paginate_tracks(client, &rest).await?);
     Ok(rows)
 }
 
-/// Every track of an already-fetched `GET /album/{id}` response.
-async fn album_songs(client: &HttpClient, payload: &Value) -> Result<Vec<Song>> {
-    let rows = every_track(client, payload, "album").await?;
-    let release_date = str_opt(payload.get("release_date")).trim().to_string();
-    let album_fields = album_artist_fields_of(payload);
+/// Numbered songs from an album's tracklist rows: `index + 1` of `rows.len()`,
+/// each carrying the album's own release date, album name/cover (a tracklist
+/// row doesn't name its album) and album-artist fields.
+fn songs_from_album_rows(
+    rows: &[Value],
+    payload: &Value,
+    album_fields: &AlbumArtistFields,
+    release_date: &str,
+) -> Vec<Song> {
     let total = rows.len() as i64;
     let mut songs = Vec::new();
     for (index, row) in rows.iter().enumerate() {
@@ -1218,13 +1258,26 @@ async fn album_songs(client: &HttpClient, payload: &Value) -> Result<Vec<Song>> 
             clone
         };
         if let Some(mut song) =
-            song_from_full_track(&effective, index as i64 + 1, total, &release_date)
+            song_from_full_track(&effective, index as i64 + 1, total, release_date)
         {
-            song.set_album_artist_fields(&album_fields);
+            song.set_album_artist_fields(album_fields);
             songs.push(song);
         }
     }
-    Ok(songs)
+    songs
+}
+
+/// Every track of an already-fetched `GET /album/{id}` response.
+async fn album_songs(client: &HttpClient, payload: &Value) -> Result<Vec<Song>> {
+    let rows = every_track(client, payload, "album").await?;
+    let release_date = str_opt(payload.get("release_date")).trim().to_string();
+    let album_fields = album_artist_fields_of(payload);
+    Ok(songs_from_album_rows(
+        &rows,
+        payload,
+        &album_fields,
+        &release_date,
+    ))
 }
 
 /// Every track of a Deezer album/single/EP, in tracklist order.
@@ -1236,6 +1289,17 @@ pub async fn album_from_id(client: &HttpClient, album_id: &str) -> Result<Vec<So
     .await
 }
 
+/// The `role: 'Main'` contributor names of an album resource, in order -
+/// `test_album_credits_from_id_names_the_main_artists`.
+fn album_main_artists(payload: &Value) -> Vec<String> {
+    array(payload.get("contributors"))
+        .into_iter()
+        .filter(|row| row.is_object() && row.get("role").and_then(Value::as_str) == Some("Main"))
+        .map(|row| str_opt(row.get("name")).trim().to_string())
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
 /// `(album_artist, main_artists, songs)` for a Deezer album.
 pub async fn album_credits_from_id(
     client: &HttpClient,
@@ -1243,12 +1307,7 @@ pub async fn album_credits_from_id(
 ) -> Result<(String, Vec<String>, Vec<Song>)> {
     let payload = get_json(client, &format!("{BASE_URL}/album/{album_id}"), &[]).await?;
     let artist = obj_ref(payload.get("artist"));
-    let main: Vec<String> = array(payload.get("contributors"))
-        .into_iter()
-        .filter(|row| row.is_object() && row.get("role").and_then(Value::as_str) == Some("Main"))
-        .map(|row| str_opt(row.get("name")).trim().to_string())
-        .filter(|name| !name.is_empty())
-        .collect();
+    let main = album_main_artists(&payload);
     let songs = album_songs(client, &payload).await?;
     Ok((
         str_opt(artist.and_then(|a| a.get("name")))
@@ -1518,6 +1577,21 @@ fn finder_song(row: &Value) -> Option<Value> {
     Some(value)
 }
 
+/// The rows of a search page whose main artist is *wanted*, each as a Finder
+/// song - a namesake's row is dropped, the wanted artist's kept
+/// (`test_finder_artist_songs_keeps_only_that_artist_across_pages`).
+fn songs_by_artist_id(rows: &[Value], wanted: &str) -> Vec<Value> {
+    let matching: Vec<Value> = rows
+        .iter()
+        .filter(|row| {
+            row.is_object()
+                && id_str(obj_ref(row.get("artist")).and_then(|a| a.get("id"))) == wanted
+        })
+        .cloned()
+        .collect();
+    map_rows(&matching, finder_song)
+}
+
 /// A search/related artist row: [`chart_artist_release`] plus its fan and
 /// album counts.
 fn finder_artist_row(row: &Value) -> Option<Value> {
@@ -1529,19 +1603,28 @@ fn finder_artist_row(row: &Value) -> Option<Value> {
     Some(release)
 }
 
+/// The track count an album row carries: the `nb_tracks` it states (which is
+/// then remembered for the album, so a later listing that omits it still
+/// answers) or, when it states none, the count already known for that album -
+/// `None` for an album whose count nobody knows yet
+/// (`test_finder_artist_albums_leaves_unknown_track_counts_empty`).
+fn listing_track_count(row: &Value, album_id: &str) -> Option<i64> {
+    match row.get("nb_tracks") {
+        Some(value) if !value.is_null() => {
+            let count = int_opt(Some(value));
+            remember_track_count(album_id, count);
+            Some(count)
+        }
+        _ => cached_track_count(album_id),
+    }
+}
+
 /// An album search row or a row of an artist's albums listing.
 fn finder_album_row(row: &Value, artist_id: &str) -> Option<Value> {
     let artist = obj_ref(row.get("artist"));
     let mut release = artist_release_row(row, str_opt(artist.and_then(|a| a.get("name"))).trim())?;
     let album_id = str_opt(release.get("album_id"));
-    let count = match row.get("nb_tracks") {
-        Some(value) if !value.is_null() => {
-            let count = int_opt(Some(value));
-            remember_track_count(&album_id, count);
-            Some(count)
-        }
-        _ => cached_track_count(&album_id),
-    };
+    let count = listing_track_count(row, &album_id);
     let artist_id_value = match artist.and_then(|a| a.get("id")) {
         Some(value) if truthy(value) => str_of(value),
         _ => artist_id.to_string(),
@@ -1627,14 +1710,7 @@ pub async fn finder_artist_songs(
         url = next_page_url(&page);
         params.clear();
     }
-    let matching: Vec<Value> = rows
-        .into_iter()
-        .filter(|row| {
-            row.is_object()
-                && id_str(obj_ref(row.get("artist")).and_then(|a| a.get("id"))) == wanted
-        })
-        .collect();
-    Ok(map_rows(&matching, finder_song))
+    Ok(songs_by_artist_id(&rows, wanted))
 }
 
 async fn artist_full_or_none(client: &HttpClient, artist_id: &str, lang: &str) -> Option<Value> {
@@ -1720,8 +1796,10 @@ async fn album_track_count(client: &HttpClient, album_id: &str) -> Option<i64> {
     Some(count)
 }
 
-/// `{album_id: track_count}` for up to [`TRACK_COUNTS_MAX_IDS`] album ids.
-pub async fn album_track_counts(client: &HttpClient, album_ids: &[String]) -> Result<Value> {
+/// The album ids worth looking up: trimmed, numeric only, de-duplicated in
+/// order and capped at [`TRACK_COUNTS_MAX_IDS`]
+/// (`test_album_track_counts_ignores_non_numeric_ids`).
+fn numeric_album_ids(album_ids: &[String]) -> Vec<String> {
     let mut ids: Vec<String> = Vec::new();
     for raw in album_ids {
         let id = raw.trim();
@@ -1733,6 +1811,12 @@ pub async fn album_track_counts(client: &HttpClient, album_ids: &[String]) -> Re
         }
     }
     ids.truncate(TRACK_COUNTS_MAX_IDS);
+    ids
+}
+
+/// `{album_id: track_count}` for up to [`TRACK_COUNTS_MAX_IDS`] album ids.
+pub async fn album_track_counts(client: &HttpClient, album_ids: &[String]) -> Result<Value> {
+    let ids = numeric_album_ids(album_ids);
     if ids.is_empty() {
         return Ok(json!({}));
     }
@@ -1745,35 +1829,12 @@ pub async fn album_track_counts(client: &HttpClient, album_ids: &[String]) -> Re
     Ok(Value::Object(counts))
 }
 
-/// A Deezer album with every detail its own resource carries, and its
-/// tracklist as downloadable songs.
-pub async fn finder_album(client: &HttpClient, album_id: &str) -> Result<Value> {
-    let payload = get_json(client, &format!("{BASE_URL}/album/{album_id}"), &[]).await?;
-    let name = {
-        let name = str_opt(payload.get("title")).trim().to_string();
-        if name.is_empty() {
-            album_id.to_string()
-        } else {
-            name
-        }
-    };
+/// A Deezer album resource as the Finder's album panel reads it, without its
+/// `tracks` ([`finder_album`] appends those). `name`/`cover`/`count` are the
+/// panel's own, already resolved - a tracklist row that borrows the album does
+/// not name it (`test_finder_album_maps_details_and_tracks`).
+fn album_details(payload: &Value, album_id: &str, name: &str, cover: &str, count: i64) -> Value {
     let artist = obj_ref(payload.get("artist"));
-    let cover = cover_from_images(&payload, "cover");
-    let mut songs = album_songs(client, &payload).await?;
-    for song in &mut songs {
-        if song.cover_url.is_empty() {
-            song.cover_url = cover.clone();
-        }
-        if song.album_name.is_empty() {
-            song.album_name = name.clone();
-        }
-    }
-    let count = if truthy_opt(payload.get("nb_tracks")) {
-        int_opt(payload.get("nb_tracks"))
-    } else {
-        songs.len() as i64
-    };
-    remember_track_count(album_id, count);
     let release_date = str_opt(payload.get("release_date")).trim().to_string();
     let genres: Vec<String> = array(obj_ref(payload.get("genres")).and_then(|g| g.get("data")))
         .into_iter()
@@ -1795,8 +1856,7 @@ pub async fn finder_album(client: &HttpClient, album_id: &str) -> Result<Value> 
             })
         })
         .collect();
-    let tracks = serde_json::to_value(&songs).unwrap_or_else(|_| json!([]));
-    Ok(json!({
+    json!({
         "album_id": album_id,
         "name": name,
         "artist": str_opt(artist.and_then(|a| a.get("name"))).trim(),
@@ -1815,8 +1875,43 @@ pub async fn finder_album(client: &HttpClient, album_id: &str) -> Result<Value> 
         "url": str_opt(payload.get("link")),
         "contributors": contributors,
         "source": "deezer",
-        "tracks": tracks,
-    }))
+    })
+}
+
+/// A Deezer album with every detail its own resource carries, and its
+/// tracklist as downloadable songs.
+pub async fn finder_album(client: &HttpClient, album_id: &str) -> Result<Value> {
+    let payload = get_json(client, &format!("{BASE_URL}/album/{album_id}"), &[]).await?;
+    let name = {
+        let name = str_opt(payload.get("title")).trim().to_string();
+        if name.is_empty() {
+            album_id.to_string()
+        } else {
+            name
+        }
+    };
+    let cover = cover_from_images(&payload, "cover");
+    let mut songs = album_songs(client, &payload).await?;
+    for song in &mut songs {
+        if song.cover_url.is_empty() {
+            song.cover_url = cover.clone();
+        }
+        if song.album_name.is_empty() {
+            song.album_name = name.clone();
+        }
+    }
+    let count = if truthy_opt(payload.get("nb_tracks")) {
+        int_opt(payload.get("nb_tracks"))
+    } else {
+        songs.len() as i64
+    };
+    remember_track_count(album_id, count);
+    let tracks = serde_json::to_value(&songs).unwrap_or_else(|_| json!([]));
+    let mut details = album_details(&payload, album_id, &name, &cover, count);
+    if let Some(map) = details.as_object_mut() {
+        map.insert("tracks".to_string(), tracks);
+    }
+    Ok(details)
 }
 
 /// [`finder_album`], through [`throttle`].
@@ -2020,6 +2115,76 @@ mod tests {
         let partial = json!({"cover_small": "s", "cover_medium": "m"});
         assert_eq!(cover_from_images(&partial, "cover"), "m");
         assert_eq!(cover_from_images(&json!({}), "cover"), "");
+    }
+
+    // ---- `tests/test_deezer_cover_size.py` (mirror) ----
+
+    /// The four sizes `test_deezer_cover_size.py` builds.
+    fn deezer_all_sizes() -> Value {
+        json!({
+            "cover_small": "https://example.test/56.jpg",
+            "cover_medium": "https://example.test/250.jpg",
+            "cover_big": "https://example.test/500.jpg",
+            "cover_xl": "https://example.test/1000.jpg",
+        })
+    }
+
+    /// Mirrors `test_cover_from_images_picks_smallest_that_meets_the_target`:
+    /// the smallest of Deezer's four fixed sizes that still meets the target,
+    /// or the largest present when nothing does.
+    #[test]
+    fn cover_from_images_picks_smallest_that_meets_the_target() {
+        let sizes = deezer_all_sizes();
+        for (wanted, expected) in [
+            (56, "https://example.test/56.jpg"),
+            (100, "https://example.test/250.jpg"),
+            (250, "https://example.test/250.jpg"),
+            (300, "https://example.test/500.jpg"),
+            (500, "https://example.test/500.jpg"),
+            (600, "https://example.test/1000.jpg"),
+            (1000, "https://example.test/1000.jpg"),
+            (1200, "https://example.test/1000.jpg"),
+        ] {
+            assert_eq!(
+                cover_from_images_at(&sizes, "cover", wanted),
+                expected,
+                "{wanted}"
+            );
+        }
+    }
+
+    /// Mirrors `test_cover_from_images_skips_missing_sizes`: asking for 300
+    /// skips the missing `big` and lands on `xl` rather than giving up.
+    #[test]
+    fn cover_from_images_skips_missing_sizes() {
+        let sizes = json!({
+            "cover_small": "https://example.test/56.jpg",
+            "cover_medium": "https://example.test/250.jpg",
+            "cover_xl": "https://example.test/1000.jpg",
+        });
+        assert_eq!(
+            cover_from_images_at(&sizes, "cover", 300),
+            "https://example.test/1000.jpg"
+        );
+    }
+
+    /// Mirrors `test_cover_from_images_uses_picture_prefix_for_artists`.
+    #[test]
+    fn cover_from_images_uses_picture_prefix_for_artists() {
+        let row = json!({
+            "picture_medium": "https://example.test/artist-250.jpg",
+            "picture_big": "https://example.test/artist-500.jpg",
+        });
+        assert_eq!(
+            cover_from_images_at(&row, "picture", 300),
+            "https://example.test/artist-500.jpg"
+        );
+    }
+
+    /// Mirrors `test_cover_from_images_empty_when_nothing_present`.
+    #[test]
+    fn cover_from_images_empty_when_nothing_present() {
+        assert_eq!(cover_from_images_at(&json!({}), "cover", 300), "");
     }
 
     #[test]
@@ -2230,5 +2395,1308 @@ mod tests {
         assert_eq!(release["release_type"], "Album");
         assert_eq!(release["year"], "2001");
         assert_eq!(release["fans"], 3);
+    }
+
+    // ---- `tests/test_deezer.py` (mirror) ----
+    //
+    // The suite's network half - a request failure returning empty/`None`, the
+    // 429 / quota / unexpected-body refusals of `exact_artist_picture`, the
+    // anonymous-token + GraphQL `fetch_artist_full` walk, and the `_get_json`
+    // error codes - can't be mirrored: `downtify-sources` has no HTTP seam (see
+    // `http.rs`). These cover the pure decisions the artist-search / photo path
+    // makes over a row set.
+
+    const CDN: &str = "https://cdn-images.dzcdn.net/images/artist";
+    const EMPTY_HASH: &str = "d41d8cd98f00b204e9800998ecf8427e";
+
+    /// A search row shaped like the real API's, all four sizes included.
+    fn deezer_row(id: i64, name: &str, fans: Option<i64>, hash: &str) -> Value {
+        let mut row = json!({
+            "id": id,
+            "name": name,
+            "link": format!("https://www.deezer.com/artist/{id}"),
+            "picture_small": format!("{CDN}/{hash}/56x56-000000-80-0-0.jpg"),
+            "picture_medium": format!("{CDN}/{hash}/250x250-000000-80-0-0.jpg"),
+            "picture_big": format!("{CDN}/{hash}/500x500-000000-80-0-0.jpg"),
+            "picture_xl": format!("{CDN}/{hash}/1000x1000-000000-80-0-0.jpg"),
+        });
+        row["nb_fan"] = match fans {
+            Some(fans) => json!(fans),
+            None => Value::Null,
+        };
+        row
+    }
+
+    /// Deezer's real answer for "Survivor": an unknown namesake with only the
+    /// placeholder listing before the real band.
+    fn survivor_rows() -> Vec<Value> {
+        vec![
+            deezer_row(12593709, "Survivor", Some(34), EMPTY_HASH),
+            deezer_row(
+                39,
+                "Survivor",
+                Some(261382),
+                "120fb04f94eca09d46b10bc661eb3044",
+            ),
+            deezer_row(
+                288356791,
+                "Survivor",
+                Some(2),
+                "598a59731b3352ecd083f197911c9193",
+            ),
+        ]
+    }
+
+    /// Mirrors `test_search_artist_maps_picture_xl`.
+    #[test]
+    fn search_artist_maps_picture_xl() {
+        let row = json!({
+            "name": "TestArtist",
+            "picture_xl": "https://example.com/xl.jpg",
+            "picture_big": "https://example.com/big.jpg",
+            "link": "https://www.deezer.com/artist/1",
+        });
+        assert_eq!(
+            search_artist_row(&row).unwrap(),
+            json!({
+                "source": "deezer",
+                "name": "TestArtist",
+                "image_url": "https://example.com/xl.jpg",
+                "url": "https://www.deezer.com/artist/1",
+            })
+        );
+    }
+
+    /// Mirrors `test_search_artist_falls_back_to_smaller_pictures`.
+    #[test]
+    fn search_artist_falls_back_to_smaller_pictures() {
+        let row = json!({
+            "name": "TestArtist",
+            "picture_medium": "https://example.com/medium.jpg",
+        });
+        assert_eq!(
+            search_artist_row(&row).unwrap()["image_url"],
+            "https://example.com/medium.jpg"
+        );
+    }
+
+    /// Mirrors `test_search_artist_skips_rows_without_image`.
+    #[test]
+    fn search_artist_skips_rows_without_image() {
+        assert!(search_artist_row(&json!({"name": "NoPhotoArtist"})).is_none());
+    }
+
+    /// Mirrors `test_search_artist_leaves_out_placeholder_only_artists`.
+    #[test]
+    fn search_artist_leaves_out_placeholder_only_artists() {
+        let results: Vec<Value> = survivor_rows()
+            .iter()
+            .filter_map(search_artist_row)
+            .collect();
+        let urls: Vec<&str> = results
+            .iter()
+            .map(|row| row["url"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            urls,
+            vec![
+                "https://www.deezer.com/artist/39",
+                "https://www.deezer.com/artist/288356791",
+            ]
+        );
+        assert!(
+            results
+                .iter()
+                .all(|row| !row["image_url"].as_str().unwrap().contains(EMPTY_HASH))
+        );
+    }
+
+    /// Mirrors `test_resolve_artist_id_matches_case_insensitively`.
+    #[test]
+    fn resolve_artist_id_matches_case_insensitively() {
+        let rows = vec![
+            json!({"id": 111, "name": "Some Other Band"}),
+            json!({"id": 35, "name": "avril lavigne"}),
+        ];
+        assert_eq!(
+            lookup_artist_id_in(&rows, "Avril Lavigne"),
+            Some("35".to_string())
+        );
+    }
+
+    /// Mirrors `test_resolve_artist_id_no_exact_match_returns_none`.
+    #[test]
+    fn resolve_artist_id_no_exact_match_returns_none() {
+        let rows = vec![json!({"id": 111, "name": "Someone Else"})];
+        assert!(lookup_artist_id_in(&rows, "Avril Lavigne").is_none());
+    }
+
+    /// Mirrors `test_resolve_artist_id_prefers_the_most_popular_namesake`.
+    #[test]
+    fn resolve_artist_id_prefers_the_most_popular_namesake() {
+        assert_eq!(
+            lookup_artist_id_in(&survivor_rows(), "Survivor"),
+            Some("39".to_string())
+        );
+    }
+
+    /// Mirrors `test_resolve_artist_id_a_missing_fan_count_counts_as_zero`.
+    #[test]
+    fn resolve_artist_id_a_missing_fan_count_counts_as_zero() {
+        let rows = vec![
+            deezer_row(1, "Band", None, &"a".repeat(32)),
+            deezer_row(2, "Band", Some(5), &"b".repeat(32)),
+        ];
+        assert_eq!(lookup_artist_id_in(&rows, "Band"), Some("2".to_string()));
+    }
+
+    /// Mirrors `test_resolve_artist_id_ties_keep_the_first_result`.
+    #[test]
+    fn resolve_artist_id_ties_keep_the_first_result() {
+        let rows = vec![
+            deezer_row(1, "Band", Some(9), &"a".repeat(32)),
+            deezer_row(2, "Band", Some(9), &"b".repeat(32)),
+        ];
+        assert_eq!(lookup_artist_id_in(&rows, "Band"), Some("1".to_string()));
+    }
+
+    /// Mirrors `test_exact_artist_picture_picks_the_real_band_not_the_placeholder`.
+    #[test]
+    fn exact_artist_picture_picks_the_real_band_not_the_placeholder() {
+        assert_eq!(
+            exact_artist_picture_in(&survivor_rows(), "Survivor"),
+            Some(format!(
+                "{CDN}/120fb04f94eca09d46b10bc661eb3044/250x250-000000-80-0-0.jpg"
+            ))
+        );
+    }
+
+    /// Mirrors `test_exact_artist_picture_is_none_when_the_artist_only_has_a_placeholder`.
+    #[test]
+    fn exact_artist_picture_is_none_when_the_artist_only_has_a_placeholder() {
+        let rows = vec![deezer_row(12593709, "Survivor", Some(34), EMPTY_HASH)];
+        assert!(exact_artist_picture_in(&rows, "Survivor").is_none());
+    }
+
+    /// Mirrors `test_exact_artist_picture_never_swaps_in_a_lesser_namesakes_face`:
+    /// the most popular namesake has no photo, a fanless one does - the face
+    /// must not be shown under the real artist's name.
+    #[test]
+    fn exact_artist_picture_never_swaps_in_a_lesser_namesakes_face() {
+        let rows = vec![
+            deezer_row(1, "Band", Some(100000), EMPTY_HASH),
+            deezer_row(2, "Band", Some(3), &"c".repeat(32)),
+        ];
+        assert!(exact_artist_picture_in(&rows, "Band").is_none());
+    }
+
+    /// Mirrors `test_exact_artist_picture_placeholder_is_recognised_at_any_size`.
+    #[test]
+    fn exact_artist_picture_placeholder_is_recognised_at_any_size() {
+        let mut row = deezer_row(1, "Band", Some(10), EMPTY_HASH);
+        row["picture_xl"] = json!("");
+        row["picture_big"] = json!("");
+        assert!(exact_artist_picture_in(&[row], "Band").is_none());
+    }
+
+    /// Mirrors `test_resolve_artist_id_finds_the_artist_by_the_name_the_disk_kept`.
+    #[test]
+    fn resolve_artist_id_finds_the_artist_by_the_name_the_disk_kept() {
+        let rows = vec![deezer_row(115, "AC/DC", Some(5000), &"a".repeat(32))];
+        assert_eq!(lookup_artist_id_in(&rows, "ACDC"), Some("115".to_string()));
+    }
+
+    /// Mirrors `test_exact_artist_picture_finds_the_artist_by_the_name_the_disk_kept`.
+    #[test]
+    fn exact_artist_picture_finds_the_artist_by_the_name_the_disk_kept() {
+        let rows = vec![deezer_row(115, "AC/DC", Some(5000), &"a".repeat(32))];
+        assert_eq!(
+            exact_artist_picture_in(&rows, "ACDC"),
+            Some(format!(
+                "{CDN}/{}/250x250-000000-80-0-0.jpg",
+                "a".repeat(32)
+            ))
+        );
+    }
+
+    /// Mirrors `test_the_most_popular_namesake_wins_across_spellings`.
+    #[test]
+    fn the_most_popular_namesake_wins_across_spellings() {
+        let rows = vec![
+            deezer_row(1, "ACDC", Some(10), &"b".repeat(32)),
+            deezer_row(115, "AC/DC", Some(9000), &"a".repeat(32)),
+        ];
+        assert_eq!(lookup_artist_id_in(&rows, "AC/DC"), Some("115".to_string()));
+    }
+
+    /// Mirrors `test_a_different_artist_is_not_matched_by_the_disk_name`.
+    #[test]
+    fn a_different_artist_is_not_matched_by_the_disk_name() {
+        let rows = vec![deezer_row(2, "ACDC Tribute", Some(1), &"c".repeat(32))];
+        assert!(lookup_artist_id_in(&rows, "AC/DC").is_none());
+    }
+
+    /// Mirrors `test_a_name_with_nothing_left_makes_no_request`: the blank-name
+    /// guard both `search_artist`, `resolve_artist_id` and
+    /// `exact_artist_picture` check before any request.
+    #[test]
+    fn a_name_with_nothing_left_makes_no_request() {
+        for name in ["???", "///", "  "] {
+            assert!(file_name_key(name).is_empty(), "{name:?} should fold empty");
+            assert!(name.trim().is_empty() || file_name_key(name).is_empty());
+        }
+    }
+
+    /// Mirrors `test_fetch_chart_maps_every_section`: the four section mappers
+    /// over the real chart payload, incl. the row without an id being skipped.
+    #[test]
+    fn fetch_chart_maps_every_section() {
+        let payload = json!({
+            "tracks": {
+                "data": [
+                    {
+                        "id": 111,
+                        "title": "Chart Track",
+                        "link": "https://www.deezer.com/track/111",
+                        "duration": 200,
+                        "explicit_lyrics": true,
+                        "preview": "https://cdnt-preview.dzcdn.net/api/1/track111.mp3",
+                        "artist": {"id": 1, "name": "Main Artist"},
+                        "album": {
+                            "title": "Chart Album",
+                            "cover_xl": "https://example.com/album-xl.jpg",
+                            "cover_big": "https://example.com/album-big.jpg"
+                        },
+                        "contributors": [
+                            {"name": "Main Artist"},
+                            {"name": "Featured Artist"}
+                        ]
+                    },
+                    {"title": "No id", "artist": {"name": "Nobody"}}
+                ]
+            },
+            "albums": {
+                "data": [
+                    {
+                        "id": 222,
+                        "title": "Chart Album",
+                        "link": "https://www.deezer.com/album/222",
+                        "cover_xl": "https://example.com/album2-xl.jpg",
+                        "artist": {"name": "Album Artist"}
+                    }
+                ]
+            },
+            "artists": {
+                "data": [
+                    {
+                        "id": 333,
+                        "name": "Chart Artist",
+                        "link": "https://www.deezer.com/artist/333",
+                        "picture_xl": "https://example.com/artist-xl.jpg"
+                    },
+                    {
+                        "id": 444,
+                        "name": "No Photo Artist",
+                        "link": "https://www.deezer.com/artist/444",
+                        "picture_xl": format!("https://e-cdns-images.dzcdn.net/images/artist/{EMPTY_HASH}/250x250.jpg")
+                    }
+                ]
+            },
+            "playlists": {
+                "data": [
+                    {
+                        "id": 555,
+                        "title": "Chart Playlist",
+                        "link": "https://www.deezer.com/playlist/555",
+                        "picture_xl": "https://example.com/playlist-xl.jpg",
+                        "user": {"name": "Editor Deezer"}
+                    }
+                ]
+            }
+        });
+
+        assert_eq!(
+            chart_section(&payload, "tracks", chart_track_song),
+            vec![json!({
+                "song_id": "deezer-111",
+                "name": "Chart Track",
+                "artists": ["Main Artist", "Featured Artist"],
+                "album_name": "Chart Album",
+                "cover_url": "https://example.com/album-xl.jpg",
+                "duration": 200,
+                "url": "https://www.deezer.com/track/111",
+                "preview_url": "https://cdnt-preview.dzcdn.net/api/1/track111.mp3",
+                "explicit": true,
+                "year": "",
+                "release_date": "",
+                "source": "deezer",
+            })]
+        );
+        assert_eq!(
+            chart_section(&payload, "albums", chart_album_release),
+            vec![json!({
+                "album_id": "222",
+                "name": "Chart Album",
+                "artist": "Album Artist",
+                "cover_url": "https://example.com/album2-xl.jpg",
+                "url": "https://www.deezer.com/album/222",
+                "source": "deezer",
+            })]
+        );
+        // The placeholder-picture artist keeps its id/name/url but no cover_url.
+        assert_eq!(
+            chart_section(&payload, "artists", chart_artist_release),
+            vec![
+                json!({
+                    "artist_id": "333",
+                    "name": "Chart Artist",
+                    "cover_url": "https://example.com/artist-xl.jpg",
+                    "url": "https://www.deezer.com/artist/333",
+                    "source": "deezer",
+                }),
+                json!({
+                    "artist_id": "444",
+                    "name": "No Photo Artist",
+                    "cover_url": "",
+                    "url": "https://www.deezer.com/artist/444",
+                    "source": "deezer",
+                }),
+            ]
+        );
+        assert_eq!(
+            chart_section(&payload, "playlists", chart_playlist_release),
+            vec![json!({
+                "playlist_id": "555",
+                "name": "Chart Playlist",
+                "owner": "Editor Deezer",
+                "cover_url": "https://example.com/playlist-xl.jpg",
+                "url": "https://www.deezer.com/playlist/555",
+                "source": "deezer",
+            })]
+        );
+    }
+
+    /// Mirrors `test_fetch_chart_track_without_preview_has_empty_preview_url`.
+    #[test]
+    fn fetch_chart_track_without_preview_has_empty_preview_url() {
+        let track = chart_track_song(&json!({
+            "id": 111,
+            "title": "No Preview",
+            "artist": {"name": "Someone"},
+        }))
+        .unwrap();
+        assert_eq!(track["preview_url"], "");
+    }
+
+    /// Mirrors `test_fetch_chart_clamps_limit`: the chart window is capped at 50.
+    #[test]
+    fn fetch_chart_clamps_limit() {
+        assert_eq!(999usize.clamp(1, CHART_LIMIT_MAX), 50);
+        assert_eq!(0usize.clamp(1, CHART_LIMIT_MAX), 1);
+        assert_eq!(30usize.clamp(1, CHART_LIMIT_MAX), 30);
+    }
+
+    // ---- `tests/test_deezer_resolve.py` (mirror) ----
+    //
+    // The suite's network half - the missing-track / request-failure refusals
+    // of `track_from_id`, its album lookup, the sequenced `httpx.get` fakes
+    // that drive pagination, and `enrich ... when deezer fails` - can't be
+    // mirrored: `downtify-sources` has no HTTP seam (see `http.rs`). These
+    // cover the pure decisions the URL / album / playlist / artist resolvers
+    // and the enrich step make over their rows.
+
+    fn strings(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_string()).collect()
+    }
+
+    fn song_names(songs: &[Song]) -> Vec<String> {
+        songs.iter().map(|song| song.name.clone()).collect()
+    }
+
+    fn track_rows(payload: &Value) -> Vec<Value> {
+        array(payload.get("tracks").and_then(|tracks| tracks.get("data")))
+    }
+
+    /// `_TRACK_PAYLOAD`: a full Deezer track resource.
+    fn track_payload() -> Value {
+        json!({
+            "id": 111,
+            "title": "Track Title",
+            "link": "https://www.deezer.com/track/111",
+            "duration": 200,
+            "track_position": 3,
+            "release_date": "2024-05-01",
+            "explicit_lyrics": true,
+            "preview": "https://cdnt-preview.dzcdn.net/track111.mp3",
+            "artist": {"name": "Main Artist"},
+            "contributors": [{"name": "Main Artist"}, {"name": "Featured Artist"}],
+            "album": {
+                "title": "Track Album",
+                "cover_xl": "https://example.com/cover-xl.jpg",
+            },
+        })
+    }
+
+    /// `_album_track_row`: a row as an album answer embeds it.
+    fn album_track_row(track_id: i64, title: &str, artist: &str) -> Value {
+        json!({
+            "id": track_id,
+            "title": title,
+            "link": format!("https://www.deezer.com/track/{track_id}"),
+            "duration": 180,
+            "explicit_lyrics": false,
+            "preview": format!("https://cdnt-preview.dzcdn.net/{track_id}.mp3"),
+            "artist": {"name": artist},
+            "album": {
+                "title": "The Album",
+                "cover_xl": "https://example.com/album-xl.jpg",
+            },
+        })
+    }
+
+    /// `_tracklist_row`: a row of `GET /album/{id}/tracks` - as the embedded
+    /// rows, with its place on the album and without the album.
+    fn tracklist_row(track_id: i64, title: &str, artist: &str) -> Value {
+        let mut row = album_track_row(track_id, title, artist);
+        row.as_object_mut().unwrap().remove("album");
+        row["disk_number"] = json!(1);
+        row["track_position"] = json!(track_id);
+        row
+    }
+
+    /// `_album_payload`: two tracks by two artists, an album owner.
+    fn album_payload(artist: Value) -> Value {
+        json!({
+            "title": "The Album",
+            "release_date": "2023-01-15",
+            "artist": artist,
+            "tracks": {"data": [
+                album_track_row(1, "First", "Main Artist"),
+                album_track_row(2, "Second", "Other Artist"),
+            ]},
+        })
+    }
+
+    /// `_long_album`: 38 tracks, the first 25 embedded and no `next`, plus the
+    /// rest of its tracklist.
+    fn long_album() -> (Value, Value) {
+        let album = json!({
+            "id": 999,
+            "title": "The Album",
+            "release_date": "2023-01-15",
+            "nb_tracks": 38,
+            "cover_xl": "https://example.com/album-xl.jpg",
+            "tracks": {
+                "data": (1..=25)
+                    .map(|n| album_track_row(n, &format!("Track {n}"), "Album Artist"))
+                    .collect::<Vec<_>>(),
+            },
+        });
+        let rest = json!({
+            "data": (26..=38)
+                .map(|n| tracklist_row(n, &format!("Track {n}"), "Album Artist"))
+                .collect::<Vec<_>>(),
+            "total": 38,
+        });
+        (album, rest)
+    }
+
+    /// `_playlist_track_row`: a playlist row, whose album sub-object carries no
+    /// release date.
+    fn playlist_track_row(track_id: i64, title: &str) -> Value {
+        json!({
+            "id": track_id,
+            "title": title,
+            "link": format!("https://www.deezer.com/track/{track_id}"),
+            "duration": 210,
+            "explicit_lyrics": false,
+            "preview": format!("https://cdnt-preview.dzcdn.net/{track_id}.mp3"),
+            "artist": {"name": format!("Artist {track_id}")},
+            "album": {
+                "title": format!("Album {track_id}"),
+                "cover_xl": format!("https://example.com/{track_id}.jpg"),
+            },
+        })
+    }
+
+    /// `album_from_id`'s pure core: the numbered songs of an already-fetched
+    /// album answer.
+    fn album_songs_of(payload: &Value) -> Vec<Song> {
+        let release_date = str_opt(payload.get("release_date")).trim().to_string();
+        songs_from_album_rows(
+            &track_rows(payload),
+            payload,
+            &album_artist_fields_of(payload),
+            &release_date,
+        )
+    }
+
+    /// Mirrors `test_parse_deezer_url_matches_every_kind`.
+    #[test]
+    fn parse_deezer_url_matches_every_kind() {
+        for (url, expected) in [
+            ("https://www.deezer.com/track/123", ("track", "123")),
+            ("https://deezer.com/album/456", ("album", "456")),
+            (
+                "https://www.deezer.com/br/playlist/789",
+                ("playlist", "789"),
+            ),
+            ("http://www.deezer.com/us/artist/321", ("artist", "321")),
+            (
+                "Check this out: https://www.deezer.com/track/999 nice song",
+                ("track", "999"),
+            ),
+        ] {
+            assert_eq!(
+                parse_deezer_url(url),
+                Some((expected.0.to_string(), expected.1.to_string())),
+                "{url}"
+            );
+        }
+    }
+
+    /// Mirrors `test_parse_deezer_url_rejects_non_deezer_links`.
+    #[test]
+    fn parse_deezer_url_rejects_non_deezer_links() {
+        for url in [
+            "",
+            "https://open.spotify.com/track/123",
+            "https://music.youtube.com/watch?v=abc",
+            "https://deezer.page.link/abc123",
+            "not a url at all",
+        ] {
+            assert_eq!(parse_deezer_url(url), None, "{url}");
+        }
+    }
+
+    /// Mirrors `test_track_from_id_maps_full_track`: `track_position` becomes
+    /// the track number.
+    #[test]
+    fn track_from_id_maps_full_track() {
+        let row = track_payload();
+        let song = song_from_full_track(&row, int_opt(row.get("track_position")), 0, "").unwrap();
+        assert_eq!(song.song_id, "deezer-111");
+        assert_eq!(song.name, "Track Title");
+        assert_eq!(song.artists, strings(&["Main Artist", "Featured Artist"]));
+        assert_eq!(song.album_name, "Track Album");
+        assert_eq!(song.cover_url, "https://example.com/cover-xl.jpg");
+        assert_eq!(song.duration, 200);
+        assert_eq!(song.url, "https://www.deezer.com/track/111");
+        assert_eq!(
+            song.preview_url.as_deref(),
+            Some("https://cdnt-preview.dzcdn.net/track111.mp3")
+        );
+        assert!(song.explicit);
+        assert_eq!(song.year, "2024");
+        assert_eq!(song.release_date, "2024-05-01");
+        assert_eq!(song.source, "deezer");
+        assert_eq!(song.track_number, Some(3));
+    }
+
+    /// Mirrors `test_album_from_id_numbers_tracks_in_order`.
+    #[test]
+    fn album_from_id_numbers_tracks_in_order() {
+        let payload = json!({
+            "title": "The Album",
+            "release_date": "2023-01-15",
+            "tracks": {"data": [
+                album_track_row(1, "First", "Album Artist"),
+                album_track_row(2, "Second", "Album Artist"),
+            ]},
+        });
+        let songs = album_songs_of(&payload);
+        assert_eq!(song_names(&songs), strings(&["First", "Second"]));
+        assert_eq!(
+            songs
+                .iter()
+                .map(|s| s.track_number.unwrap())
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert!(songs.iter().all(|s| s.album_track_total == Some(2)));
+        // The album's own release date fills in every track's.
+        assert!(songs.iter().all(|s| s.year == "2023"));
+    }
+
+    /// Mirrors `test_album_credits_from_id_names_the_main_artists`.
+    #[test]
+    fn album_credits_from_id_names_the_main_artists() {
+        let payload = json!({
+            "title": "$ome $exy $ongs 4 U",
+            "release_date": "2025-02-14",
+            "artist": {"id": 1, "name": "PARTYNEXTDOOR"},
+            "contributors": [
+                {"name": "PARTYNEXTDOOR", "role": "Main"},
+                {"name": "Drake", "role": "Main"},
+                {"name": "A Producer", "role": "Featured"},
+            ],
+            "tracks": {"data": [album_track_row(1, "CN TOWER", "PARTYNEXTDOOR")]},
+        });
+        let owner = str_opt(obj_ref(payload.get("artist")).and_then(|a| a.get("name")))
+            .trim()
+            .to_string();
+        assert_eq!(owner, "PARTYNEXTDOOR");
+        assert_eq!(
+            album_main_artists(&payload),
+            strings(&["PARTYNEXTDOOR", "Drake"])
+        );
+        let songs = album_songs_of(&payload);
+        assert_eq!(song_names(&songs), strings(&["CN TOWER"]));
+        assert_eq!(songs[0].album_artist.as_deref(), Some("PARTYNEXTDOOR"));
+    }
+
+    /// Mirrors `test_album_from_id_tags_every_track_with_the_album_artist`.
+    #[test]
+    fn album_from_id_tags_every_track_with_the_album_artist() {
+        let payload = album_payload(json!({"id": 77, "name": "Main Artist"}));
+        let songs = album_songs_of(&payload);
+        assert!(
+            songs
+                .iter()
+                .all(|s| s.album_artist.as_deref() == Some("Main Artist"))
+        );
+        assert!(songs.iter().all(|s| !s.compilation.unwrap_or(false)));
+    }
+
+    /// Mirrors `test_album_from_id_spots_various_artists_by_id_not_name`.
+    #[test]
+    fn album_from_id_spots_various_artists_by_id_not_name() {
+        let payload = album_payload(json!({"id": 5080, "name": "Vários intérpretes"}));
+        let songs = album_songs_of(&payload);
+        assert!(
+            songs
+                .iter()
+                .all(|s| s.album_artist.as_deref() == Some("Various Artists"))
+        );
+        assert!(songs.iter().all(|s| s.compilation == Some(true)));
+    }
+
+    /// Mirrors `test_album_from_id_skips_rows_without_artist`.
+    #[test]
+    fn album_from_id_skips_rows_without_artist() {
+        let payload = json!({
+            "title": "The Album",
+            "release_date": "",
+            "tracks": {"data": [{"id": 1, "title": "No Artist"}]},
+        });
+        assert!(album_songs_of(&payload).is_empty());
+    }
+
+    /// Mirrors `test_album_rows_are_flagged_for_their_guest_artists`.
+    #[test]
+    fn album_rows_are_flagged_for_their_guest_artists() {
+        let payload = album_payload(json!({"id": 77, "name": "Main Artist"}));
+        let songs = album_songs_of(&payload);
+        assert!(songs.iter().all(|s| s.artists_unverified == Some(true)));
+    }
+
+    /// Mirrors `test_a_full_track_is_not_flagged`.
+    #[test]
+    fn a_full_track_is_not_flagged() {
+        let row = track_payload();
+        let song = song_from_full_track(&row, 3, 0, "").unwrap();
+        assert_eq!(song.artists_unverified, None);
+    }
+
+    /// Mirrors `test_playlist_page_returns_official_image_with_no_extra_request`.
+    #[test]
+    fn playlist_page_returns_official_image_with_no_extra_request() {
+        let payload = json!({
+            "title": "Acoustic collection",
+            "picture_xl": "https://example.test/playlist.jpg",
+            "tracks": {"data": [album_track_row(1, "First", "Album Artist")]},
+        });
+        let name = str_opt(payload.get("title")).trim().to_string();
+        let songs: Vec<Song> = track_rows(&payload)
+            .iter()
+            .filter_map(|row| song_from_full_track(row, 0, 0, ""))
+            .collect();
+        assert_eq!(name, "Acoustic collection");
+        assert_eq!(
+            cover_from_images(&payload, "picture"),
+            "https://example.test/playlist.jpg"
+        );
+        assert_eq!(song_names(&songs), strings(&["First"]));
+    }
+
+    /// Mirrors `test_playlist_page_without_image_does_not_claim_an_album_cover`.
+    #[test]
+    fn playlist_page_without_image_does_not_claim_an_album_cover() {
+        let payload = json!({
+            "title": "Mix",
+            "tracks": {"data": [album_track_row(1, "First", "Album Artist")]},
+        });
+        assert!(cover_from_images(&payload, "picture").is_empty());
+    }
+
+    /// Mirrors `test_playlist_info_and_tracks_does_not_number_tracks`.
+    #[test]
+    fn playlist_info_and_tracks_does_not_number_tracks() {
+        let payload = json!({
+            "title": "My Playlist",
+            "tracks": {"data": [
+                playlist_track_row(1, "Song One"),
+                playlist_track_row(2, "Song Two"),
+            ]},
+        });
+        let name = str_opt(payload.get("title")).trim().to_string();
+        let songs: Vec<Song> = track_rows(&payload)
+            .iter()
+            .filter_map(|row| song_from_full_track(row, 0, 0, ""))
+            .collect();
+        assert_eq!(name, "My Playlist");
+        assert_eq!(song_names(&songs), strings(&["Song One", "Song Two"]));
+        // A playlist position is never a track's real album track number.
+        assert!(songs.iter().all(|s| s.track_number.is_none()));
+        assert!(songs.iter().all(|s| s.album_track_total.is_none()));
+        assert!(songs.iter().all(|s| s.year.is_empty()));
+    }
+
+    /// Mirrors `test_playlist_info_and_tracks_follows_pagination`.
+    #[test]
+    fn playlist_info_and_tracks_follows_pagination() {
+        let first = json!({
+            "title": "Long Playlist",
+            "tracks": {
+                "data": [playlist_track_row(1, "Track 1")],
+                "next": "https://api.deezer.com/playlist/555/tracks?index=1",
+            },
+        });
+        let second_page = json!({"data": [playlist_track_row(2, "Track 2")]});
+        // `paginate_tracks` follows the `next` of the `tracks` sub-object.
+        assert_eq!(
+            next_page_url(first.get("tracks").unwrap()),
+            Some("https://api.deezer.com/playlist/555/tracks?index=1".to_string())
+        );
+        let mut rows = track_rows(&first);
+        rows.extend(array(second_page.get("data")));
+        let songs: Vec<Song> = rows
+            .iter()
+            .filter_map(|row| song_from_full_track(row, 0, 0, ""))
+            .collect();
+        assert_eq!(song_names(&songs), strings(&["Track 1", "Track 2"]));
+    }
+
+    /// Mirrors `test_playlist_reads_the_tracks_the_playlist_answer_leaves_out`.
+    #[test]
+    fn playlist_reads_the_tracks_the_playlist_answer_leaves_out() {
+        let first = json!({
+            "id": 555,
+            "title": "Very Long Playlist",
+            "nb_tracks": 3,
+            "tracks": {"data": [
+                playlist_track_row(1, "Track 1"),
+                playlist_track_row(2, "Track 2"),
+            ]},
+        });
+        let rest = json!({"data": [playlist_track_row(3, "Track 3")], "total": 3});
+        assert_eq!(
+            tracklist_rest_request("playlist", &first, 2),
+            Some(("https://api.deezer.com/playlist/555/tracks".to_string(), 2))
+        );
+        let mut rows = track_rows(&first);
+        rows.extend(array(rest.get("data")));
+        let songs: Vec<Song> = rows
+            .iter()
+            .filter_map(|row| song_from_full_track(row, 0, 0, ""))
+            .collect();
+        assert_eq!(
+            song_names(&songs),
+            strings(&["Track 1", "Track 2", "Track 3"])
+        );
+    }
+
+    /// Mirrors `test_playlist_cover_url_from_id_uses_picture_fields`.
+    #[test]
+    fn playlist_cover_url_from_id_uses_picture_fields() {
+        let payload = json!({
+            "title": "My Playlist",
+            "picture_xl": "https://example.com/playlist-xl.jpg",
+            "picture_big": "https://example.com/playlist-big.jpg",
+        });
+        assert_eq!(
+            cover_from_images(&payload, "picture"),
+            "https://example.com/playlist-xl.jpg"
+        );
+    }
+
+    /// Mirrors `test_album_from_id_follows_pagination`.
+    #[test]
+    fn album_from_id_follows_pagination() {
+        let first = json!({
+            "title": "Big Album",
+            "release_date": "",
+            "tracks": {
+                "data": [album_track_row(1, "Track 1", "Album Artist")],
+                "next": "https://api.deezer.com/album/999/tracks?index=1",
+            },
+        });
+        let second_page = json!({"data": [album_track_row(2, "Track 2", "Album Artist")]});
+        // `paginate_tracks` follows the `next` of the `tracks` sub-object.
+        assert_eq!(
+            next_page_url(first.get("tracks").unwrap()),
+            Some("https://api.deezer.com/album/999/tracks?index=1".to_string())
+        );
+        let mut rows = track_rows(&first);
+        rows.extend(array(second_page.get("data")));
+        let songs = songs_from_album_rows(&rows, &first, &album_artist_fields_of(&first), "");
+        assert_eq!(song_names(&songs), strings(&["Track 1", "Track 2"]));
+        assert_eq!(
+            songs
+                .iter()
+                .map(|s| s.track_number.unwrap())
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert!(songs.iter().all(|s| s.album_track_total == Some(2)));
+    }
+
+    /// Mirrors `test_album_from_id_reads_the_tracks_the_album_answer_leaves_out`.
+    #[test]
+    fn album_from_id_reads_the_tracks_the_album_answer_leaves_out() {
+        let (album, rest) = long_album();
+        // The answer embeds 25 of 38 and offers no `next`; the rest is asked
+        // for by index (the `limit` stays Deezer's playlist page size).
+        assert_eq!(
+            tracklist_rest_request("album", &album, 25),
+            Some(("https://api.deezer.com/album/999/tracks".to_string(), 25))
+        );
+        let mut rows = track_rows(&album);
+        rows.extend(array(rest.get("data")));
+        let songs =
+            songs_from_album_rows(&rows, &album, &album_artist_fields_of(&album), "2023-01-15");
+        assert_eq!(songs.len(), 38);
+        assert_eq!(
+            song_names(&songs),
+            (1..=38).map(|n| format!("Track {n}")).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            songs
+                .iter()
+                .map(|s| s.track_number.unwrap())
+                .collect::<Vec<_>>(),
+            (1..=38).collect::<Vec<_>>()
+        );
+        assert!(songs.iter().all(|s| s.album_track_total == Some(38)));
+    }
+
+    /// Mirrors `test_album_tracks_read_from_the_tracklist_are_the_albums`.
+    #[test]
+    fn album_tracks_read_from_the_tracklist_are_the_albums() {
+        let (album, rest) = long_album();
+        let mut rows = track_rows(&album);
+        rows.extend(array(rest.get("data")));
+        let songs =
+            songs_from_album_rows(&rows, &album, &album_artist_fields_of(&album), "2023-01-15");
+        let last = songs.last().unwrap();
+        assert_eq!(last.name, "Track 38");
+        assert_eq!(last.album_name, "The Album");
+        assert_eq!(last.cover_url, "https://example.com/album-xl.jpg");
+        assert_eq!(last.year, "2023");
+    }
+
+    /// Mirrors `test_album_from_id_asks_once_when_the_answer_holds_every_track`.
+    #[test]
+    fn album_from_id_asks_once_when_the_answer_holds_every_track() {
+        let (mut album, _rest) = long_album();
+        album["nb_tracks"] = json!(25);
+        assert_eq!(tracklist_rest_request("album", &album, 25), None);
+    }
+
+    /// Mirrors `test_artist_page_from_id_fills_in_the_artist_name`.
+    #[test]
+    fn artist_page_from_id_fills_in_the_artist_name() {
+        let artist_payload = json!({
+            "name": "The Artist",
+            "picture_xl": "https://example.com/artist-xl.jpg",
+        });
+        let albums_payload = json!({"data": [
+            {
+                "id": 1,
+                "title": "Album One",
+                "cover_xl": "https://example.com/album1-xl.jpg",
+                "release_date": "2022-06-01",
+                "record_type": "album",
+                "link": "https://www.deezer.com/album/1",
+            },
+            {
+                "id": 2,
+                "title": "Single One",
+                "cover_xl": "https://example.com/album2-xl.jpg",
+                "release_date": "2021-01-01",
+                "record_type": "single",
+                "link": "https://www.deezer.com/album/2",
+            },
+        ]});
+        let name = str_opt(artist_payload.get("name")).trim().to_string();
+        assert_eq!(name, "The Artist");
+        assert_eq!(
+            cover_from_images(&artist_payload, "picture"),
+            "https://example.com/artist-xl.jpg"
+        );
+        let releases: Vec<Value> = array(albums_payload.get("data"))
+            .iter()
+            .filter_map(|row| artist_release_row(row, &name))
+            .collect();
+        assert_eq!(
+            releases,
+            vec![
+                json!({
+                    "album_id": "1",
+                    "name": "Album One",
+                    "artist": "The Artist",
+                    "cover_url": "https://example.com/album1-xl.jpg",
+                    "year": "2022",
+                    "release_date": "2022-06-01",
+                    "explicit": false,
+                    "url": "https://www.deezer.com/album/1",
+                    "source": "deezer",
+                    "release_type": "Album",
+                }),
+                json!({
+                    "album_id": "2",
+                    "name": "Single One",
+                    "artist": "The Artist",
+                    "cover_url": "https://example.com/album2-xl.jpg",
+                    "year": "2021",
+                    "release_date": "2021-01-01",
+                    "explicit": false,
+                    "url": "https://www.deezer.com/album/2",
+                    "source": "deezer",
+                    "release_type": "Single",
+                }),
+            ]
+        );
+    }
+
+    /// Mirrors `test_artist_page_from_id_follows_album_pagination`.
+    #[test]
+    fn artist_page_from_id_follows_album_pagination() {
+        let first = json!({
+            "data": [{"id": 1, "title": "A1", "link": "https://x/1"}],
+            "next": "https://api.deezer.com/artist/7/albums?index=100",
+        });
+        let second_page = json!({"data": [{"id": 2, "title": "A2", "link": "https://x/2"}]});
+        assert_eq!(
+            next_page_url(&first),
+            Some("https://api.deezer.com/artist/7/albums?index=100".to_string())
+        );
+        let mut rows = array(first.get("data"));
+        rows.extend(array(second_page.get("data")));
+        let names: Vec<String> = rows
+            .iter()
+            .filter_map(|row| artist_release_row(row, "Prolific Artist"))
+            .map(|release| release["name"].as_str().unwrap_or_default().to_string())
+            .collect();
+        assert_eq!(names, strings(&["A1", "A2"]));
+    }
+
+    /// Mirrors `test_artist_top_songs_from_id_maps_ranked_tracks`.
+    #[test]
+    fn artist_top_songs_from_id_maps_ranked_tracks() {
+        let top_payload = json!({"data": [
+            album_track_row(1, "Hit Song", "The Artist"),
+            album_track_row(2, "Another Hit", "The Artist"),
+        ]});
+        let songs: Vec<Song> = array(top_payload.get("data"))
+            .iter()
+            .filter_map(|row| song_from_full_track(row, 0, 0, ""))
+            .collect();
+        assert_eq!(song_names(&songs), strings(&["Hit Song", "Another Hit"]));
+        assert_eq!(TOP_SONGS_LIMIT, 50);
+    }
+
+    /// Mirrors `test_track_from_id_looks_up_its_album_artist`.
+    #[test]
+    fn track_from_id_looks_up_its_album_artist() {
+        let row = track_payload();
+        let mut song = song_from_full_track(&row, 3, 0, "").unwrap();
+        let album = json!({"id": 5, "artist": {"id": 5080, "name": "Vários intérpretes"}});
+        song.set_album_artist_fields(&album_artist_fields_of(&album));
+        assert_eq!(song.album_artist.as_deref(), Some("Various Artists"));
+        assert_eq!(song.compilation, Some(true));
+        assert_eq!(song.artists, strings(&["Main Artist", "Featured Artist"]));
+    }
+
+    /// Mirrors `test_track_from_id_survives_a_failed_album_lookup`: no album
+    /// lookup means no album-artist fields, and the track survives.
+    #[test]
+    fn track_from_id_survives_a_failed_album_lookup() {
+        let row = track_payload();
+        let song = song_from_full_track(&row, 3, 0, "").unwrap();
+        assert_eq!(song.name, "Track Title");
+        assert_eq!(song.album_artist, None);
+    }
+
+    /// Mirrors `test_enrich_reads_every_artist_from_the_track`.
+    #[test]
+    fn enrich_reads_every_artist_from_the_track() {
+        let song = Song {
+            song_id: "deezer-111".to_string(),
+            source: "deezer".to_string(),
+            artists: strings(&["Main Artist"]),
+            artists_unverified: Some(true),
+            ..Song::default()
+        };
+        assert!(is_sparse_deezer_song(&song));
+        let out = with_credited_artists(&song, &track_payload());
+        assert_eq!(out.artists, strings(&["Main Artist", "Featured Artist"]));
+        assert_eq!(out.artists_unverified, None);
+    }
+
+    /// Mirrors `test_enrich_leaves_other_songs_alone`.
+    #[test]
+    fn enrich_leaves_other_songs_alone() {
+        let full = Song {
+            song_id: "deezer-111".to_string(),
+            source: "deezer".to_string(),
+            artists: strings(&["A"]),
+            ..Song::default()
+        };
+        let other = Song {
+            song_id: "abc".to_string(),
+            source: "spotify".to_string(),
+            artists: strings(&["A"]),
+            artists_unverified: Some(true),
+            ..Song::default()
+        };
+        assert!(!is_sparse_deezer_song(&full));
+        assert!(!is_sparse_deezer_song(&other));
+    }
+
+    // ---- `tests/test_deezer_finder.py` (mirror) ----
+    //
+    // The Finder's Deezer helpers: the free-text search mapping, the artist
+    // profile and the album panel. The suite's network half - the multi-URL
+    // `httpx.get` table (a fixed order the helpers don't rely on), the
+    // blank-query / blank-input "no request" cases, the "extras fail quietly"
+    // fallbacks, the bounded page walk and the request-failure refusals - can't
+    // be mirrored: `downtify-sources` has no HTTP seam (see `http.rs`). These
+    // cover the pure per-row decisions the async shells are built from.
+
+    /// `_PLACEHOLDER` - Deezer's grey "no photo" artist face.
+    const FINDER_PLACEHOLDER: &str = concat!(
+        "https://cdn-images.dzcdn.net/images/artist/",
+        "d41d8cd98f00b204e9800998ecf8427e/1000x1000.jpg"
+    );
+
+    /// `_track_row` - a Finder search/top track row.
+    fn finder_track_row(track_id: i64, title: &str, artist_id: i64, album_id: i64) -> Value {
+        json!({
+            "id": track_id,
+            "title": title,
+            "link": format!("https://www.deezer.com/track/{track_id}"),
+            "duration": 200,
+            "explicit_lyrics": false,
+            "preview": format!("https://cdnt-preview.dzcdn.net/{track_id}.mp3"),
+            "artist": {"id": artist_id, "name": "The Artist"},
+            "album": {
+                "id": album_id,
+                "title": "The Album",
+                "cover_xl": "https://example.com/album-xl.jpg",
+            },
+        })
+    }
+
+    /// Mirrors `test_finder_search_maps_every_section`: a search track row
+    /// becomes a song carrying its Deezer artist/album ids; an album row keeps
+    /// its release shape and the artist row its fan/album counts (the grey
+    /// placeholder face is not a photo).
+    #[test]
+    fn finder_search_maps_every_section() {
+        let song = finder_song(&finder_track_row(1, "Song", 7, 70)).unwrap();
+        assert_eq!(song["name"], "Song");
+        assert_eq!(song["source"], "deezer");
+        assert_eq!(song["deezer_artist_id"], "7");
+        assert_eq!(song["deezer_album_id"], "70");
+
+        let album = finder_album_row(
+            &json!({
+                "id": 70,
+                "title": "The Album",
+                "cover_xl": "https://example.com/album-xl.jpg",
+                "nb_tracks": 12,
+                "record_type": "single",
+                "link": "https://www.deezer.com/album/70",
+                "artist": {"id": 7, "name": "The Artist"},
+            }),
+            "",
+        )
+        .unwrap();
+        assert_eq!(
+            album,
+            json!({
+                "album_id": "70",
+                "name": "The Album",
+                "artist": "The Artist",
+                "cover_url": "https://example.com/album-xl.jpg",
+                "year": "",
+                "explicit": false,
+                "url": "https://www.deezer.com/album/70",
+                "source": "deezer",
+                "release_type": "Single",
+                "artist_id": "7",
+                "release_date": "",
+                "track_count": 12,
+                "fans": 0,
+            })
+        );
+
+        let artist = finder_artist_row(&json!({
+            "id": 7,
+            "name": "The Artist",
+            "picture_xl": "https://example.com/artist-xl.jpg",
+            "nb_fan": 1234,
+            "nb_album": 9,
+            "link": "https://www.deezer.com/artist/7",
+        }))
+        .unwrap();
+        assert_eq!(artist["artist_id"], "7");
+        assert_eq!(artist["fans"], 1234);
+        assert_eq!(artist["album_count"], 9);
+        assert_eq!(artist["cover_url"], "https://example.com/artist-xl.jpg");
+
+        let nobody = finder_artist_row(&json!({
+            "id": 8,
+            "name": "Nobody",
+            "picture_xl": FINDER_PLACEHOLDER,
+        }))
+        .unwrap();
+        // Deezer's grey placeholder face is not a photo.
+        assert_eq!(nobody["cover_url"], "");
+    }
+
+    /// Mirrors `test_finder_search_remembers_album_track_counts`: a search row
+    /// that states `nb_tracks` is remembered for the album, so its count needs
+    /// no second request.
+    #[test]
+    fn finder_search_remembers_album_track_counts() {
+        let row = json!({
+            "id": 70,
+            "title": "The Album",
+            "cover_xl": "https://example.com/album-xl.jpg",
+            "nb_tracks": 12,
+            "record_type": "single",
+            "link": "https://www.deezer.com/album/70",
+            "artist": {"id": 7, "name": "The Artist"},
+        });
+        assert!(finder_album_row(&row, "").is_some());
+        assert_eq!(cached_track_count("70"), Some(12));
+    }
+
+    /// Mirrors `test_finder_artist_albums_leaves_unknown_track_counts_empty`:
+    /// an artist's albums listing carries no `nb_tracks`, so a row falls back to
+    /// the count already known for the album - `null` when none is.
+    #[test]
+    fn finder_artist_albums_leaves_unknown_track_counts_empty() {
+        // Distinct ids: the Rust cache is process-wide and shared across tests
+        // (the Python suite clears it per test).
+        let newest = finder_album_row(
+            &json!({
+                "id": 70001,
+                "title": "Newest",
+                "release_date": "2024-02-03",
+                "record_type": "ep",
+                "fans": 42,
+            }),
+            "7",
+        )
+        .unwrap();
+        assert_eq!(newest["name"], "Newest");
+        assert_eq!(newest["artist_id"], "7");
+        assert_eq!(newest["release_date"], "2024-02-03");
+        assert_eq!(newest["year"], "2024");
+        assert_eq!(newest["release_type"], "EP");
+        assert_eq!(newest["fans"], 42);
+        // An artist's albums listing carries no track count.
+        assert_eq!(newest["track_count"], Value::Null);
+
+        remember_track_count("70002", 10);
+        let older = finder_album_row(
+            &json!({"id": 70002, "title": "Older", "release_date": "2019-01-01"}),
+            "7",
+        )
+        .unwrap();
+        assert_eq!(older["track_count"], 10);
+    }
+
+    /// Mirrors `test_album_track_counts_ignores_non_numeric_ids`: a blank,
+    /// non-numeric or path-shaped id is dropped; the rest are trimmed and
+    /// de-duplicated.
+    #[test]
+    fn album_track_counts_ignores_non_numeric_ids() {
+        assert!(numeric_album_ids(&["".into(), "abc".into(), "../1".into()]).is_empty());
+        assert_eq!(
+            numeric_album_ids(&["70".into(), " 70 ".into(), "0".into()]),
+            strings(&["70", "0"])
+        );
+    }
+
+    /// Mirrors `test_finder_artist_songs_keeps_only_that_artist_across_pages`:
+    /// the search is paged, but only the rows whose main artist is the wanted
+    /// one survive.
+    #[test]
+    fn finder_artist_songs_keeps_only_that_artist_across_pages() {
+        let mut rows = vec![
+            finder_track_row(1, "Only the Artist", 8691, 70),
+            finder_track_row(2, "A Namesake", 999, 70),
+        ];
+        rows.push(finder_track_row(3, "Page Two", 8691, 70));
+        let songs = songs_by_artist_id(&rows, "8691");
+        let names: Vec<String> = songs
+            .iter()
+            .map(|song| song["name"].as_str().unwrap_or_default().to_string())
+            .collect();
+        assert_eq!(names, strings(&["Only the Artist", "Page Two"]));
+        assert!(songs.iter().all(|song| song["deezer_artist_id"] == "8691"));
+    }
+
+    /// Mirrors `test_finder_album_maps_details_and_tracks`: every detail the
+    /// album resource carries, in the panel's shape (the tracks are appended by
+    /// [`finder_album`], the numbering is the `test_deezer_resolve.py` half).
+    #[test]
+    fn finder_album_maps_details_and_tracks() {
+        let payload = json!({
+            "id": 70,
+            "title": "The Album",
+            "upc": "0123",
+            "link": "https://www.deezer.com/album/70",
+            "cover_xl": "https://example.com/album-xl.jpg",
+            "genres": {"data": [{"name": "Electro"}, {"name": "Pop"}]},
+            "label": "Label Ltd.",
+            "nb_tracks": 2,
+            "duration": 400,
+            "fans": 99,
+            "release_date": "2001-03-07",
+            "record_type": "album",
+            "explicit_lyrics": true,
+            "contributors": [{"id": 7, "name": "The Artist", "role": "Main"}],
+            "artist": {"id": 7, "name": "The Artist"},
+        });
+        let cover = cover_from_images(&payload, "cover");
+        let details = album_details(&payload, "70", "The Album", &cover, 2);
+        assert_eq!(
+            details,
+            json!({
+                "album_id": "70",
+                "name": "The Album",
+                "artist": "The Artist",
+                "artist_id": "7",
+                "cover_url": "https://example.com/album-xl.jpg",
+                "release_date": "2001-03-07",
+                "year": "2001",
+                "label": "Label Ltd.",
+                "genres": ["Electro", "Pop"],
+                "duration": 400,
+                "track_count": 2,
+                "fans": 99,
+                "release_type": "Album",
+                "explicit": true,
+                "upc": "0123",
+                "url": "https://www.deezer.com/album/70",
+                "contributors": [{"artist_id": "7", "name": "The Artist", "role": "Main"}],
+                "source": "deezer",
+            })
+        );
     }
 }

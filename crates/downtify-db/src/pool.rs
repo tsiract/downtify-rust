@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
@@ -33,6 +34,9 @@ struct Inner {
     settings: DatabaseSettings,
     sqlite: RwLock<HashMap<StoreGroup, SqlitePool>>,
     postgres: OnceCell<PgPool>,
+    /// Statements run through every [`Conn`] this handle hands out (see
+    /// [`Db::query_count`]). Shared, so a `Conn` counts into it.
+    queries: Arc<AtomicU64>,
 }
 
 impl Db {
@@ -48,6 +52,7 @@ impl Db {
                 settings,
                 sqlite: RwLock::new(HashMap::new()),
                 postgres: OnceCell::new(),
+                queries: Arc::new(AtomicU64::new(0)),
             }),
         }
     }
@@ -62,12 +67,25 @@ impl Db {
         &self.inner.settings
     }
 
+    /// How many statements every [`Conn`] of this handle has run so far — the
+    /// fixed-query-count invariants ("a report runs *N* queries however many
+    /// rows there are") are asserted with it.
+    pub fn query_count(&self) -> u64 {
+        self.inner.queries.load(Ordering::Relaxed)
+    }
+
+    /// Forget the statements counted so far (call after setting up a schema).
+    pub fn reset_query_count(&self) {
+        self.inner.queries.store(0, Ordering::Relaxed);
+    }
+
     /// A backend-neutral [`Conn`] for `group`: the per-group SQLite pool on the
     /// file backend, or the shared PostgreSQL pool on the server backend.
     pub async fn conn(&self, group: StoreGroup) -> Result<Conn> {
+        let count = Arc::clone(&self.inner.queries);
         match self.backend() {
-            Backend::Sqlite => Ok(Conn::sqlite(self.sqlite_pool(group).await?)),
-            Backend::Postgres => Ok(Conn::postgres(self.postgres_pool().await?)),
+            Backend::Sqlite => Ok(Conn::sqlite(self.sqlite_pool(group).await?, count)),
+            Backend::Postgres => Ok(Conn::postgres(self.postgres_pool().await?, count)),
         }
     }
 

@@ -198,4 +198,74 @@ mod tests {
         assert_eq!(image_short_side(b"not an image"), 0);
         assert_eq!(image_dimensions(&[]), None);
     }
+
+    // ---- `tests/test_image_size.py` (mirror) ----
+
+    /// The JPEG the Python suite builds: a JFIF APP0 segment ahead of the
+    /// SOF0 that carries the size.
+    fn jpeg(width: u16, height: u16) -> Vec<u8> {
+        let mut data = vec![0xFF, 0xD8];
+        data.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x10]);
+        data.extend_from_slice(b"JFIF\x00");
+        data.extend_from_slice(&[0; 9]);
+        data.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x11, 0x08]);
+        data.extend_from_slice(&height.to_be_bytes());
+        data.extend_from_slice(&width.to_be_bytes());
+        data.extend_from_slice(&[0x03; 10]);
+        data.extend_from_slice(&[0xFF, 0xDA]);
+        data.extend_from_slice(&[0; 32]);
+        data
+    }
+
+    /// A PNG with real (not 1x1) dimensions.
+    fn png(width: u32, height: u32) -> Vec<u8> {
+        let mut data = vec![0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
+        data.extend_from_slice(&13u32.to_be_bytes());
+        data.extend_from_slice(b"IHDR");
+        data.extend_from_slice(&width.to_be_bytes());
+        data.extend_from_slice(&height.to_be_bytes());
+        data.extend_from_slice(&[0x08, 0x06, 0, 0, 0]);
+        data
+    }
+
+    #[test]
+    fn jpeg_dimensions_from_start_of_frame() {
+        assert_eq!(image_dimensions(&jpeg(640, 640)), Some((640, 640)));
+    }
+
+    #[test]
+    fn jpeg_skips_application_segments() {
+        // The size lives behind a JFIF segment, so a parser that reads a
+        // fixed offset instead of walking the chain gets this wrong.
+        assert_eq!(image_dimensions(&jpeg(300, 200)), Some((300, 200)));
+    }
+
+    #[test]
+    fn gif_dimensions_are_little_endian() {
+        let mut data = b"GIF89a".to_vec();
+        data.extend_from_slice(&500u16.to_le_bytes());
+        data.extend_from_slice(&400u16.to_le_bytes());
+        data.extend_from_slice(&[0; 8]);
+        assert_eq!(image_dimensions(&data), Some((500, 400)));
+    }
+
+    #[test]
+    fn unknown_and_truncated_data_has_no_size() {
+        assert_eq!(image_dimensions(&png(800, 800)[..20]), None);
+    }
+
+    #[test]
+    fn jpeg_without_a_frame_header_has_no_size() {
+        // Only a scan marker: nothing declares the size.
+        let mut data = vec![0xFF, 0xD8, 0xFF, 0xDA];
+        data.extend_from_slice(&[0; 40]);
+        assert_eq!(image_dimensions(&data), None);
+    }
+
+    #[test]
+    fn short_side_is_the_smaller_dimension() {
+        assert_eq!(image_short_side(&png(1200, 600)), 600);
+        assert_eq!(image_short_side(&png(300, 300)), 300);
+        assert_eq!(image_short_side(b"junk"), 0);
+    }
 }

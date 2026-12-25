@@ -757,6 +757,77 @@ fn remote_text_unacceptable(
     )
 }
 
+/// `candidate_adds_mix_variant`: *candidate_title* adds a mix/edit label the
+/// Spotify title lacks.
+fn candidate_adds_mix_variant(spotify_title: &str, candidate_title: &str) -> bool {
+    let spotify_l = spotify_title.to_lowercase();
+    let cand_l = candidate_title.to_lowercase();
+    MIX_VARIANT_MARKERS
+        .iter()
+        .any(|marker| cand_l.contains(marker) && !spotify_l.contains(marker))
+}
+
+/// `mix_variant_remote_skip_keywords`: allow `extended` in remote titles when
+/// probing mix-variant uploads, else no keywords.
+fn mix_variant_remote_skip_keywords(spotify_title: &str, remote_text: &str) -> Vec<&'static str> {
+    if candidate_adds_mix_variant(spotify_title, remote_text) {
+        MIX_VARIANT_REMOTE_SKIP_KEYWORDS.to_vec()
+    } else {
+        Vec::new()
+    }
+}
+
+/// `remote_title_unacceptable`: a YouTube/Soulseek title that looks like
+/// audiobook/podcast spam the song did not ask for.
+fn remote_title_unacceptable(song: &Value, remote_title: &str) -> bool {
+    let spotify_title = or_empty(song.get("name"));
+    let artists = strip_list(song.get("artists"));
+    let skip = mix_variant_remote_skip_keywords(&spotify_title, remote_title);
+    remote_text_unacceptable(&spotify_title, remote_title, &artists, &skip)
+}
+
+/// `youtube_probe_title_matches`: loose title check for YouTube downloads
+/// (probe metadata, not file tags).
+fn youtube_probe_title_matches(song: &Value, probe_title: &str) -> bool {
+    let text = probe_title.trim();
+    if text.is_empty() {
+        return true;
+    }
+    if remote_title_unacceptable(song, text) {
+        return false;
+    }
+    let spotify_title = or_empty(song.get("name")).trim().to_string();
+    if spotify_title.is_empty() {
+        return true;
+    }
+    if titles_align(&spotify_title, text) || titles_align(&strip_mix_suffix(&spotify_title), text) {
+        return true;
+    }
+    let probe_n = normalize_tag_loose(text);
+    let title_tokens: Vec<String> = normalize_tag_loose(&spotify_title)
+        .split_whitespace()
+        .filter(|token| token.chars().count() >= 3)
+        .map(str::to_string)
+        .collect();
+    if title_tokens.is_empty() {
+        return false;
+    }
+    let hits = title_tokens
+        .iter()
+        .filter(|token| probe_n.contains(token.as_str()))
+        .count();
+    if hits < 1.max(title_tokens.len() / 2) {
+        return false;
+    }
+    let artists = strip_list(song.get("artists"));
+    if artists.is_empty() {
+        return true;
+    }
+    artists
+        .iter()
+        .any(|artist| probe_n.contains(&normalize_tag_loose(artist)))
+}
+
 /// `_normalize_tag_loose` (NFC is treated as identity for the ASCII-ish tags).
 fn normalize_tag_loose(text: &str) -> String {
     let text = text.trim().to_lowercase();
@@ -5193,5 +5264,388 @@ mod tests {
             &ladder,
             &avoid_opus
         ));
+    }
+
+    // ---- `tests/test_track_tag_match.py` (mirror) ----
+
+    #[test]
+    fn snapshot_preserves_spotify_before_tag_overwrite() {
+        let mut row = snapshot_spotify_metadata(&json!({
+            "name": "Light",
+            "artists": ["Tom Jung"],
+        }));
+        row["name"] = json!("Wrong Title");
+        row["artists"] = json!(["Other"]);
+        assert_eq!(row["spotify_name"], json!("Light"));
+        assert_eq!(row["spotify_artists"], json!(["Tom Jung"]));
+    }
+
+    #[test]
+    fn spotify_aligns_rejects_mismatched_tags() {
+        let song = json!({
+            "spotify_name": "Don't",
+            "spotify_artists": ["Bryson Tiller"],
+            "name": "Don't You Fear",
+            "artists": ["Kraam", "Santirini"],
+            "library_from_tags": true,
+        });
+        assert!(!spotify_aligns_with_file_tags(&song));
+    }
+
+    #[test]
+    fn media_duration_rejects_hour_long_audiobook() {
+        let song = json!({"duration": 210});
+        let (secs, pct) = (
+            DEFAULT_DURATION_TOLERANCE_SECONDS,
+            DEFAULT_DURATION_TOLERANCE_PERCENT,
+        );
+        assert!(media_duration_matches_song(&song, 211, secs, pct));
+        assert!(!media_duration_matches_song(&song, 3517, secs, pct));
+    }
+
+    #[test]
+    fn media_duration_takes_long_songs_in_seconds() {
+        let song = json!({"duration": 1082});
+        let (secs, pct) = (
+            DEFAULT_DURATION_TOLERANCE_SECONDS,
+            DEFAULT_DURATION_TOLERANCE_PERCENT,
+        );
+        assert!(media_duration_matches_song(&song, 1082, secs, pct));
+        assert!(media_duration_matches_song(&song, 1075, secs, pct));
+        assert!(!media_duration_matches_song(&song, 240, secs, pct));
+        assert_eq!(song_duration_seconds(&json!({"duration": 1215})), 1215);
+        assert_eq!(
+            song_duration_seconds(&json!({"duration": 3 * 3600})),
+            3 * 3600
+        );
+    }
+
+    #[test]
+    fn media_duration_still_reads_milliseconds() {
+        assert_eq!(song_duration_seconds(&json!({"duration": 1_082_000})), 1082);
+        assert!(media_duration_matches_song(
+            &json!({"duration": 1_082_000}),
+            1082,
+            DEFAULT_DURATION_TOLERANCE_SECONDS,
+            DEFAULT_DURATION_TOLERANCE_PERCENT
+        ));
+    }
+
+    #[test]
+    fn media_duration_accepts_youtube_rip_drift() {
+        let song = json!({"duration": 257_000});
+        assert!(media_duration_matches_song(
+            &song,
+            226,
+            DEFAULT_DURATION_TOLERANCE_SECONDS,
+            DEFAULT_DURATION_TOLERANCE_PERCENT
+        ));
+    }
+
+    #[test]
+    fn media_duration_accepts_short_track_youtube_padding() {
+        let song = json!({"duration": 130});
+        let (secs, pct) = (
+            DEFAULT_DURATION_TOLERANCE_SECONDS,
+            DEFAULT_DURATION_TOLERANCE_PERCENT,
+        );
+        assert!(media_duration_matches_song(&song, 164, secs, pct));
+        assert!(!media_duration_matches_song(&song, 176, secs, pct));
+    }
+
+    #[test]
+    fn media_duration_accepts_mix_variant_last_resort_drift() {
+        let song = json!({"duration": 210});
+        let (secs, pct, mix) = (
+            DEFAULT_DURATION_TOLERANCE_SECONDS,
+            DEFAULT_DURATION_TOLERANCE_PERCENT,
+            DEFAULT_MIX_DURATION_TOLERANCE_PERCENT,
+        );
+        assert!(!media_duration_matches_song(&song, 260, secs, pct));
+        assert!(media_duration_matches_mix_variant(
+            &song, 260, mix, secs, pct
+        ));
+        assert!(!media_duration_matches_mix_variant(
+            &song, 380, mix, secs, pct
+        ));
+    }
+
+    #[test]
+    fn media_duration_respects_custom_tolerance_percent() {
+        let song = json!({"duration": 200});
+        assert!(!media_duration_matches_song(&song, 250, 5, 15));
+        assert!(media_duration_matches_song(&song, 235, 5, 20));
+        assert!(media_duration_matches_mix_variant(&song, 260, 35, 5, 15));
+    }
+
+    #[test]
+    fn duration_tolerances_read_slskd_settings() {
+        let defaults = duration_tolerances_from_settings(Some(&json!({})));
+        assert_eq!(defaults.seconds, 10);
+        assert_eq!(defaults.percent, 15);
+        assert_eq!(defaults.mix_percent, 50);
+        let tol = duration_tolerances_from_settings(Some(&json!({
+            "duration_tolerance_seconds": 12,
+            "duration_tolerance_percent": 25,
+            "mix_duration_tolerance_percent": 60,
+        })));
+        assert_eq!(tol.seconds, 12);
+        assert_eq!(tol.percent, 25);
+        assert_eq!(tol.mix_percent, 60);
+    }
+
+    #[test]
+    fn strip_mix_suffix_drops_the_trailing_label() {
+        assert_eq!(strip_mix_suffix("Loud Enough - Radio Mix"), "Loud Enough");
+        assert_eq!(strip_mix_suffix("Heat - Extended Mix"), "Heat");
+    }
+
+    #[test]
+    fn candidate_adds_mix_variant_last_resort_only() {
+        assert!(candidate_adds_mix_variant("Heat", "Heat (Extended Mix)"));
+        assert!(!candidate_adds_mix_variant(
+            "Heat - Extended Mix",
+            "Heat (Extended Mix)"
+        ));
+        assert!(candidate_adds_mix_variant(
+            "Loud Enough - Radio Mix",
+            "Loud Enough (Extended Mix)"
+        ));
+    }
+
+    #[test]
+    fn youtube_probe_title_matches_artist_and_title() {
+        let song = json!({
+            "name": "Flor da Imperatriz",
+            "artists": ["Suspectless"],
+        });
+        assert!(youtube_probe_title_matches(
+            &song,
+            "Suspectless - Flor da Imperatriz (Official Audio)"
+        ));
+        assert!(!youtube_probe_title_matches(
+            &song,
+            "DJ Set #1 2026 | 1 Hour Mix | Back to the Decks"
+        ));
+    }
+
+    #[test]
+    fn remote_title_rejects_audiobook_label() {
+        let song = json!({"name": "Temptation Island"});
+        assert!(remote_title_unacceptable(
+            &song,
+            "Temptation Island - Full Audiobook Part 1"
+        ));
+        assert!(!remote_title_unacceptable(
+            &song,
+            "Temptation Island (Official Video)"
+        ));
+    }
+
+    #[test]
+    fn remote_text_unacceptable_unifies_spam_and_variants() {
+        assert!(remote_text_unacceptable(
+            "Old Man River",
+            "Old Man River - Live",
+            &[],
+            &[]
+        ));
+        assert!(remote_text_unacceptable(
+            "Temptation Island",
+            "Temptation Island - Full Audiobook Part 1",
+            &[],
+            &[]
+        ));
+        assert!(!remote_text_unacceptable(
+            "Old Man River - Live",
+            "Old Man River - Live",
+            &[],
+            &[]
+        ));
+        assert!(remote_adds_unwanted_variant(
+            "Old Man River",
+            "Old Man River - Live",
+            &[],
+            &[]
+        ));
+        assert!(!remote_adds_unwanted_variant(
+            "Old Man River - Live",
+            "Old Man River - Live",
+            &[],
+            &[]
+        ));
+    }
+
+    #[test]
+    fn remote_adds_unwanted_variant_does_not_match_live_inside_oliver() {
+        assert!(!remote_adds_unwanted_variant(
+            "Song",
+            "Oliver - Song.mp3",
+            &["Oliver".to_string()],
+            &[]
+        ));
+    }
+
+    #[test]
+    fn remote_adds_unwanted_variant_skips_extended_when_allowed() {
+        assert!(remote_adds_unwanted_variant(
+            "Track",
+            "Track (Extended Mix).mp3",
+            &[],
+            &[]
+        ));
+        assert!(!remote_adds_unwanted_variant(
+            "Track",
+            "Track (Extended Mix).mp3",
+            &[],
+            &MIX_VARIANT_REMOTE_SKIP_KEYWORDS
+        ));
+    }
+
+    #[test]
+    fn remote_title_allows_extended_mix_when_spotify_is_plain_title() {
+        let song = json!({
+            "name": "Don't Touch",
+            "artists": ["Berin"],
+        });
+        let probe_title = "Berin - Don't Touch (Extended Mix) - #afrohouse #thesacredtribe";
+        assert!(!remote_title_unacceptable(&song, probe_title));
+        assert!(youtube_probe_title_matches(&song, probe_title));
+    }
+
+    #[test]
+    fn remote_title_still_rejects_live_when_spotify_is_studio() {
+        let song = json!({"name": "Don't Touch", "artists": ["Berin"]});
+        assert!(remote_title_unacceptable(
+            &song,
+            "Berin - Don't Touch (Live at Warehouse)"
+        ));
+    }
+
+    // ---- `tests/test_quality_ladder.py` migration (mirror) ----
+
+    /// Mirrors `test_migrated_ladder_accepts_same_files`: the ladder migrated
+    /// from any legacy quality block accepts exactly the files the old selector
+    /// `_select_download_candidates` picked, so a user who never touches the
+    /// ladder sees no change.
+    #[test]
+    fn a_migrated_ladder_accepts_the_files_the_old_selector_picked() {
+        use crate::quality_ladder::{Band, classify, ladder_from_legacy, steps};
+
+        fn pool_row(name: &str, bitrate: i64, vbr: bool) -> Value {
+            json!({
+                "filename": format!("Artist\\Album\\{name}"),
+                "bitRate": bitrate,
+                "isVariableBitRate": vbr,
+                "match_score": 5,
+                "username": "peer",
+            })
+        }
+        let pool = vec![
+            pool_row("a.mp3", 320, false),
+            pool_row("b.mp3", 256, false),
+            pool_row("c.mp3", 200, false),
+            pool_row("d.mp3", 128, false),
+            pool_row("e.mp3", 0, false),
+            pool_row("f.mp3", 245, true),
+            pool_row("g.flac", 900, false),
+            pool_row("h.m4a", 256, false),
+            pool_row("i.m4a", 900, false),
+            pool_row("j.m4a", 140, false),
+            pool_row("k.opus", 192, false),
+            pool_row("l.opus", 160, false),
+            pool_row("m.ogg", 192, false),
+        ];
+        let legacy_blocks = [
+            json!({ "extensions": ["mp3"], "strict_format_priority": true, "extensions_whitelist": true, "min_bitrate": 320 }),
+            json!({ "extensions": ["mp3", "flac"], "min_bitrate": 256 }),
+            json!({ "extensions": ["mp3", "flac"], "min_bitrate": 256, "advanced": true, "unknown_bitrate": "reject" }),
+            json!({ "extensions": ["mp3", "m4a", "opus"], "min_bitrate": 256, "advanced": true, "format_min_bitrate": { "m4a": 128, "opus": 160 } }),
+            json!({ "extensions": ["mp3", "flac", "m4a"], "min_bitrate": 192, "advanced": true, "max_bitrate": 320 }),
+            json!({ "extensions": [], "min_bitrate": 0 }),
+            json!({ "extensions": ["wma", "mp3"], "min_bitrate": 192 }),
+        ];
+
+        for legacy in legacy_blocks {
+            let mut settings = legacy.clone();
+            settings["download_attempts"] = json!(100);
+            let mut old: Vec<String> = select_download_candidates(&pool, &settings)
+                .iter()
+                .filter_map(|row| row["filename"].as_str().map(str::to_string))
+                .collect();
+            old.sort();
+
+            let ladder = ladder_from_legacy(&legacy);
+            let split = steps(&ladder);
+            let wanted: Vec<Band> = split
+                .normal
+                .iter()
+                .chain(&split.last_resort)
+                .copied()
+                .collect();
+            let mut new: Vec<String> = pool
+                .iter()
+                .filter(|row| classify(row, &ladder).is_some_and(|band| wanted.contains(&band)))
+                .filter_map(|row| row["filename"].as_str().map(str::to_string))
+                .collect();
+            new.sort();
+
+            assert_eq!(new, old, "legacy block {legacy}");
+        }
+    }
+
+    // ---- `tests/test_avoid_formats.py` (mirror) ----
+
+    /// The `FLAC_FIRST` fixture the Python selector tests use.
+    fn flac_first() -> Vec<Value> {
+        vec![
+            json!({ "filename": "Artist - Track.flac", "match_score": 10, "bitRate": 0 }),
+            json!({ "filename": "Artist - Track.mp3", "match_score": 8, "bitRate": 320 }),
+        ]
+    }
+
+    /// The picked filenames, in order.
+    fn picked(rows: &[Value]) -> Vec<String> {
+        rows.iter()
+            .filter_map(|row| row["filename"].as_str().map(str::to_string))
+            .collect()
+    }
+
+    #[test]
+    fn no_download_picks_an_avoided_format_with_the_default_list() {
+        // Mirrors `test_slskd_never_picks_an_avoided_format_with_the_default_
+        // list`: the default list ("mp3, flac") with no whitelist once allowed
+        // FLAC, but the avoid list takes it out.
+        let settings = json!({ "extensions": ["mp3", "flac"], "avoid_formats": ["flac"] });
+        assert_eq!(
+            picked(&select_download_candidates(&flac_first(), &settings)),
+            vec!["Artist - Track.mp3"]
+        );
+    }
+
+    #[test]
+    fn without_formats_to_avoid_nothing_changes() {
+        // Mirrors `test_without_formats_to_avoid_nothing_changes`: both files
+        // stay, best match first.
+        let settings = json!({ "extensions": ["mp3", "flac"] });
+        assert_eq!(
+            picked(&select_download_candidates(&flac_first(), &settings)),
+            vec!["Artist - Track.flac", "Artist - Track.mp3"]
+        );
+    }
+
+    #[test]
+    fn strict_format_priority_drops_the_avoided_tier_too() {
+        // Mirrors `test_strict_format_priority_drops_the_avoided_tier_too`:
+        // the avoided format is out of the tier order as well.
+        let settings = json!({
+            "extensions": ["flac", "mp3"],
+            "strict_format_priority": true,
+            "avoid_formats": ["flac"],
+        });
+        assert_eq!(
+            picked(&select_download_candidates(&flac_first(), &settings)),
+            vec!["Artist - Track.mp3"]
+        );
     }
 }

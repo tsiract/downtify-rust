@@ -25,6 +25,7 @@ This is a specification for the investigating agent. These are **outputs to prod
 | `target-architecture.md` | Proposed conceptual domains, responsibilities, contracts, constraints and tradeoffs; explicitly not observed or approved unless confirmed. |
 | `known-deviations.md` | Contradictions among implementation, documentation, developer intent and proposed design; compatibility risks and decisions. |
 | `external-services.md` | One `EXT-*` record per third-party or internal platform service: responsibility served, used features, contract, guarantees, limits, failure behavior, security and data, lifecycle, replacement requirements and unknowns. |
+| `web-frontend.md` | The browser, mobile or desktop client as user-visible behavior: rendering model, route table and guards, screen inventory (loading, empty, error, actions), navigation and deep links, client-side state and where it lives, the calls each screen makes, and interaction patterns. Not a component tree. See `workflows/web-front-ends.md`; the visual tokens and motion belong to the deep-dive track (`references/21-code-structure-and-deep-dive.md`). |
 | `rebuild-guide.md` | How to rebuild: system kind, build order, responsibility map, what may change, compatibility constraints, verification strategy and readiness per capability. |
 
 Each document has two halves. Write the capability half in domain terms without vendor names. Write the technology half as a separate, linked record. Read `10-documentation-standard.md` for structure and voice, and `13-third-party-services.md` for service records.
@@ -60,6 +61,21 @@ integration-contracts/
   02-ext-stripe.md
   03-ext-ses.md
   04-open-contracts.md
+```
+
+Worked example, `web-frontend` (one sub-document per cohesive area of the client):
+
+```
+web-frontend.md                      # stable entry point: summary + links
+web-frontend/
+  01-application-shell.md
+  02-navigation-and-routing.md
+  03-desktop-layout.md
+  04-mobile-layout.md
+  05-screens-inventory.md
+  06-player-and-now-playing.md
+  07-client-state-and-api.md
+  08-interaction-patterns.md
 ```
 
 ## Supporting artifacts

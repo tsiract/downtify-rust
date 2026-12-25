@@ -24,3 +24,31 @@ pub const ADVISORY_EXPLICIT: &str = "1";
 pub fn is_explicit_value(value: &str) -> bool {
     matches!(value, "1" | "4")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ---- `tests/test_explicit.py` (mirror) ----
+
+    #[test]
+    fn only_explicit_values_count() {
+        // Mirrors `test_only_explicit_values_count`: the value `1`, and the
+        // older `4`; `2` is "clean" and `0` says nothing.
+        assert!(is_explicit_value("1"));
+        assert!(is_explicit_value("4"));
+        assert!(!is_explicit_value("2"));
+        assert!(!is_explicit_value("0"));
+        assert!(!is_explicit_value(""));
+        assert!(!is_explicit_value("true"));
+    }
+
+    #[test]
+    fn each_format_uses_the_tag_players_and_servers_read() {
+        // Mirrors `test_each_format_uses_the_tag_players_and_servers_read`'s
+        // names: the iTunes advisory text and the MP4 `rtng` atom.
+        assert_eq!(ADVISORY_TAG, "ITUNESADVISORY");
+        assert_eq!(MP4_ADVISORY_ATOM, "rtng");
+        assert_eq!(ADVISORY_EXPLICIT, "1");
+    }
+}

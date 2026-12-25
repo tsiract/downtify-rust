@@ -225,6 +225,13 @@ pub fn playlists_changed_frame() -> serde_json::Value {
     serde_json::json!({ "type": "playlists_changed" })
 }
 
+/// The `library_changed` frame the trash watcher broadcasts once the journal's
+/// revision moved (`services/library_events.announce_library_changed`), so an
+/// open Library page refetches after a file is trashed, restored or purged.
+pub fn library_changed_frame() -> serde_json::Value {
+    serde_json::json!({ "type": "library_changed" })
+}
+
 /// The download-progress sink the queue reports through: it folds each
 /// [`ProgressEvent`] into the shared [`JobRegistry`] (so `GET /api/queue` reads
 /// the live rows), turns it into the flat `{song, status, progress, message,

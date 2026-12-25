@@ -6,19 +6,29 @@
 //! de-duplicated; admin-hidden items stay invisible to non-admins and survive
 //! moves.
 
+pub mod account_stats;
+pub mod acoustid;
 pub mod cache_keys;
 pub mod catalog;
 pub mod csv_import;
 pub mod error;
 pub mod external;
 pub mod library_context;
+pub mod library_only;
 pub mod matcher;
 pub mod metadata;
 pub mod metadata_cache;
 pub mod music_video;
 pub mod reconcile;
+pub mod songs;
+pub mod storage_forecast;
+pub mod storage_scan;
+pub mod sync;
 pub mod track_index;
+pub mod trash;
+pub mod usage;
 pub mod video_posters;
 pub mod visibility;
+pub mod year_recap;
 
 pub use error::{LibraryError, Result};

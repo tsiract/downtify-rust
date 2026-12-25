@@ -7,7 +7,7 @@
 //! and `saved_video`. The video is sampled at a few points with `cropdetect`;
 //! each edge's median is kept, so one odd scene doesn't decide alone.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use downtify_sources::music_video::VIDEO_EXTENSIONS;
 use downtify_sources::song::Song;
@@ -133,6 +134,39 @@ pub fn clean_kind(value: Option<&str>) -> String {
     } else {
         KIND_VIDEO.to_string()
     }
+}
+
+/// Longest an artist name may be (`_ARTIST_NAME_MAX`).
+const ARTIST_NAME_MAX: usize = 200;
+/// The most artist names kept (`_ARTISTS_MAX`).
+const ARTISTS_MAX: usize = 1000;
+
+/// The artists music videos are limited to (`music_video_artists`): names
+/// from a list, or from a text with one to a line or `;` between them - a
+/// comma is part of a name. Each name once, whatever its case
+/// (`clean_artists`).
+pub fn clean_artists(value: Option<&Value>) -> Vec<String> {
+    let items: Vec<String> = match value {
+        Some(Value::String(text)) => text.split([';', '\n']).map(str::to_string).collect(),
+        Some(Value::Array(entries)) => entries
+            .iter()
+            .filter_map(|entry| entry.as_str().map(str::to_string))
+            .collect(),
+        _ => return Vec::new(),
+    };
+    let mut names: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for item in items {
+        let name: String = item.trim().chars().take(ARTIST_NAME_MAX).collect();
+        if name.is_empty() {
+            continue;
+        }
+        if seen.insert(name.to_lowercase()) {
+            names.push(name);
+        }
+    }
+    names.truncate(ARTISTS_MAX);
+    names
 }
 
 /// The name a video of `track`'s song is saved under (`render_name`).

@@ -240,24 +240,35 @@ fn decode_jwt_exp(token: &str) -> f64 {
     }
 }
 
+/// The `/assets/index~…js` bundle path on `music.apple.com`'s browse page, or
+/// an error when the page carries no web-player bundle link.
+fn bundle_src(html: &str) -> Result<String> {
+    BUNDLE_SRC_RE
+        .captures(html)
+        .map(|caps| caps[1].to_string())
+        .ok_or_else(|| SourceError::Message("Could not find Apple Music web bundle".to_string()))
+}
+
+/// The public "web play" token inside a bundle's script, or an error when the
+/// bundle carries none.
+fn token_in_bundle(bundle: &str) -> Result<String> {
+    TOKEN_RE
+        .captures(bundle)
+        .and_then(|caps| caps.get(0))
+        .map(|m| m.as_str().to_string())
+        .ok_or_else(|| {
+            SourceError::Message("Could not find Apple Music web token in bundle".to_string())
+        })
+}
+
 /// Pull the current public "web play" developer token straight out of
 /// `music.apple.com`'s own JS bundle - see module docs.
 async fn scrape_web_token(client: &HttpClient) -> Result<String> {
     let html = get_text_with_timeout(client, BROWSE_URL, HeaderMap::new(), TIMEOUT).await?;
-    let caps = BUNDLE_SRC_RE
-        .captures(&html)
-        .ok_or_else(|| SourceError::Message("Could not find Apple Music web bundle".to_string()))?;
-    let bundle_url = format!("https://music.apple.com{}", &caps[1]);
-
+    let bundle_url = format!("https://music.apple.com{}", bundle_src(&html)?);
     let bundle =
         get_text_with_timeout(client, &bundle_url, HeaderMap::new(), BUNDLE_TIMEOUT).await?;
-    let token_match = TOKEN_RE.captures(&bundle).ok_or_else(|| {
-        SourceError::Message("Could not find Apple Music web token in bundle".to_string())
-    })?;
-    Ok(token_match
-        .get(0)
-        .map(|m| m.as_str().to_string())
-        .unwrap_or_default())
+    token_in_bundle(&bundle)
 }
 
 /// The current token, reused while its cached `exp` is more than 60s away.
@@ -570,6 +581,38 @@ mod tests {
             slug_from_link("https://music.apple.com/us/artist/paramore"),
             None
         );
+    }
+
+    // ---- `tests/test_apple_music.py` (mirror) ----
+
+    /// The token of `test_apple_music.py`: the exact JWT header segment plus a
+    /// stub payload/signature.
+    fn fake_token() -> String {
+        format!("{TOKEN_HEADER}.eyJleHAiOjk5OTk5OTk5OTl9.sig")
+    }
+
+    /// Mirrors `test_scrape_web_token_extracts_token_from_bundle`: the browse
+    /// page's bundle link is read and the token pulled out of that bundle.
+    #[test]
+    fn scrape_web_token_extracts_token_from_bundle() {
+        let browse_html = r#"<script src="/assets/index~abc123.js"></script>"#;
+        assert_eq!(bundle_src(browse_html).unwrap(), "/assets/index~abc123.js");
+        let bundle_js = format!(r#"const t="{}";"#, fake_token());
+        assert_eq!(token_in_bundle(&bundle_js).unwrap(), fake_token());
+    }
+
+    /// Mirrors `test_scrape_web_token_missing_bundle_link_raises`.
+    #[test]
+    fn scrape_web_token_missing_bundle_link_raises() {
+        let error = bundle_src("<html></html>").unwrap_err();
+        assert!(format!("{error}").contains("bundle"));
+    }
+
+    /// Mirrors `test_scrape_web_token_missing_token_in_bundle_raises`.
+    #[test]
+    fn scrape_web_token_missing_token_in_bundle_raises() {
+        let error = token_in_bundle("no token here").unwrap_err();
+        assert!(format!("{error}").contains("token"));
     }
 
     #[test]

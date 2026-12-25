@@ -341,6 +341,12 @@ pub async fn best_cover(
         found
     };
 
+    pick_best(candidates, have)
+}
+
+/// The largest of `candidates`, but only when it is strictly wider than what
+/// the file already has (`have`) — so a re-run never rewrites for nothing.
+fn pick_best(candidates: Vec<CoverCandidate>, have: u32) -> Option<CoverCandidate> {
     let mut best: Option<CoverCandidate> = None;
     for candidate in candidates {
         if best.as_ref().is_none_or(|b| candidate.width > b.width) {
@@ -363,6 +369,17 @@ mod tests {
         }
     }
 
+    /// A minimal PNG the header reader can size (as the Python suite builds).
+    fn png(width: u32, height: u32) -> Vec<u8> {
+        let mut data = vec![0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
+        data.extend_from_slice(&13u32.to_be_bytes());
+        data.extend_from_slice(b"IHDR");
+        data.extend_from_slice(&width.to_be_bytes());
+        data.extend_from_slice(&height.to_be_bytes());
+        data.extend_from_slice(&[0x08, 0x06, 0, 0, 0]);
+        data
+    }
+
     #[test]
     fn a_named_preference_is_asked_first_then_the_rest() {
         assert_eq!(
@@ -382,6 +399,64 @@ mod tests {
         ));
         assert!(!same_song(&song, &["Someone Else".to_string()], "Fix You"));
         assert!(!same_song(&song, &["Coldplay".to_string()], "Yellow"));
+    }
+
+    #[test]
+    fn same_song_mirrors_the_python_parametrization() {
+        // Mirrors `test_same_song` (`tests/test_cover_goal.py`): the title's
+        // bracketed / ` - Live` tail is ignored, and the song's first artist
+        // has to be among the search hit's.
+        let song = Song {
+            name: "Last Thing You Need (from GTAVI: The Album)".to_string(),
+            artists: vec![
+                "Morgan Wallen".to_string(),
+                "Grand Theft Auto VI".to_string(),
+            ],
+            ..Song::default()
+        };
+        let title = "Last Thing You Need (from GTAVI: The Album)";
+        assert!(same_song(&song, &["Morgan Wallen".to_string()], title));
+        assert!(same_song(
+            &song,
+            &["Morgan Wallen".to_string(), "Other".to_string()],
+            "Last Thing You Need"
+        ));
+        assert!(same_song(
+            &song,
+            &["Morgan Wallen".to_string()],
+            "Last Thing You Need - Live"
+        ));
+        assert!(!same_song(
+            &song,
+            &["Morgan Wallen".to_string()],
+            "Been By Now"
+        ));
+        assert!(!same_song(&song, &["Somebody Else".to_string()], title));
+        assert!(!same_song(&song, &[], title));
+    }
+
+    #[test]
+    fn current_cover_reads_a_folder_image() {
+        // Mirrors `test_current_cover_measures_a_folder_image` and
+        // `test_current_cover_is_none_without_artwork` (`test_cover_sources.py`).
+        let dir = std::env::temp_dir().join(format!(
+            "downtify-cover-current-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let track = dir.join("track.mp3");
+        std::fs::write(&track, vec![0u8; 32]).unwrap();
+        assert!(current_cover(&track).is_none());
+
+        std::fs::write(dir.join("cover.jpg"), png(300, 300)).unwrap();
+        let found = current_cover(&track).expect("the folder cover is read");
+        assert_eq!(found.width, 300);
+        assert_eq!(found.source, SOURCE_FILE);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -407,5 +482,66 @@ mod tests {
             "https://x/cover=w1400-h1400-l90-rj"
         );
         assert_eq!(resize_thumbnail("", 1400), "");
+    }
+
+    /// A candidate with just a source and a measured size, as the Python
+    /// suite builds one.
+    fn candidate(source: &str, width: u32) -> CoverCandidate {
+        CoverCandidate {
+            source: source.to_string(),
+            data: Vec::new(),
+            width,
+            url: String::new(),
+        }
+    }
+
+    #[test]
+    fn best_cover_picks_the_largest_that_beats_the_current() {
+        // Mirrors the selection half of `test_highest_wins_across_every_source`,
+        // `test_a_named_preference_wins_even_when_it_is_smaller`,
+        // `test_a_named_preference_falls_back_when_it_has_nothing`,
+        // `test_a_file_without_artwork_takes_whatever_is_found`,
+        // `test_nothing_is_returned_when_the_file_already_has_the_best` and
+        // `test_an_equal_size_is_not_worth_rewriting_the_file_for`
+        // (`tests/test_cover_sources.py`). Picking which sources to ask needs
+        // the network seam the Python tests stub; this covers the choice.
+        let best = pick_best(
+            vec![
+                candidate(SOURCE_SPOTIFY, 640),
+                candidate(SOURCE_ITUNES, 1400),
+                candidate(SOURCE_YOUTUBE, 1200),
+            ],
+            300,
+        )
+        .expect("iTunes wins");
+        assert_eq!((best.source.as_str(), best.width), (SOURCE_ITUNES, 1400));
+
+        // A file with no artwork at all takes whatever was found.
+        let found = pick_best(vec![candidate(SOURCE_YOUTUBE, 544)], 0).unwrap();
+        assert_eq!(found.width, 544);
+
+        // The file already has the best, an equal size, or nothing was found.
+        assert!(pick_best(vec![candidate(SOURCE_SPOTIFY, 640)], 1200).is_none());
+        assert!(pick_best(vec![candidate(SOURCE_ITUNES, 600)], 600).is_none());
+        assert!(pick_best(Vec::new(), 0).is_none());
+    }
+
+    #[test]
+    fn spotify_upgrade_url_points_small_covers_at_640() {
+        // Mirrors the `cover_sources.spotify_upgrade_url` half of
+        // `test_small_cover_on_any_spotify_host_is_pointed_at_640`
+        // (`tests/test_spotify_cover_size.py`): the same 640 px rewrite on
+        // either of Spotify's image hosts.
+        let id = "322b8ded39dc108536090089";
+        for host in [
+            "https://i.scdn.co/image/",
+            "https://image-cdn-fa.spotifycdn.com/image/",
+        ] {
+            for prefix in ["ab67616d00001e02", "ab67616d00004851"] {
+                let small = format!("{host}{prefix}{id}");
+                let largest = format!("{host}ab67616d0000b273{id}");
+                assert_eq!(spotify_upgrade_url(&small), largest, "{small}");
+            }
+        }
     }
 }

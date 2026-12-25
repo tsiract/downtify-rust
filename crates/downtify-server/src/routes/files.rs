@@ -7,13 +7,14 @@
 //! method+path pairs must not change. Access is enforced by the auth middleware
 //! (`client` for the reads, `user` for delete and the archive).
 
+use crate::routes::api_path;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use axum::body::Body;
 use axum::extract::Path as UrlPath;
-use axum::extract::{Query, State};
+use axum::extract::{Extension, Query, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, ETAG};
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -24,8 +25,9 @@ use serde_json::{Value, json};
 
 use downtify_core::paths::{guess_mime, resolve_library_file};
 
-use crate::error::ApiError;
-use crate::library::{self, PlaylistRow, TrackFilter, TrackRow};
+use crate::auth::Principal;
+use crate::error::{ApiError, ApiResult};
+use crate::library::{self, TrackFilter, TrackRow};
 use crate::media::archive::{self, MAX_ARCHIVE_FILES};
 use crate::state::AppState;
 
@@ -49,8 +51,8 @@ pub fn router() -> Router<AppState> {
             "/downloads/{*path}",
             get(crate::static_files::serve_download),
         )
-        .route("/api/library/archive", post(prepare_archive))
-        .route("/api/library/archive/{token}", get(download_archive))
+        .route(&api_path("/library/archive"), post(prepare_archive))
+        .route(&api_path("/library/archive/{token}"), get(download_archive))
         .route("/delete", delete(delete_one))
         .route("/delete/batch", delete(delete_batch))
         .route("/lyrics", get(lyrics))
@@ -64,9 +66,16 @@ async fn list(State(state): State<AppState>) -> Json<Vec<String>> {
     Json(library::list_paths(&state.paths.download_dir))
 }
 
-/// `GET /playlists` — the downloaded `.m3u` playlists.
-async fn playlists(State(state): State<AppState>) -> Json<Vec<PlaylistRow>> {
-    Json(library::list_playlists(&state.paths.download_dir))
+/// `GET /playlists` — the playlists the caller may see, each with its
+/// `files`/`count`/`added`/`cover` and its sharing and ownership flags
+/// (`access.playlists_for_request`). This is the **same** visibility-aware
+/// listing the native playlist API carries, so the SPA and the Subsonic
+/// bridge read one answer (`DEV-16`, `DEV-17`).
+async fn playlists(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+) -> ApiResult<Json<Value>> {
+    crate::routes::playlists::listing(&state, &principal).await
 }
 
 /// The filters `GET /tracks` accepts.
@@ -162,11 +171,25 @@ struct FileQuery {
     file: String,
 }
 
+/// While a recoverable trash is configured, deletion is a two-step affair: the
+/// trash routes answer it instead, so `/delete` refuses
+/// (`trash_confirmation_required`, `files.py`).
+fn refuse_when_trash_configured(state: &AppState) -> ApiResult<()> {
+    if state.library_trash.is_some() {
+        return Err(ApiError::Coded {
+            status: StatusCode::CONFLICT,
+            code: "trash_confirmation_required",
+        });
+    }
+    Ok(())
+}
+
 /// `DELETE /delete?file=...` — remove one track from disk.
 async fn delete_one(
     State(state): State<AppState>,
     Query(query): Query<FileQuery>,
 ) -> Result<Json<Value>, ApiError> {
+    refuse_when_trash_configured(&state)?;
     let full = resolve_library_file(&state.paths.download_dir, &query.file)
         .ok_or_else(|| ApiError::NotFound("File not found".into()))?;
     match std::fs::remove_file(&full) {
@@ -181,6 +204,7 @@ async fn delete_batch(
     State(state): State<AppState>,
     Json(body): Json<FilesBody>,
 ) -> Result<Json<Value>, ApiError> {
+    refuse_when_trash_configured(&state)?;
     let files = dedupe(body.files);
     if files.len() > MAX_BATCH_DELETE {
         return Err(ApiError::PayloadTooLarge(format!(

@@ -2821,6 +2821,7 @@ export default {
       connection_http_error: '伺服器回應錯誤（{detail}）。',
       auth_bad_key: 'slskd 拒絕了 API 金鑰。',
       auth_bad_credentials: 'Navidrome 拒絕了使用者名稱或密碼。',
+      deemix_bad_credentials: 'Deemix 拒絕了登入。請檢查它讀取的 ARL 檔案。',
       auth_api_error: 'Navidrome 回應：{detail}',
       soulseek_ok: 'slskd 已登入 Soulseek。',
       soulseek_offline: 'slskd 尚未登入 Soulseek，登入前找不到任何內容。',

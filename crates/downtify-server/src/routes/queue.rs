@@ -27,6 +27,7 @@
 //! ported), and the `per-slice` position split beyond the visible rows a
 //! non-admin already gets.
 
+use crate::routes::api_path;
 use std::collections::HashMap;
 
 use axum::Json;
@@ -49,13 +50,13 @@ use crate::state::AppState;
 /// The queue routes.
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/api/queue", get(get_queue).delete(clear_queue))
-        .route("/api/queue/missing", get(queue_still_missing))
-        .route("/api/queue/state", get(get_queue_state))
-        .route("/api/queue/pause", post(pause_queue))
-        .route("/api/queue/resume", post(resume_queue))
-        .route("/api/queue/completed", delete(clear_completed_queue))
-        .route("/api/queue/item", delete(remove_queue_item))
+        .route(&api_path("/queue"), get(get_queue).delete(clear_queue))
+        .route(&api_path("/queue/missing"), get(queue_still_missing))
+        .route(&api_path("/queue/state"), get(get_queue_state))
+        .route(&api_path("/queue/pause"), post(pause_queue))
+        .route(&api_path("/queue/resume"), post(resume_queue))
+        .route(&api_path("/queue/completed"), delete(clear_completed_queue))
+        .route(&api_path("/queue/item"), delete(remove_queue_item))
 }
 
 /// A store failure the API reports as `500`.

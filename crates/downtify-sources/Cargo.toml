@@ -13,10 +13,17 @@ downtify-core.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+chrono.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 reqwest.workspace = true
 percent-encoding.workspace = true
+# The yt-dlp self-update unpacks a PyPI wheel (a ZIP) and checks it against
+# the SHA-256 PyPI lists (`ytdlp_update`, `ytdlp_deno`). Real wheels DEFLATE
+# their members, so the reader needs a decompressor the writer-only crates
+# don't (the workspace `zip` is STORED-only; `zlib-rs` is pure Rust).
+zip = { workspace = true, features = ["deflate-flate2-zlib-rs"] }
+sha2.workspace = true
 tokio = { workspace = true, features = ["time", "process"] }
 
 [dev-dependencies]

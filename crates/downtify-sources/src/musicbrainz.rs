@@ -816,6 +816,28 @@ fn songs(release: &Value, cover: &str) -> Vec<Song> {
     songs
 }
 
+/// The ISRC strings MusicBrainz lists for recording *recording_id*, raw and
+/// unnormalized; `{}` when MusicBrainz can't answer (`_recording_isrcs`).
+///
+/// AcoustID's `identify` uses this to read the one ISRC a confirmed file's
+/// agreeing recordings share; the caller normalizes the codes (that belongs
+/// with the tagging crate's ISRC reader).
+pub async fn recording_isrcs(web: &dyn Transport, recording_id: &str) -> Vec<String> {
+    let params = vec![("inc".to_string(), "isrcs".to_string())];
+    let data = match get_json(web, &format!("recording/{recording_id}"), &params).await {
+        Ok(data) => data,
+        Err(error) => {
+            tracing::debug!("MusicBrainz has no ISRCs for {recording_id}: {error}");
+            return Vec::new();
+        }
+    };
+    rows(&data, "isrcs")
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect()
+}
+
 /// `(edition, songs)` for a release group: its best official edition
 /// ([`edition_rank`]) and that edition's tracks as Downtify songs, in order.
 /// `({}, [])` for a group with no official edition — bootlegs, promos and fan
@@ -1490,5 +1512,35 @@ mod tests {
         assert_eq!(songs[0].album_track_total, Some(2)); // both rows count
         assert_eq!(songs[0].cover_url, ""); // no cover scripted
         assert_eq!(songs[0].year, "2020");
+    }
+
+    #[tokio::test]
+    async fn a_recording_lists_its_own_isrcs() {
+        let web = FakeWeb::default();
+        web.route(
+            "recording/mbid-1",
+            vec![Answer::Body(
+                json!({"id": "mbid-1", "isrcs": ["US-CM5-16-00061", "USCM51600062"]}),
+            )],
+        );
+        let codes = recording_isrcs(&web, "mbid-1").await;
+        assert_eq!(codes, vec!["US-CM5-16-00061", "USCM51600062"]);
+        // It asks for the isrcs include only.
+        let calls = web.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "recording/mbid-1");
+        assert!(
+            calls[0]
+                .1
+                .iter()
+                .any(|(key, value)| key == "inc" && value == "isrcs")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_recording_musicbrainz_cannot_answer_gives_no_isrcs() {
+        let web = FakeWeb::default();
+        web.route("recording/missing", vec![Answer::Status(404)]);
+        assert!(recording_isrcs(&web, "missing").await.is_empty());
     }
 }

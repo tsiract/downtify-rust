@@ -280,8 +280,8 @@ pub fn pick_song(
 }
 
 /// One YT Music song row as a [`Song`], the shape `/api/download/url` accepts
-/// as a metadata row.
-fn song_from_row(row: &Value) -> Song {
+/// as a metadata row (`_result_to_song`).
+pub fn song_from_row(row: &Value) -> Song {
     let artists = row_artists(row);
     let album_name = row
         .get("album")

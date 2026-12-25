@@ -245,7 +245,7 @@ fn row_cover(renderer: &Value) -> String {
         .map(|thumb| text_or_empty(thumb.get("url")))
         .find(|url| !url.is_empty())
         .unwrap_or_default();
-    resize_thumbnail(&raw, DEFAULT_COVER_RESOLUTION)
+    resize_thumbnail(&raw, crate::providers::cover_resolution())
 }
 
 /// The artist name in a channel page's header, `""` when it names none.

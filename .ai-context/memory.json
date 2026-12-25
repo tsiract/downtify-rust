@@ -1,0 +1,58 @@
+{
+  "schema": 1,
+  "project": "downtify-rust",
+  "created": "2026-12-24T23:27:58Z",
+  "updated": "2026-12-24T23:27:58Z",
+  "environment": {
+    "observed_at": "2026-12-24T23:27:58Z",
+    "ctxforge_version": "0.1.0-dev",
+    "purpose": "library-or-service",
+    "confidence": "medium",
+    "languages": [
+      {
+        "name": "JavaScript",
+        "count": 334
+      },
+      {
+        "name": "Vue",
+        "count": 225
+      },
+      {
+        "name": "Rust",
+        "count": 189
+      },
+      {
+        "name": "TypeScript",
+        "count": 9
+      },
+      {
+        "name": "Node.js",
+        "count": 2
+      },
+      {
+        "name": "Shell",
+        "count": 2
+      }
+    ],
+    "platforms": [
+      "ci-github",
+      "container",
+      "front-end",
+      "javascript-package",
+      "rust-project",
+      "vite-build",
+      "vue"
+    ],
+    "frameworks": [
+      "vitest",
+      "vue"
+    ],
+    "manifests": 14,
+    "workspaces": 0,
+    "routes": 0,
+    "tables": 0,
+    "files": 895,
+    "bytes": 11734539,
+    "truncated": false
+  }
+}

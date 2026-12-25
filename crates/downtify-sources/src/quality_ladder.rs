@@ -916,6 +916,38 @@ mod tests {
         json!({ "filename": filename, "bitRate": bitrate })
     }
 
+    /// A search-result row with every field the ladder reads.
+    fn full_row(filename: &str, bitrate: i64, score: f64, vbr: bool) -> Value {
+        json!({
+            "filename": filename,
+            "bitRate": bitrate,
+            "match_score": score,
+            "isVariableBitRate": vbr,
+        })
+    }
+
+    /// The default ladder with `changes` laid over it, normalized - the
+    /// Python test file's `ladder(**changes)` helper.
+    fn ladder_with(changes: Value) -> Ladder {
+        let mut raw = serde_json::to_value(default_ladder()).expect("serializable");
+        let object = raw.as_object_mut().expect("an object");
+        for (key, value) in changes.as_object().expect("an object") {
+            object.insert(key.clone(), value.clone());
+        }
+        normalize_ladder(&raw).expect("a valid ladder")
+    }
+
+    /// The file name at the end of a `\`-separated search-result path - the
+    /// Python `_names` helper.
+    fn last_segment(row: &Value) -> &str {
+        row["filename"]
+            .as_str()
+            .expect("a filename")
+            .rsplit('\\')
+            .next()
+            .expect("a segment")
+    }
+
     #[test]
     fn default_ladder_matches_the_documented_defaults() {
         let ladder = default_ladder();
@@ -1099,5 +1131,377 @@ mod tests {
         let first = effective_ladder(&raw);
         let second = effective_ladder(&raw);
         assert_eq!(first, second);
+    }
+
+    // --- 1:1 mirrors of `tests/test_quality_ladder.py` ---------------------
+
+    /// The legacy slskd blocks the Python test file migrates from.
+    fn strict_320() -> Value {
+        json!({
+            "extensions": ["mp3"],
+            "strict_format_priority": true,
+            "extensions_whitelist": true,
+            "min_bitrate": 320,
+        })
+    }
+    fn old_defaults() -> Value {
+        json!({ "extensions": ["mp3", "flac"], "min_bitrate": 256 })
+    }
+    fn unknown_reject() -> Value {
+        json!({
+            "extensions": ["mp3", "flac"],
+            "min_bitrate": 256,
+            "advanced": true,
+            "unknown_bitrate": "reject",
+        })
+    }
+    fn max_cap() -> Value {
+        json!({
+            "extensions": ["mp3", "flac", "m4a"],
+            "min_bitrate": 192,
+            "advanced": true,
+            "max_bitrate": 320,
+        })
+    }
+
+    /// The bands ticked in `ladder`, best first - the Python `[b for b, on in
+    /// ladder['bands'].items() if on]`.
+    fn ticked(ladder: &Ladder) -> Vec<Band> {
+        BANDS
+            .into_iter()
+            .filter(|band| ladder.bands.get(*band))
+            .collect()
+    }
+
+    /// Mirrors `test_classify_mp3_bands`: a plain MP3 lands in the band its
+    /// bitrate names, and no usable bitrate is `unknown`.
+    #[test]
+    fn classify_places_mp3_bitrates_in_their_bands() {
+        let lad = ladder_with(json!({}));
+        for (bitrate, band) in [
+            (320, Band::High),
+            (256, Band::Mid),
+            (192, Band::Low),
+            (128, Band::Poor),
+            (64, Band::Trash),
+            (0, Band::Unknown),
+        ] {
+            assert_eq!(
+                classify(&full_row("Artist\\Album\\a.mp3", bitrate, 5.0, false), &lad),
+                Some(band),
+                "a {bitrate} kbps mp3"
+            );
+        }
+    }
+
+    /// Mirrors `test_classify_opus_factor`: opus is worth 1.6x an MP3, so a
+    /// 160 kbps file clears the "mid" floor (240) but a 130 kbps one only "low".
+    #[test]
+    fn classify_scales_opus_by_its_factor() {
+        let lad = ladder_with(json!({}));
+        assert_eq!(
+            classify(&full_row("Artist\\Album\\a.opus", 160, 5.0, false), &lad),
+            Some(Band::Mid)
+        );
+        assert_eq!(
+            classify(&full_row("Artist\\Album\\a.opus", 130, 5.0, false), &lad),
+            Some(Band::Low)
+        );
+    }
+
+    /// Mirrors `test_classify_vbr_256_is_high`: a VBR file passes a floor at
+    /// 0.85 of it, so 256 kbps reaches "high" while a real LAME V0 ~245 does not.
+    #[test]
+    fn classify_lets_a_vbr_file_clear_a_floor_at_a_share_of_it() {
+        let lad = ladder_with(json!({}));
+        assert_eq!(
+            classify(&full_row("Artist\\Album\\a.mp3", 256, 5.0, true), &lad),
+            Some(Band::High)
+        );
+        assert_eq!(
+            classify(&full_row("Artist\\Album\\a.mp3", 245, 5.0, true), &lad),
+            Some(Band::Mid)
+        );
+    }
+
+    /// Mirrors `test_classify_lossless`: a listed lossless format is lossless
+    /// whatever its bitrate, and an .m4a above 500 kbps is ALAC.
+    #[test]
+    fn classify_marks_a_listed_lossless_format() {
+        let lad = ladder_with(json!({ "formats": ["mp3", "m4a", "flac", "wav"] }));
+        assert_eq!(
+            classify(&full_row("Artist\\Album\\a.flac", 0, 5.0, false), &lad),
+            Some(Band::Lossless)
+        );
+        assert_eq!(
+            classify(&full_row("Artist\\Album\\a.m4a", 900, 5.0, false), &lad),
+            Some(Band::Lossless)
+        );
+        assert_eq!(
+            classify(&full_row("Artist\\Album\\a.wav", 1411, 5.0, false), &lad),
+            Some(Band::Lossless)
+        );
+    }
+
+    /// Mirrors `test_classify_format_override`: a per-format floor replaces the
+    /// scaled default for that format only.
+    #[test]
+    fn classify_honours_a_per_format_floor_override() {
+        let lad = ladder_with(json!({ "format_overrides": { "m4a": { "high": 256 } } }));
+        assert_eq!(
+            classify(&full_row("Artist\\Album\\a.m4a", 256, 5.0, false), &lad),
+            Some(Band::High)
+        );
+        assert_eq!(
+            classify(&full_row("Artist\\Album\\a.mp3", 256, 5.0, false), &lad),
+            Some(Band::Mid)
+        );
+    }
+
+    /// Mirrors `test_classify_unlisted_format_none`: a format the ladder does
+    /// not list is not classified at all.
+    #[test]
+    fn classify_a_format_the_ladder_does_not_list_is_none() {
+        let lad = ladder_with(json!({ "formats": ["mp3"] }));
+        assert_eq!(
+            classify(&full_row("Artist\\Album\\a.ogg", 320, 5.0, false), &lad),
+            None
+        );
+    }
+
+    /// Mirrors `test_unknown_accepted_as_line`: "unknown" is a valid line, so
+    /// every ticked band lands in the normal step.
+    #[test]
+    fn steps_take_unknown_as_a_line() {
+        let lad = ladder_with(json!({ "harder_after": "unknown", "youtube_after": "unknown" }));
+        assert_eq!(lad.harder_after, Band::Unknown);
+        assert_eq!(
+            steps(&lad).normal,
+            vec![Band::High, Band::Mid, Band::Low, Band::Poor]
+        );
+    }
+
+    /// Mirrors `test_order_quality_first`: band first, then the ladder's format
+    /// order, then the better match.
+    #[test]
+    fn order_quality_first_ranks_by_band_then_format() {
+        let lad = ladder_with(json!({ "formats": ["mp3", "m4a"] }));
+        let pool = vec![
+            full_row("Artist\\Album\\a.m4a", 320, 9.0, false),
+            full_row("Artist\\Album\\b.mp3", 256, 10.0, false),
+            full_row("Artist\\Album\\c.mp3", 320, 8.0, false),
+        ];
+        let names: Vec<&str> = order_for_step(&pool, &lad, Step::Normal, &HashSet::new())
+            .iter()
+            .map(|row| last_segment(row))
+            .collect();
+        assert_eq!(names, vec!["c.mp3", "a.m4a", "b.mp3"]);
+    }
+
+    /// Mirrors `test_order_format_first`: with `order = "format"` the format
+    /// order wins over the band.
+    #[test]
+    fn order_format_first_ranks_by_format_then_band() {
+        let lad = ladder_with(json!({ "formats": ["mp3", "m4a"], "order": "format" }));
+        let pool = vec![
+            full_row("Artist\\Album\\a.m4a", 320, 9.0, false),
+            full_row("Artist\\Album\\b.mp3", 256, 10.0, false),
+            full_row("Artist\\Album\\c.mp3", 320, 8.0, false),
+        ];
+        let names: Vec<&str> = order_for_step(&pool, &lad, Step::Normal, &HashSet::new())
+            .iter()
+            .map(|row| last_segment(row))
+            .collect();
+        assert_eq!(names, vec!["c.mp3", "b.mp3", "a.m4a"]);
+    }
+
+    /// Mirrors the second half of `test_best_band_seen`: the best band among a
+    /// mixed pool is the first ticked one, or `None` for no rows.
+    #[test]
+    fn best_band_seen_names_the_strongest_classified_row() {
+        let lad = ladder_with(json!({}));
+        let pool = vec![
+            full_row("Artist\\Album\\a.mp3", 128, 5.0, false),
+            full_row("Artist\\Album\\b.mp3", 64, 5.0, false),
+        ];
+        assert_eq!(
+            best_band_seen(&pool, &lad, &HashSet::new()),
+            Some(Band::Poor)
+        );
+    }
+
+    /// Mirrors `test_order_within_band_match_first`: inside one band the better
+    /// match comes first, or the higher bitrate with `prefer_bitrate`.
+    #[test]
+    fn order_within_a_band_puts_the_better_match_first() {
+        let names = |lad: &Ladder, pool: &[Value]| -> Vec<String> {
+            order_for_step(pool, lad, Step::Normal, &HashSet::new())
+                .iter()
+                .map(|row| last_segment(row).to_string())
+                .collect()
+        };
+        let by_match = vec![
+            full_row("Artist\\Album\\a.mp3", 320, 7.0, false),
+            full_row("Artist\\Album\\b.mp3", 320, 9.0, false),
+        ];
+        assert_eq!(
+            names(&ladder_with(json!({})), &by_match),
+            vec!["b.mp3", "a.mp3"]
+        );
+        let by_bitrate = vec![
+            full_row("Artist\\Album\\a.mp3", 300, 9.0, false),
+            full_row("Artist\\Album\\b.mp3", 320, 7.0, false),
+        ];
+        assert_eq!(
+            names(&ladder_with(json!({ "prefer_bitrate": true })), &by_bitrate),
+            vec!["b.mp3", "a.mp3"]
+        );
+    }
+
+    /// Mirrors `test_normalize_garbage_gives_defaults`: `None` normalizes to
+    /// the default ladder.
+    #[test]
+    fn normalize_nothing_gives_the_defaults() {
+        assert_eq!(
+            normalize_ladder(&Value::Null)
+                .expect("defaults are valid")
+                .formats,
+            default_ladder().formats
+        );
+    }
+
+    /// Mirrors `test_int_survives_overflow`: a non-finite number is the default,
+    /// never a panic or a saturated integer.
+    #[test]
+    fn an_overflowing_number_is_the_default() {
+        // Python's `_int(float('inf'), 7)` returns 7; "inf"/"1e999" reach the
+        // same non-finite value here.
+        assert_eq!(to_int(Some(&json!("inf")), 7, 0), 7);
+        assert_eq!(to_int(Some(&json!("1e999")), 7, 0), 7);
+    }
+
+    /// Mirrors `test_migrate_user_strict_mp3_320`.
+    #[test]
+    fn legacy_strict_mp3_320_migrates_to_a_single_band() {
+        let lad = ladder_from_legacy(&strict_320());
+        assert_eq!(lad.formats, vec!["mp3".to_string()]);
+        assert_eq!(ticked(&lad), vec![Band::High]);
+        assert_eq!(lad.band_floors.high, 320);
+        assert_eq!(lad.order, "format");
+        assert!(steps(&lad).last_resort.is_empty());
+        assert!(steps(&lad).backup.is_empty());
+    }
+
+    /// Mirrors `test_migrate_old_defaults`.
+    #[test]
+    fn legacy_old_defaults_migrate_to_a_full_ladder() {
+        let lad = ladder_from_legacy(&old_defaults());
+        assert_eq!(
+            lad.formats.iter().take(2).cloned().collect::<Vec<_>>(),
+            vec!["mp3".to_string(), "flac".to_string()]
+        );
+        assert_eq!(lad.formats.len(), LADDER_FORMATS.len());
+        assert_eq!(
+            ticked(&lad),
+            vec![Band::Lossless, Band::High, Band::Mid, Band::Unknown]
+        );
+        assert_eq!(lad.band_floors.mid, 256);
+        assert_eq!(lad.order, "quality");
+        assert_eq!(lad.harder_after, Band::Unknown);
+        assert_eq!(lad.youtube_after, Band::Unknown);
+        assert!(!lad.search_harder);
+    }
+
+    /// Mirrors `test_migrate_unknown_reject`.
+    #[test]
+    fn legacy_unknown_reject_is_ignored_while_advanced_is_off() {
+        assert!(!ladder_from_legacy(&unknown_reject()).bands.unknown);
+        let mut off = unknown_reject();
+        off["advanced"] = json!(false);
+        assert!(ladder_from_legacy(&off).bands.unknown);
+    }
+
+    /// Mirrors `test_migrate_fine_tune_ignored_when_off`.
+    #[test]
+    fn legacy_fine_tune_is_ignored_while_advanced_is_off() {
+        let base = json!({
+            "extensions": ["mp3", "m4a"],
+            "extensions_whitelist": true,
+            "min_bitrate": 128,
+            "format_min_bitrate": { "m4a": 128 },
+        });
+        assert!(ladder_from_legacy(&base).format_overrides.is_empty());
+        let mut on = base;
+        on["advanced"] = json!(true);
+        let ladder = ladder_from_legacy(&on);
+        assert_eq!(
+            ladder.format_overrides.keys().collect::<Vec<_>>(),
+            vec!["m4a"]
+        );
+        assert_eq!(ladder.format_overrides["m4a"]["poor"], 128);
+    }
+
+    /// Mirrors `test_migrate_odd_legacy_values`.
+    #[test]
+    fn legacy_odd_values_still_migrate() {
+        let zero = ladder_from_legacy(&json!({ "extensions": [], "min_bitrate": 0 }));
+        assert_eq!(
+            zero.formats.iter().take(2).cloned().collect::<Vec<_>>(),
+            vec!["mp3".to_string(), "flac".to_string()]
+        );
+        for band in [Band::High, Band::Mid, Band::Low, Band::Poor, Band::Trash] {
+            assert!(zero.bands.get(band), "{} should be ticked", band.as_str());
+        }
+        let wma = ladder_from_legacy(&json!({
+            "extensions": ["wma", "mp3"],
+            "min_bitrate": 192,
+        }));
+        assert!(!wma.formats.contains(&"wma".to_string()));
+        assert_eq!(wma.formats[0], "mp3");
+        // None of these panic.
+        ladder_from_legacy(&json!({ "min_bitrate": "x", "extensions": "mp3,flac" }));
+        ladder_from_legacy(&json!({}));
+        ladder_from_legacy(&Value::Null);
+    }
+
+    /// Mirrors `test_migrate_pins_opus_floor_in_its_own_kbps`.
+    #[test]
+    fn legacy_pins_the_opus_floor_in_its_own_kbps() {
+        let lad = ladder_from_legacy(&old_defaults());
+        assert_eq!(lad.format_overrides["opus"]["mid"], 256);
+    }
+
+    /// Mirrors `test_migrate_max_bitrate_keeps_lossless_off`.
+    #[test]
+    fn legacy_max_bitrate_keeps_lossless_off() {
+        let lad = ladder_from_legacy(&max_cap());
+        assert!(!lad.bands.lossless);
+        assert_eq!(classify(&row("x.flac", 900), &lad), Some(Band::Lossless));
+        assert!(!steps(&lad).normal.contains(&Band::Lossless));
+    }
+
+    /// Mirrors `test_effective_ladder_ignores_a_non_dict_ladder`.
+    #[test]
+    fn a_non_object_saved_ladder_falls_back_to_the_legacy_settings() {
+        let legacy = json!({ "extensions": ["mp3"], "min_bitrate": 320 });
+        let expected = ladder_from_legacy(&legacy);
+        for bad in [json!("x"), json!(["x"]), Value::Null] {
+            let mut block = legacy.clone();
+            block["ladder"] = bad;
+            assert_eq!(effective_ladder(&block), expected);
+        }
+    }
+
+    /// Mirrors `test_effective_ladder_warns_once_per_bad_value`: the same bad
+    /// saved ladder is recorded (and so logged) only once.
+    #[test]
+    fn a_bad_saved_ladder_is_warned_about_once() {
+        let saved = json!({ "formats": ["wma-unique-test"] });
+        let key = saved.to_string();
+        WARNED.lock().unwrap().remove(&key);
+        effective_ladder(&json!({ "ladder": saved, "min_bitrate": 256 }));
+        assert!(WARNED.lock().unwrap().contains(&key));
+        // The value is already recorded, so a second sighting adds nothing.
+        assert!(!WARNED.lock().unwrap().insert(key));
     }
 }

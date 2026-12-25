@@ -195,6 +195,16 @@ fn http_status(error: &SourceError) -> u16 {
     }
 }
 
+/// The wait before retrying a rate-limited request, or `None` when the status
+/// isn't a retryable one (or the retries are exhausted).
+fn retry_wait(status: u16, attempt: usize) -> Option<f64> {
+    if RETRY_STATUSES.contains(&status) && attempt < RETRY_WAITS.len() {
+        Some(RETRY_WAITS[attempt])
+    } else {
+        None
+    }
+}
+
 /// Block until at least [`MIN_INTERVAL`] seconds have elapsed since the last
 /// request.
 async fn rate_wait() {
@@ -239,9 +249,9 @@ async fn search_or_none(
                 Ok(value) => break value,
                 Err(error) => {
                     let status = http_status(&error);
-                    if RETRY_STATUSES.contains(&status) && attempt < RETRY_WAITS.len() {
+                    if let Some(wait) = retry_wait(status, attempt) {
                         // Apple's limit is per minute: a short wait usually clears it.
-                        tokio::time::sleep(Duration::from_secs_f64(RETRY_WAITS[attempt])).await;
+                        tokio::time::sleep(Duration::from_secs_f64(wait)).await;
                         attempt += 1;
                         continue;
                     }
@@ -404,6 +414,13 @@ pub fn artwork_url_at(url: &str, size: u32) -> String {
         .into_owned()
 }
 
+/// Whether a lookup's outcome is worth remembering: a genuine no-match
+/// (`failed` false, empty `base`) is, but a failed request is not - that would
+/// leave the whole album without iTunes art.
+fn cache_artwork_result(base: &str, failed: bool) -> bool {
+    !base.is_empty() || !failed
+}
+
 /// Search the iTunes podcast directory for *query*.
 ///
 /// Keyless, like the song search above. Each result carries a `feedUrl` - the
@@ -541,7 +558,7 @@ pub async fn fetch_artwork_url(client: &HttpClient, song: &Value, size: u32) -> 
         .unwrap_or_default();
     // A failed request (rate limit, network) isn't "iTunes has no cover":
     // remembering it would leave the whole album without iTunes art.
-    if !cache_key.is_empty() && (!base.is_empty() || !failed) {
+    if !cache_key.is_empty() && cache_artwork_result(&base, failed) {
         ARTWORK_CACHE
             .lock()
             .unwrap()
@@ -824,5 +841,32 @@ mod tests {
             "https://music.apple.com/us/artist/radiohead/657515"
         );
         assert!(item["price"].is_null());
+    }
+
+    // ---- `tests/test_itunes_artwork_retry.py` (mirror) ----
+
+    /// Mirrors `test_rate_limited_lookup_is_tried_again`: a 429 (or Apple's
+    /// 403) is waited out and retried, twice, before the request is given up.
+    #[test]
+    fn rate_limited_lookup_is_tried_again() {
+        for status in [429, 403] {
+            assert_eq!(retry_wait(status, 0), Some(RETRY_WAITS[0]));
+            assert_eq!(retry_wait(status, 1), Some(RETRY_WAITS[1]));
+            // Both retries spent → give up.
+            assert_eq!(retry_wait(status, RETRY_WAITS.len()), None);
+        }
+        // Other failures aren't rate limits.
+        assert_eq!(retry_wait(500, 0), None);
+        assert_eq!(retry_wait(0, 0), None);
+    }
+
+    /// Mirrors `test_no_match_is_still_remembered`: a genuine no-match is
+    /// cached, but a failed request is not.
+    #[test]
+    fn no_match_is_still_remembered() {
+        assert!(cache_artwork_result("", false));
+        assert!(cache_artwork_result("https://x/100x100bb.jpg", false));
+        assert!(cache_artwork_result("https://x/100x100bb.jpg", true));
+        assert!(!cache_artwork_result("", true));
     }
 }

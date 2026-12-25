@@ -1,0 +1,89 @@
+name: Final Test Coverage (manual)
+
+# Manual only — this workflow never runs on push or pull request. The everyday
+# run is `./scripts/check.sh` on your own machine (macOS, arm64); this workflow
+# is the *final* coverage gate, triggered by hand from the Actions tab.
+#
+# It runs the repo quality gate and then produces Rust + Web coverage reports as
+# artifacts.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Git ref to test (defaults to the selected branch)
+        type: string
+        default: ""
+      upload_artifacts:
+        description: Upload the coverage reports as artifacts
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-coverage-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  coverage:
+    name: Rust + Web coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy, llvm-tools-preview
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend deps
+        run: npm --prefix frontend ci
+
+      - name: Quality gate (fmt, clippy, cargo test, prettier, vue-tsc, vitest, SSG build)
+        run: ./scripts/check.sh
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@cargo-llvm-cov
+
+      - name: Rust coverage — lcov
+        run: cargo llvm-cov --workspace --lcov --output-path lcov.info
+
+      - name: Rust coverage — summary
+        run: cargo llvm-cov --workspace --summary-only
+
+      - name: Web coverage
+        run: |
+          npm --prefix frontend install --no-save @vitest/coverage-v8@^5.1.2
+          npm --prefix frontend run test -- --coverage
+
+      - name: Upload coverage reports
+        if: ${{ inputs.upload_artifacts }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-reports
+          path: |
+            lcov.info
+            frontend/coverage
+          if-no-files-found: warn

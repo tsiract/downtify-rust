@@ -196,6 +196,420 @@ Evidence (rebuild): `frontend/src/config.ts:31-44`,
 `frontend/src/model/api.js` (`socketURL`), `frontend/vite.config.ts` (`define`),
 `frontend/src/generated/app-config.ts`.
 
+## DEV-15 — Playlist names are a single global namespace, not per-user
+
+A rebuild team will reasonably assume each user owns a **private** playlist
+namespace — "my playlist `Chill`" and "your playlist `Chill`" coexist. The observed
+store does **not** work that way: `playlists` is **keyed on `name`** (with
+`user_id` merely a column), `playlist_tracks` keys on
+`(playlist_name, track_spotify_id)`, and `manual_playlist_owners` maps one
+`name_key` to one owner. So a playlist name is **globally unique across all users**,
+and a second user cannot create a playlist whose name another user already holds.
+The rename path says so outright: `409 A playlist with that name already exists`.
+**Deviation:** the ownership/sharing model (`manual_playlist_owners`,
+`playlist_shares`) *reads* as per-name collaboration, but the key makes it
+per-server uniqueness — two users silently collide. Compounded by `DEV-02`, a
+Subsonic client's `createPlaylist` that loses the race answers **HTTP 200** with an
+in-body **failed** status, so the client (e.g. Substreamer) reports **success**
+while no playlist is created. Evidence: `data-contracts/01-library-store.md`
+`DATA-01-2`; `schema/library_a.py:11-42`; `api-contracts/07-playlists.md` `API-09-08`
+(`409`); `api-contracts/15-subsonic.md` `API-31-32`; `DEV-02`.
+
+**Rebuild rule:** decide the isolation scope explicitly and document it. Either
+keep global uniqueness (and make `createPlaylist`/rename answer a clear,
+client-visible failure that app clients can distinguish from success) **or** move
+to **per-user namespacing** — which is what the ownership model implies — by keying
+on `(user_id, name)` and keeping `playlist_shares` for the genuinely-shared case.
+Do not leave the two models mixed.
+
+## DEV-16 — `public` playlist visibility is not honoured for other non-admin users
+
+A playlist's `visibility` is `private` / `shared` / `public` and the owner can set
+it (the web app exposes it; the contract lists the three states —
+`api-contracts/07-playlists.md`, "Ownership and sharing"). **Observed (maintainer,
+2026-12-24):** after setting a playlist **public**, a **second, non-admin user
+signed in to the native web app cannot see it** — their playlist list shows only
+their own. Only an **admin** sees everyone's (which does match the contract and is
+correct — see the "checked and found consistent" note below). **Deviation:** a
+`public` playlist is documented as visible beyond its owner, but it does not
+surface to other ordinary users on the native surface. Combined with `RG-SUB-01` /
+`RG-SUB-02` (the Subsonic bridge neither emits nor lists `public`), the `public`
+state is effectively inert on **both** surfaces. Evidence (contract):
+`api-contracts/07-playlists.md:62-65,91`, `api-contracts/13-mobile-api.md`
+`API-20-10`; (Subsonic) `api-contracts/15-subsonic.md` `API-31-30` / `API-31-33`.
+
+**Rebuild rule:** treat playlist visibility as **one authoritative store** shared by
+the native API and the Subsonic bridge. A playlist set `public` MUST appear in every
+signed-in user's playlist list (native **and** `getPlaylists`); `shared` MUST
+appear only for its named users; `private` only for the owner; an **admin** sees
+all. A visibility change on either surface MUST be reflected on the other.
+
+## DEV-17 — Playlist listings omit `owner`, so a sharee is offered delete
+
+Substreamer (and OpenSubsonic clients generally) decide whether a playlist is
+editable — including a **delete** action — from the playlist's **`owner`** field,
+compared with the signed-in username; a **missing** `owner` is treated as "mine"
+(literally `playlist?.owner == null || owner === username` → `canEdit`).
+**Observed (maintainer, 2026-12-24):** when a playlist is shared to another user
+from the Downtify web app, the **sharee CAN see it in Substreamer** (so explicit
+`shared` propagation works) — but Substreamer also offers them **delete**, because
+the bridge's `getPlaylists` / `getPlaylist` do not convey ownership. **Deviation:**
+the contract keeps `deletePlaylist` owner-only (`API-31-34`) and lets only an
+owner/editor change tracks (`api-contracts/07-playlists.md:59`), yet the listing
+carries no `owner`, so a non-owner is invited to act — and if the server does not
+also reject, could delete a playlist that is not theirs. The spec is itself loose
+here: `15-subsonic.md:49` says an owner **or editor** may "delete", while
+`API-31-34` says owner only. Evidence:
+`substreamer/src/screens/playlist-detail.tsx:266-270,452,680`;
+`api-contracts/15-subsonic.md` `API-31-30`/`API-31-31`/`API-31-34` (line 49 vs
+253); `api-contracts/07-playlists.md:59`.
+
+**Rebuild rule:** (1) every `getPlaylists` / `getPlaylist` entry MUST emit `owner`
+(the owner's username, matching the `u` username) so a client can tell it is not
+the owner; (2) `deletePlaylist` and `updatePlaylist` MUST be **owner-only**
+server-side and answer the in-body **failed** status otherwise — a sharee MUST NOT
+be able to delete. Decide explicitly whether editors may delete (the native API
+says no: `API-09-20` is owner-only).
+
+**Refinement (maintainer, 2026-12-24) — a sharee's "delete" is a *leave*, not a
+destroy.** Rather than only answering `failed`, the bridge SHOULD treat a
+`deletePlaylist` from a **non-owner** as a self-scoped **leave / unfollow**: drop
+the playlist from that caller's `shared_with_me` set only, leaving the owner's
+playlist — and every other sharee's copy — intact. This matches
+`authorization-model/04-per-user-isolation-and-quotas.md:82-88` (`SEC-AUTH-10d`:
+listings carry `owner_id`, `mine`, `followed`, `shared_with_me`, `can_edit_tracks`).
+The Subsonic wire has no "unfollow" method, so `deletePlaylist` is the only signal a
+sharee can send, and the client expects the item to disappear from *their* list — a
+hard `failed` would leave them stuck with it. The leave MUST be **attributable and
+not silent**: record an activity entry (`security-requirements/05-redaction-audit-and-logging.md:93-100`,
+`SEC-12f` — `kind`/`user_id`/`username`/`summary`/`detail`) so the owner can see
+**which** user removed it. Label it a *share removal*, never "deleted by X"; it is
+not a deletion. A leave MUST NOT blacklist the user — the owner may re-share later.
+Surfacing "who left" is a **Downtify-native** behaviour (web/PWA + the `/api/v1`
+follow/unfollow); a Subsonic client shows only that the playlist is gone, not who
+left. Editor delete is resolved the same way: an editor may edit tracks if granted,
+but leaving is still a leave, not a destroy.
+
+## DEV-18 — A sharee's leave rewrites `public` into an enumerated `shared` list
+
+**Observed (maintainer, 2026-12-24):** the owner set a playlist to **`public`** (so
+all users see it; 9 other users plus the owner). When **one** of those users removed
+the playlist on their side, Downtify did **not** treat it as a per-user opt-out — it
+**stopped treating the playlist as public** and rewrote it as a `shared` list naming
+the **other eight** users. **Deviation:** `public` is a property of the playlist
+(visible to *everyone*, including users created later), while a leave is a property
+of the user; the spec already models the correct per-user opt-out.
+`api-contracts/13-mobile-api.md:182-184` (`API-20-…` listing) shows public playlists
+as "followed, plus — unless *Show public playlists* is off — the rest", and
+`API-20-13`/`API-20-14` **follow / unfollow** a public playlist idempotently without
+touching its visibility. A **non-owner must not change visibility at all**:
+`api-contracts/07-playlists.md` `API-09-13` (`PUT /api/library/playlists/visibility`)
+is **owner-only**. Enumerating membership also **freezes** it — a user added later
+would never see a playlist the owner still calls public. Evidence:
+`downtify/web/routes/mobile.py:172-229,541-570`;
+`downtify/web/routes/playlists.py:679-788`.
+
+**Rebuild rule:** a leave — however triggered (`DELETE /playlists/follow`, a Subsonic
+`deletePlaylist`, or the *Show public playlists* opt-out) — MUST be recorded **per
+user** and MUST leave the owner's `visibility` **unchanged**; a `public` playlist
+stays `public`, and its membership is **never** materialised into a `shared_with`
+list. Only the owner may change `visibility`/`shared_with`/`editors`. Combined with
+`DEV-17`: the leaver stops seeing it (self-scoped), the owner keeps `public`, and
+the owner's activity trail names the leaver.
+
+## DEV-19 — CI is manual-only in the rebuild; coverage runs locally
+
+**Observed (upstream):** the Python project gates every push and pull request with
+the Test workflow (`CICD-01`) and publishes the image on a *published release*
+(`CICD-13`). Evidence: `.github/workflows/test.yml:1`, `.github/workflows/build.yml:3-5`.
+
+**Deviation (project decision, 2026-12-24):** the rebuild does **not** activate
+automatic test CI. The everyday test/coverage run is **local** (`./scripts/check.sh`
+on the maintainer's Mac). GitHub Actions is used **only** through two hand-triggered
+workflows (`workflow_dispatch`), never `push` / `pull_request` / `release`:
+- `.github/workflows/test-coverage.yml` — the **final** coverage gate (the quality
+  gate, then Rust `cargo llvm-cov` + Web `vitest --coverage`).
+- `.github/workflows/docker-image.yml` — the multi-arch image build/publish to the
+  **GitHub Container Registry** (`ghcr.io/<owner>/<repo>`).
+
+**Rebuild rule — deliberate, tracked departure:** a rebuild MUST NOT wire the test
+suite to `push`/`pull_request`, and MUST NOT trigger the image build on a release
+event; the final coverage run and the image build are **manual triggers only**.
+The image MUST build for `linux/amd64` **and** `linux/arm64` — the arm64 variant is
+the primary target (aarch64, UGREEN NAS DH4300). Evidence:
+`.github/workflows/test-coverage.yml`, `.github/workflows/docker-image.yml`,
+`Dockerfile`.
+
+## DEV-20 — The settings route works over the raw settings map, not a merged one
+
+**Observed (upstream):** `POST /api/settings/update` runs over
+`app_state.settings`, which the app's start-up already merged over
+`DEFAULT_SETTINGS` and clamped (`downtify/web/app.py` boot →
+`services/settings.py:load_settings`), so every key the loop iterates is
+present and in range before the request arrives. It also threads the new
+settings into live objects: it re-reads the download concurrency into
+`downloader`, re-refreshes the maintenance slot pool (`maintenance_slots.refresh`),
+rebuilds the `download_semaphore` / `maintenance_semaphore`, and, when library
+paths moved, calls `invalidate_library_paths_cache`, `unmap_removed_extra_folders`,
+`normalize_lyrics_location` and `bind_lrc_resolver`. Evidence:
+`downtify/web/routes/settings.py:233-573`, `downtify/services/settings.py`.
+
+**Deviation (reconstruction):** `crates/downtify-server/src/routes/settings.rs`
+reads and writes `AppState.settings` (a `downtify-core::settings::Settings` over
+the raw file map — `Settings::load` reads the file only, no defaults merge / no
+clamp). Consequences the rebuild accepts:
+- The per-key loop is driven by `settings_service::default_settings()` and only
+  touches keys the payload names, so a request over a default-less file still
+  works, but a key absent from both the file and the payload is not back-filled
+  by this route (the boot `load_settings` merge has no caller yet).
+- There is no live `downloader` object to thread: the Rust `DownloadRunner`
+  reads `Settings` on each pick-up, so a concurrency change lands on the next
+  download with no per-request push.
+- `SlotPool` rebuilds itself from the live settings, so no semaphore rebuild or
+  `maintenance_slots.refresh` is needed; the parallel-limit side-effects only
+  nudge slskd (`reset_slskd_parallelism`).
+- The library-path housekeeping (`invalidate_library_paths_cache`,
+  `unmap_removed_extra_folders`, `normalize_lyrics_location`, `bind_lrc_resolver`)
+  has no Rust counterpart at this route; extra folders are re-derived from the
+  settings on each scan.
+- `DELETE /api/cookies` cannot surface the Python `OSError → 500`
+  (`"Could not remove the file: …"`): `CookiesStore::delete() -> bool`, so a
+  failed unlink is reported as the store's ordinary status, not a 500.
+
+**Rebuild rule:** keep the route over `Settings::load`'s raw map; do **not** add
+a per-request defaults-merge or a live-downloader push here without porting the
+boot `load_settings` merge and a `DownloadRunner` settings handle first. The
+error shapes, the change bookkeeping (`settings_changed` activity, names only)
+and the `music_policy_changed` hub frame match Python.
+
+## DEV-21 — The download policy serialises with an in-process mutex, not row locks
+
+**Observed (upstream):** `downtify/downloads/policy.py` keeps one connection and
+guards a find-or-create with an exclusive write section — `BEGIN IMMEDIATE` on
+SQLite, a `pg_advisory_xact_lock(hashtext('download_policy'))` plus
+`SELECT … FOR UPDATE` on PostgreSQL (`_begin_write` / `_row_lock`) — and holds
+the in-flight attempt set in a `threading.RLock`. `str.casefold()` folds the
+keys. The route (`downtify/web/routes/download_policy.py`) answers
+`503 {code: 'monitor_unavailable'}` when `state.monitor_db` is absent. Evidence:
+`downtify/downloads/policy.py:1-312`, `downtify/web/routes/download_policy.py`.
+
+**Deviation (reconstruction):** `crates/downtify-monitor/src/download_policy.rs`
+runs each statement on a pooled connection and serialises the same find-or-create
+with an in-process `tokio::sync::Mutex`, keeping the active set in memory (as
+Python does). Consequences the rebuild accepts:
+- A **second process** writing the same monitor database concurrently is not
+  covered — a self-hosted install runs one server.
+- Keys fold with `str::to_lowercase()` rather than `casefold()` (the same choice
+  `downtify-library`'s `fold_text` makes); the two agree on every input these
+  keys carry.
+- The monitor store always exists in Rust, so the route never answers
+  `503 monitor_unavailable`.
+- A body that fails the `Track` bounds (`name` required 1..500, `duration` a
+  float in `0..=86400`, `artists` ≤ 20 strings, the string `max_length`s) answers
+  `422 {"detail": "…"}` (a single message) rather than FastAPI's list-shaped
+  `detail`. The coded refusals keep their exact shapes: `403 admin_required`,
+  `422 identity_uncertain`, `409 attempt_still_stopping`, `404 item_not_found`.
+- The enforcement wrapper (`crates/downtify-server/src/downloader.rs`) checks the
+  policy at `begin`, once more before the fetch, and once more at the publish
+  boundary — Python also runs `cancel_check` on every yt-dlp progress tick, but
+  the Rust progress `Report` callback is synchronous and cannot await a
+  checkpoint, so there is no mid-transfer abort. The exclusion is still honoured
+  before the file is filed, and the `finish` bookkeeping (the `try/finally`) is
+  identical. Python's own checks are throttled to 2 s, so a suppression landing
+  within 2 s of the last check is missed in both.
+
+**Rebuild rule:** the store's semantics (identity resolution, the cumulative
+attempt-time budget, the `identity_uncertain` refusal, manual suppress/resume)
+match Python; keep them. Do **not** reintroduce `503 monitor_unavailable`
+without an optional monitor store, and do not widen the serialising gate to a
+cross-process lock without a real second-writer requirement.
+
+## DEV-22 — The external trash worker takes `--data-dir`, not per-store file paths
+
+**Observed (upstream):** `downtify/library/trash_worker.py` runs the bounded
+filesystem worker on its own. On SQLite it requires `--database` and
+`--auth-database` **files**, opens the auth database through a **read-only**
+SQLite URI (`?mode=ro`) and rechecks each user's `role` inside the worker pass;
+on PostgreSQL both flags are ignored and the stores come from `--data-dir`
+(default `DATABASE_DIR` or `/data`) with the recheck in a `READ ONLY`
+transaction. `--limit` clamps to `1..20`; the summary is
+`{processed, succeeded, failed}`. Evidence:
+`downtify/library/trash_worker.py:35-171`.
+
+**Deviation (reconstruction):** the workspace keeps **one file per store group
+under `DATABASE_DIR`** (DATA-00), so `crates/downtify-cli/src/main.rs`
+(`TrashWorker`) takes a single `--data-dir` for both backends and derives the
+library (`downtify_library.db`) and auth (`downtify_auth.db`) files from it; the
+SQLite files must already exist (`required_database_unavailable`, mirroring the
+Python guard) so a misconfiguration never creates an empty library. Consequences
+the rebuild accepts:
+- `--database` / `--auth-database` are not offered; the mount the operator
+  allowlists is the data directory, not two individual files.
+- The auth store is opened through the pooled `Db`, which is **read-write**,
+  not the read-only URI/transaction Python uses. The worker only ever reads
+  (`SELECT id FROM users WHERE role = 'admin'`), so the behavior matches; a
+  read-only pool is a possible later tightening.
+- The admin set is read **once per pass** (as the embedded worker already does in
+  `routes::trash::admin_ids`) rather than queried per user mid-pass. For one
+  bounded pass the two agree.
+- `required_database_unavailable` is reported as a `stderr` error with a
+  non-zero exit (Python prints the bare string and `SystemExit`s); the
+  user-facing result and the summary JSON are unchanged.
+Guarded by `crates/downtify-cli/tests/trash_worker.rs` (a mirror of
+`tests/test_trash_worker_unittest.py`).
+
+**Rebuild rule:** keep the worker's observable contract (one pass, `--limit`
+`1..20`, the `{processed, succeeded, failed}` JSON on stdout, nothing moved when
+the requesting account is no longer an admin). If a per-file `--database`
+interface is ever required, add it rather than replacing `--data-dir`.
+
+## DEV-23 — The embedded trash worker does not wait for the library upgrade
+
+**Observed (upstream):** `downtify/web/routes/trash.py:run_worker_pass` returns
+`[]` and moves nothing while the library upgrade is running
+(`state.upgrade_runner.status()['state'] == 'running'`), so a pass never rewrites
+a file the upgrade is rewriting. Evidence: `tests/test_trash_embedded.py::
+test_embedded_worker_waits_for_the_library_upgrade`.
+
+**Deviation (reconstruction):** the library upgrade runner is **not ported**
+yet (`downtify/upgrade/runner.py`; the deferred work is recorded as `UP-09`),
+so `crates/downtify-server/src/routes/trash.rs:held_back` notes the missing
+runner and lets a pass proceed — it only holds back the work ids whose file is
+playing. Consequence: the embedded worker may move a file while an upgrade is
+running, which cannot happen in the Python build. Guard this when the upgrade
+runner lands (`held_back` should return `None` while it is running).
+
+**Rebuild rule:** restore the "hold every operation back while the upgrade runs"
+behavior together with the upgrade-runner port; do not add a separate flag.
+
+## DEV-24 — The PostgreSQL trash test variants have no Rust harness
+
+**Observed (upstream):** `tests/pg/test_library_trash_pg.py` and
+`tests/pg/test_trash_worker_pg.py` re-run the trash store and worker against a
+real PostgreSQL database, gated on `TEST_DATABASE_URL` with a per-test
+`create schema` / `drop schema`. They pin the PostgreSQL-only branches: the
+`make_authorizer(Database)` path, `test_postgres_main_ignores_file_args`,
+`test_postgres_main_without_file_args`, and the SQLite-only
+`test_sqlite_main_still_requires_file_args`.
+
+**Deviation (reconstruction):** the workspace has **no PostgreSQL test harness**
+(no `TEST_DATABASE_URL` / `#[ignore]`-style gate anywhere in `crates/`), so the
+`tests/pg/` variants are not mirrored. The **SQLite** halves that are shared with
+the non-pg suites *are* covered: `the_admin_set_holds_the_admins_only`
+(`crates/downtify-cli/src/main.rs`) pins the admin recheck over a real SQLite
+auth file, and `crates/downtify-library/src/trash.rs` runs the whole store over
+SQLite. The backend-specific trash branches that only a live PostgreSQL can
+exercise stay unverified until a PG test harness exists.
+
+**Rebuild rule:** when a PostgreSQL test harness is introduced, port the
+`tests/pg/test_*.py` trash variants 1:1; keep the store dialect-agnostic (the
+`is_postgres()` guard in `crates/downtify-library/src/trash.rs`) so both backends
+behave the same.
+
+## DEV-25 — The AcoustID library-upgrade cases wait on the upgrade runner
+
+**Observed (upstream):** `tests/test_acoustid.py` drives the **library upgrade**
+with the AcoustID category (`tests/test_acoustid.py::_library` + the seven cases
+after it: `test_acoustid_categories_are_a_run_of_their_own`,
+`test_looking_up_by_sound_writes_nothing`,
+`test_a_confirmed_file_gets_only_its_isrc`,
+`test_anything_less_than_sure_leaves_the_file_alone`,
+`test_nothing_is_asked_while_acoustid_is_off`,
+`test_a_refused_key_fails_the_track_and_writes_nothing`,
+`test_a_look_up_scan_never_turns_into_a_writing_run`): the runner queues the
+`CATEGORY_ACOUSTID` work, skips it while the setting is off, and writes a
+confirmed ISRC into a verified working copy (a lookup-only scan writes nothing).
+
+**Deviation (reconstruction):** the library upgrade runner is **not ported**
+yet (`downtify/upgrade/runner.py`; the deferred work is recorded as `UP-09`) —
+the same missing piece that leaves `DEV-23` open — so those seven
+library-upgrade cases have no Rust counterpart. What *is* mirrored is everything
+below the runner: the whole `acoustid` module
+(`crates/downtify-library/src/acoustid.rs`: key store, fingerprinter, pacing,
+`judge`/`identify`/`status`/`check_key`) and the settings routes
+(`crates/downtify-server/src/routes/acoustid.rs`). The `identify` →
+`judge` → ISRC path the upgrade runner would call is covered directly, so only
+the runner-orchestration assertions stay unverified.
+
+**Rebuild rule:** when the upgrade runner lands (`UP-09`), add the AcoustID
+category wrapper and port the seven cases 1:1; keep the runner calling
+`acoustid::identify`/`status` exactly as the web routes do.
+
+## DEV-26 — Storage quotas: no "not ready" guards, and the Doctor hook waits for the Doctor slice
+
+**Observed (upstream):** `downtify/web/routes/storage_quota.py` reaches its
+services through `_quotas()` / `_users()`, which raise an `HTTPException(500,
+"Quotas are not ready")` / `(500, "Sign-in is not ready")` when the quota store
+or the user table is missing (the app boots them lazily). The five ops are
+otherwise thin reads/writes. Separately, the quota is *enforced* elsewhere:
+`downtify/services/quota.py::storage_quota_refusal` is called from
+`services/downloads.py` before a download starts (raising
+`QuotaExceededError`, surfaced as HTTP `507` via
+`QUOTA_STATUS_CODE`), and `ensure_storage_quota` is called from the download,
+Subsonic and Doctor routes.
+
+**Deviation (reconstruction):** two things.
+
+1. `crates/downtify-server/src/routes/storage_quota.rs` has **no** `500`
+   "not ready" paths. The Rust `StorageQuotas` store is built once in
+   `AppState` (`Stores::new` + `ensure_schemas`, `StoreGroup::Library`), so it is
+   always present; the handlers read it directly instead of through an accessor
+   that can fail. `tests/test_storage_quota.py`'s `/me`-without-a-user case is
+   mirrored as `401`, which is what an absent principal means in the Rust auth
+   middleware.
+2. The **enforcement** half is ported. `crate::quota::ensure_storage_quota`
+   (the `507`, `ApiError::InsufficientStorage`) guards every download handler
+   (`routes/downloads.rs`: `download_url`, `download_batch`, `download_csv`,
+   `download_album`), the music-video save
+   (`routes/music_video.rs::download_music_video`) and the Subsonic "download
+   online" (`routes/subsonic.rs::download_online`, mapped to the Subsonic
+   `GENERIC` error like `_respond`'s `HTTPException` map). The queue refuses a
+   job that runs out of space *while it waited* through the `QuotaGuard` trait
+   (`downtify-download/src/queue.rs`), implemented by `StoreQuotaGuard`
+   (`crate::quota`): `SEC-AUTH-11a` — a quota is enforced when asked for **and**
+   when it starts. The one **remaining** call site is the Doctor
+   `albums_download` (`web/routes/doctor.py:2662`), which waits for the Doctor
+   routes themselves to be ported (they are not yet).
+
+**Rebuild rule:** when the Doctor routes land, call `ensure_storage_quota` in
+`albums_download` before queueing, exactly where the Python does. The refusal
+cases from `tests/test_storage_quota.py` (`test_no_quota_never_refuses`,
+`test_default_quota_refuses_who_is_out_of_space`,
+`test_ensure_storage_quota_answers_507`,
+`test_a_queued_download_is_refused_when_it_starts`, and the `storage_quota_refusal`
+half of `test_own_quota_beats_the_default`) are mirrored in
+`crate::quota::tests` and `downtify-download/src/queue.rs::tests`. Keep the
+management routes free of the not-ready guards: the store is always present in
+the Rust build.
+
+## DEV-27 — The usage report has no `user_folders`, and its JSON keys are ordered
+
+**Observed (upstream):** `downtify/services/usage.py::usage_library_inputs`
+threads `user_folders` from `downtify/services/user_folder_service.py::folders()`
+into `library.usage.usage_report(...)` so the *Working copies* / leftover scan
+also walks a user's own extra folders. The route
+(`downtify/web/routes/library_usage.py`) returns the report as a plain `dict`, so
+its keys keep **insertion order** (`days`, `library`, `by_provider`, `working`,
+`disk`, `snapshot`, `music_videos`) in the JSON body.
+
+**Deviation (reconstruction):** two things the rebuild accepts.
+1. `user_folder_service` has **no Rust port yet**, so
+   `crates/downtify-server/src/routes/library.rs::usage_context` passes
+   `user_folders = &[]` to `usage_report`. Consequence: a user's own extra
+   folders are not counted as working-copy sources until that service lands.
+   Everything else (library totals, per-provider totals, the in-place slskd
+   split, the disk figures, the snapshot day, the music-video totals) matches.
+2. The workspace root `serde_json` is built **without** `preserve_order`, so a
+   `serde_json::Map` serialises its keys **alphabetically** (`by_provider`,
+   `days`, `disk`, `library`, `music_videos`, `snapshot`, `working`) rather than
+   in Python's insertion order. Every key and value is identical; only the
+   order differs, which no consumer reads positionally.
+
+**Rebuild rule:** port `user_folder_service` and pass its folders through
+`usage_context` when it lands; if a byte-for-byte body ever matters, enable
+`serde_json`'s `preserve_order` and build the map in the Python order, but keep
+the current values.
+
 ## Doc-vs-code items that were checked and found consistent
 
 Recorded so the rebuild team does not chase them:
@@ -205,6 +619,13 @@ Recorded so the rebuild team does not chase them:
   `docs/getting-started/environment-variables.md:53`, `downtify/web/app.py:598-609`.
 - The database file list and WAL/PostgreSQL behavior in `docs/database.md` match
   the observed store layout. Evidence: `docs/database.md`, `data-contracts.md`.
+- An **admin** sees every playlist (own + all users'), as the contract's "own
+  unless admin" expects; a maintainer confirmed this works (2026-12-24). Evidence:
+  `api-contracts/07-playlists.md:91`, `api-contracts/15-subsonic.md` `API-31-30`.
+- Explicit **sharing** works across surfaces: a playlist shared to a named user
+  from the web app **does** appear for that user in a Subsonic client; a maintainer
+  confirmed this in Substreamer (2026-12-24). Evidence:
+  `api-contracts/07-playlists.md:62-65`.
 
 ## Unknowns
 
@@ -215,3 +636,28 @@ Recorded so the rebuild team does not chase them:
   implemented and every implemented route documented was not exhaustively diffed
   (the file was too large to read whole; the route surface was extracted
   separately). Marked **unknown**.
+
+## Upstream issue tracker — defects not to reproduce
+
+Triaged from the Python project's public tracker
+(`https://github.com/henriquesebastiao/downtify`) on **2026-12-24**. Windows-only
+and docs-only reports were dropped (maintainer rule). "Rust exposure" is what this
+rebuild (`crates/`, `frontend/`) was found to do.
+
+| ID | Upstream | Defect | Rust exposure (2026-12-24) |
+|----|----------|--------|----------------------------|
+| `UP-01` | #902 (open) | A path component over 255 **bytes** (a "Zalgo" album name: 228 chars / 448 bytes) makes the `Artist/Album/` folder fail with `Errno 36 Filename too long`, on every retry. | **Fixed.** `crates/downtify-core/src/naming.rs` `sanitize_file_name` now cuts each component to `MAX_COMPONENT_BYTES` (255) at a `char` boundary, drops a combining mark left without its base character, and trims a trailing space or dot; the full name still reaches the tags. Guarded by `a_long_component_is_cut_to_the_byte_cap`, `the_cut_lands_on_a_char_boundary`, `a_dangling_combining_mark_is_dropped`. |
+| `UP-02` | #854 (open), #709 (closed) | Files already in the library are not linked into a tracked playlist; "Wanted" and "Download missing" disagree on whether a track is held. | **Fixed.** `MonitorEngine::split_new_tracks` (`crates/downtify-server/src/monitor_engine.rs`) links a new track the library already holds as `OUTCOME_LINKED` when *Overwrite existing files* is off: by its Spotify id in the track index (`library_file_for`, which forgets a dead entry), else as the same song under another id (`same_song_in_library`, indexing the file under the new id — the `#573` fix). The same-song matcher is `crates/downtify-library/src/songs.rs` (`song_key` + length within 3 s; `(Album Version)` / `(From "…")` folded away). Guarded by `an_index_hit_on_an_existing_file_is_linked`, `an_index_hit_whose_file_is_gone_is_forgotten`, `a_same_song_under_another_id_is_linked_and_indexed`, `a_same_song_whose_file_is_gone_is_not_linked`. |
+| `UP-03` | #692 (closed) | Deleting a playlist deletes its audio files, **including files shared with other playlists**. | **Fixed.** `routes::playlists::delete_named` drops the store row and the sidecar M3U and never unlinks the audio — a delete is metadata-only. Guarded by `deleting_a_playlist_keeps_its_audio`. |
+| `UP-04` | #777 (closed) | Unliking a song leaves a stale entry when it is the **only** song in the liked playlist. | **Fixed.** `LikedTracks::unlike` deletes the row unconditionally and `routes::likes::sync_liked_playlist` removes the emptied M3U; the playlist list is read live from the M3Us on every request (`routes::playlists::listing_rows`), so no cached listing can go stale. Guarded by `unliking_the_last_song_removes_the_liked_playlist_and_its_listing`. |
+| `UP-05` | #691 (closed) | Every downloaded playlist shows a second, empty card once M3U generation is on. | **Fixed.** `routes::playlists::listing_rows` merges the M3U side and the store side by name into one card, and skips an empty downloaded playlist; there is one listing source. Guarded by `a_store_playlist_and_its_m3u_are_one_card`. |
+| `UP-06` | #851 (closed) | Podcast episode/artwork fetch returns 403 because no `User-Agent` is sent. | **Already covered.** The shared `HttpClient` defaults a browser UA (`crates/downtify-sources/src/http.rs:223,130`). Keep this when the podcast download path is built. |
+| `UP-07` | #829 (open) | A Deemix "Test connection" wrongly reports "Navidrome rejected the username or password". | **Fixed.** Deemix's login failure arrives as the check pair `auth` + `bad_credentials` — the same pair Navidrome reports — so the single locale key `auth_bad_credentials` was shown for both. `frontend/src/lib/connectionTest.js` now scopes the message to the source being tested: `SOURCE_KEYS.deemix` maps that pair to `deemix_bad_credentials`, `describeTest` takes a `source`, and `ConnectionTest.vue` passes `source: props.kind`; the `deemix_bad_credentials` message ("Deemix refused the login. Check the ARL file it reads from.") was added to all 14 locales. The Rust `check_deemix` already emits the right check shape. Guarded by `connectionTest.test.js` → "words a Deemix login failure as Deemix's, not Navidrome's". |
+| `UP-08` | #761 (open), #767 & #696 (closed) | YouTube Music Premium: metadata lookups run as a **guest** (uploaded cookies ignored), Premium-only tracks vanish, downloads fail (GVS PO Token / stale yt-dlp JS solver). | **Code part fixed; the rest is ops.** `crates/downtify-sources/src/ytmusic_auth.rs` ports `downtify/sources/ytmusic_auth.py` — `auth_headers(path)` builds ytmusicapi's browser sign-in headers (`cookie` for YouTube hosts, broadest domain first; `x-goog-authuser: 0`; the `SAPISIDHASH 0_0` authorization placeholder) from a Netscape `cookies.txt`, requiring `__Secure-3PAPISID`, and `signed_in_as` reads the identity back. `InnerTubeSearch` signs every lookup in with `DOWNTIFY_COOKIES_FILE` (`new()`/`with_client()`/`with_auth_cookies`) and, on a `401`/`403`, asks again as a guest (`post_json_authed`). Guarded by 9 `ytmusic_auth` tests (no SAPISID, `#HttpOnly_`, expiry, narrowest-domain-wins, …) plus `a_client_is_a_guest_without_a_cookies_file`, `auth_cookies_sign_the_client_in`, `a_refusal_is_a_401_or_403`. The GVS PO-Token provider and yt-dlp currency remain dependency/ops work. |
+| `UP-09` | #698, #710, #711, #662, #669, #795, #708, #570 (closed) | Watch/tag/format defects: "Original" format leaves files untagged and fails validation; an unreadable stream fails forever; a retried watch song is filed under "unknown" with no album; one recording saved under several titles; a cross-provider album downloaded twice; "new releases" repeats; sporadic "`cookies.txt` is not a Netscape format file". | Guard each when the matching watch/tag path is built. |
+| `UP-10` | #688, #664 (closed) | Frontend: track context menu overflows the viewport; "Find similar" submit button missing from the DOM. | Frontend regression checks. |
+
+**Ignored:** #760 (`Errno 28 No space left on device` — Windows 11 / WSL2, disk
+full) and #830 (docs link, not functional).
+
+**Tracker size (2026-12-24):** 9 open `bug` issues, 82 closed `bug` issues.

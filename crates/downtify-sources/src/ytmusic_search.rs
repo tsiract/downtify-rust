@@ -16,9 +16,13 @@
 //!   shells out to the `yt-dlp` binary and reads its flat JSON, mirroring
 //!   `providers._youtube_search`.
 //!
-//! Both are guest-mode: they read without signing in. Browser sign-in with the
-//! YouTube cookies (`ytmusic_auth.auth_headers`) and the `yt-dlp` cookie file
-//! are wired by the download layer (`RG-STEP-05`), which owns the cookie jar.
+//! [`InnerTubeSearch`] signs in "as a browser" with the uploaded cookies when
+//! `DOWNTIFY_COOKIES_FILE` points at one (`ytmusic_auth.auth_headers`, `UP-08`):
+//! a guest never sees Premium-only songs, so an album lists them without a
+//! video and they fall out of it. Should YouTube Music refuse the cookies, the
+//! lookup is asked again as a guest rather than failing. Without a cookies file
+//! it stays a guest, as before. The standard-YouTube `yt-dlp` path
+//! ([`YtDlpSearch`]) takes the same cookie file (`--cookies`).
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -33,6 +37,7 @@ use crate::error::{Result, SourceError};
 use crate::http::HttpClient;
 use crate::matching::text_or_empty;
 use crate::ytmusic::{SearchFilter, YoutubeSearch, YtMusicSearch};
+use crate::ytmusic_auth;
 
 /// The YouTube Music InnerTube host. `search` and `browse` both live under it.
 const YTM_API_BASE: &str = "https://music.youtube.com/youtubei/v1";
@@ -69,7 +74,8 @@ fn search_filter_param(filter: Option<SearchFilter>) -> Option<&'static str> {
     }
 }
 
-/// The YouTube Music search/browse client (`EXT-02`), guest mode.
+/// The YouTube Music search/browse client (`EXT-02`), a guest unless it was
+/// given the uploaded cookies (`UP-08`).
 #[derive(Clone)]
 pub struct InnerTubeSearch {
     client: HttpClient,
@@ -77,6 +83,8 @@ pub struct InnerTubeSearch {
     client_version: String,
     language: String,
     region: String,
+    /// ytmusicapi's browser sign-in headers from the cookies file, if any.
+    auth: Option<HeaderMap>,
 }
 
 impl std::fmt::Debug for InnerTubeSearch {
@@ -84,6 +92,7 @@ impl std::fmt::Debug for InnerTubeSearch {
         f.debug_struct("InnerTubeSearch")
             .field("language", &self.language)
             .field("region", &self.region)
+            .field("signed_in", &self.auth.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -96,28 +105,50 @@ impl Default for InnerTubeSearch {
             client_version: YTM_CLIENT_VERSION.to_string(),
             language: "en".to_string(),
             region: "US".to_string(),
+            auth: None,
         }
     }
 }
 
 impl InnerTubeSearch {
-    /// A guest client with the default InnerTube key, language and region.
+    /// The lookup client, signed in with the cookies `DOWNTIFY_COOKIES_FILE`
+    /// points at when it is set (`_ytm`).
     pub fn new() -> Self {
-        Self::default()
+        Self::default().with_env_auth()
     }
 
-    /// Reuse an existing [`HttpClient`] (so the proxy policy is shared).
+    /// Reuse an existing [`HttpClient`] (so the proxy policy is shared),
+    /// signed in with the environment's cookies like [`InnerTubeSearch::new`].
     pub fn with_client(client: HttpClient) -> Self {
         Self {
             client,
             ..Self::default()
         }
+        .with_env_auth()
     }
 
     /// Set the `hl`/`gl` locale YouTube Music answers in.
     pub fn with_locale(mut self, language: impl Into<String>, region: impl Into<String>) -> Self {
         self.language = language.into();
         self.region = region.into();
+        self
+    }
+
+    /// Sign every lookup in with the Netscape `cookies.txt` at `path`; the
+    /// lookups stay a guest's when the file can't sign anybody in.
+    pub fn with_auth_cookies(mut self, path: impl AsRef<Path>) -> Self {
+        self.auth = ytmusic_auth::auth_headers(path.as_ref());
+        self
+    }
+
+    /// Attach the cookies `DOWNTIFY_COOKIES_FILE` points at, when it is set.
+    fn with_env_auth(mut self) -> Self {
+        if let Ok(raw) = std::env::var("DOWNTIFY_COOKIES_FILE") {
+            let path = raw.trim();
+            if !path.is_empty() {
+                self.auth = ytmusic_auth::auth_headers(Path::new(path));
+            }
+        }
         self
     }
 
@@ -179,7 +210,14 @@ impl InnerTubeSearch {
     /// POST any InnerTube route (`search`, `browse`,
     /// `navigation/resolve_url`) with *body* and read its JSON response.
     pub(crate) async fn send(&self, route: &str, body: &Value) -> Result<Value> {
-        post_json(&self.client, &self.request_url(route), self.headers(), body).await
+        post_json_authed(
+            &self.client,
+            &self.request_url(route),
+            self.headers(),
+            self.auth.as_ref(),
+            body,
+        )
+        .await
     }
 }
 
@@ -193,9 +231,10 @@ impl YtMusicSearch for InnerTubeSearch {
         let body = self.search_body(query, filter);
         let url = self.request_url("search");
         let headers = self.headers();
+        let auth = self.auth.clone();
         let client = self.client.clone();
         async move {
-            let response = post_json(&client, &url, headers, &body).await?;
+            let response = post_json_authed(&client, &url, headers, auth.as_ref(), &body).await?;
             let mut rows = flatten_rows(&response);
             rows.truncate(limit);
             Ok(rows)
@@ -209,12 +248,18 @@ impl YtMusicSearch for InnerTubeSearch {
         let body = json!({ "browseId": browse_id, "context": self.context() });
         let url = self.request_url("browse");
         let headers = self.headers();
+        let auth = self.auth.clone();
         let client = self.client.clone();
         async move {
-            let response = post_json(&client, &url, headers, &body).await?;
+            let response = post_json_authed(&client, &url, headers, auth.as_ref(), &body).await?;
             Ok(flatten_rows(&response))
         }
     }
+}
+
+/// Whether YouTube Music refused the cookies (`_refused`): a `401` or `403`.
+fn refused(status: reqwest::StatusCode) -> bool {
+    status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN
 }
 
 /// POST a JSON body and read a JSON response, mapping every failure to
@@ -240,6 +285,43 @@ async fn post_json(
         .json::<Value>()
         .await
         .map_err(|source| SourceError::http(url, source))
+}
+
+/// POST a JSON body, signing in with `auth` when there are cookies and, should
+/// YouTube Music refuse them (`_SignedInYTMusic`), asking again as a guest
+/// rather than failing every lookup.
+async fn post_json_authed(
+    client: &HttpClient,
+    url: &str,
+    base: HeaderMap,
+    auth: Option<&HeaderMap>,
+    body: &Value,
+) -> Result<Value> {
+    if let Some(auth) = auth {
+        let mut headers = base.clone();
+        for (name, value) in auth.iter() {
+            headers.insert(name.clone(), value.clone());
+        }
+        let response = client
+            .raw()
+            .post(url)
+            .headers(headers)
+            .json(body)
+            .send()
+            .await
+            .map_err(|source| SourceError::http(url, source))?;
+        if !refused(response.status()) {
+            let response = response
+                .error_for_status()
+                .map_err(|source| SourceError::http(url, source))?;
+            return response
+                .json::<Value>()
+                .await
+                .map_err(|source| SourceError::http(url, source));
+        }
+        tracing::warn!("YouTube Music refused the YouTube cookies; reading {url} as a guest");
+    }
+    post_json(client, url, base, body).await
 }
 
 /// Keys that can lead to a result row. Objects are walked through this fixed
@@ -816,6 +898,40 @@ mod tests {
             headers.get("x-youtube-client-version").unwrap(),
             YTM_CLIENT_VERSION
         );
+    }
+
+    #[test]
+    fn a_client_is_a_guest_without_a_cookies_file() {
+        let client =
+            InnerTubeSearch::default().with_auth_cookies(Path::new("/no/such/cookies.txt"));
+        assert!(client.auth.is_none(), "an unreadable jar signs nobody in");
+    }
+
+    #[test]
+    fn auth_cookies_sign_the_client_in() {
+        let dir = std::env::temp_dir().join(format!("downtify-ytmusic-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cookies.txt");
+        std::fs::write(
+            &path,
+            ".youtube.com\tTRUE\t/\tFALSE\t0\t__Secure-3PAPISID\tsecret",
+        )
+        .unwrap();
+
+        let client = InnerTubeSearch::default().with_auth_cookies(&path);
+        assert!(client.auth.is_some());
+        assert_eq!(ytmusic_auth::signed_in_as(client.auth.as_ref()), "secret");
+
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_dir(&dir).ok();
+    }
+
+    #[test]
+    fn a_refusal_is_a_401_or_403() {
+        assert!(refused(reqwest::StatusCode::UNAUTHORIZED));
+        assert!(refused(reqwest::StatusCode::FORBIDDEN));
+        assert!(!refused(reqwest::StatusCode::OK));
+        assert!(!refused(reqwest::StatusCode::INTERNAL_SERVER_ERROR));
     }
 
     fn search_fixture() -> Value {

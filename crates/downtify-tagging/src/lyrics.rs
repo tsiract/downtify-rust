@@ -114,6 +114,28 @@ pub fn providers_from_settings(download_lyrics: bool, raw: &[String]) -> Vec<Str
     }
 }
 
+/// A boolean setting out of any saved JSON shape (`coerce_bool`).
+///
+/// `true`/`false` pass through; the strings Python's `{'1','true','yes','on'}`
+/// and `{'0','false','no','off',''}` recognise are read; a number is its
+/// truthiness; anything else (and an unrecognised string) takes `default`.
+pub fn coerce_bool(value: Option<&Value>, default: bool) -> bool {
+    match value {
+        None | Some(Value::Null) => default,
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::String(text)) => match text.trim().to_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" | "" => false,
+            _ => default,
+        },
+        Some(Value::Number(number)) => number
+            .as_i64()
+            .map(|whole| whole != 0)
+            .unwrap_or_else(|| number.as_f64().map(|float| float != 0.0).unwrap_or(default)),
+        Some(_) => default,
+    }
+}
+
 /// Remembers, per song and provider, whether lyrics were found.
 ///
 /// The Python cache is SQLite-backed; here it is a trait so the store lives
@@ -1301,6 +1323,64 @@ mod tests {
         assert_eq!(shift_lrc(text, 0), text);
     }
 
+    // ---- `tests/test_lyrics_offset.py` (mirror) ----
+
+    #[test]
+    fn moves_every_line_later_and_keeps_the_header() {
+        // Mirrors `test_moves_every_line_later`: the `[ti:…]` header is left
+        // alone while every timed line moves.
+        let lrc = "[ti:Harbor Lights]\n[00:12.00]The harbor lights are blinking out\n[00:15.50]One by one";
+        assert_eq!(
+            shift_lrc(lrc, 1500),
+            "[ti:Harbor Lights]\n[00:13.50]The harbor lights are blinking out\n[00:17.00]One by one"
+        );
+    }
+
+    #[test]
+    fn moves_lines_sooner_and_stops_at_zero() {
+        // Mirrors `test_moves_lines_sooner_and_stops_at_zero`.
+        assert_eq!(
+            shift_lrc("[00:00.40]Intro\n[01:00.00]Verse", -500),
+            "[00:00.00]Intro\n[00:59.50]Verse"
+        );
+    }
+
+    #[test]
+    fn crosses_minutes_and_keeps_millisecond_precision() {
+        // Mirrors `test_crosses_minutes_and_keeps_millisecond_precision`.
+        assert_eq!(shift_lrc("[00:59.950]Chorus", 100), "[01:00.050]Chorus");
+    }
+
+    #[test]
+    fn shifts_only_the_leading_tags_of_a_repeated_line() {
+        // Mirrors `test_shifts_every_tag_of_a_repeated_line_only`: the two
+        // leading timestamps move; the one mid-line does not.
+        assert_eq!(
+            shift_lrc("[00:10.00][00:40.00]Chorus at [00:10.00] sharp", 1000),
+            "[00:11.00][00:41.00]Chorus at [00:10.00] sharp"
+        );
+    }
+
+    #[test]
+    fn folds_the_offset_header_into_the_times() {
+        // Mirrors `test_folds_the_offset_header_into_the_times`.
+        assert_eq!(
+            shift_lrc("[offset:+500]\n[00:10.00]Line", 0),
+            "[00:09.50]Line"
+        );
+        assert_eq!(
+            shift_lrc("[offset:+500]\n[00:10.00]Line", 200),
+            "[00:09.70]Line"
+        );
+    }
+
+    #[test]
+    fn short_timestamps_are_read() {
+        // Mirrors `test_short_timestamps_are_read`: `[1:05]` gains the
+        // centiseconds the shift introduces.
+        assert_eq!(shift_lrc("[1:05]Line", 250), "[01:05.25]Line");
+    }
+
     #[test]
     fn lrc_sidecar_path_honours_beside_and_the_lyrics_tree() {
         let roots = ResolvedLibraryRoots::from_dirs(Path::new("/music"), None, &[]);
@@ -1328,7 +1408,10 @@ mod tests {
 
     #[test]
     fn sanitize_lyrics_lrc_dir_rejects_music_folders() {
+        // Mirrors `test_sanitize_rejects_dir_inside_downloads` and
+        // `test_sanitize_keeps_dir_outside_music_trees`.
         let download = Path::new("/music");
+        let extra = PathBuf::from("/collection");
         // A relative path, and one inside the music folder, both reset.
         assert_eq!(
             sanitize_lyrics_lrc_dir("relative/dir", download, None, &[]),
@@ -1338,10 +1421,40 @@ mod tests {
             sanitize_lyrics_lrc_dir("/music/lyrics", download, None, &[]),
             DEFAULT_LYRICS_LRC_DIR
         );
-        // A separate absolute tree is kept.
+        // A separate absolute tree is kept, extra library folders and all.
         assert_eq!(
-            sanitize_lyrics_lrc_dir("/data/lyrics", download, None, &[]),
+            sanitize_lyrics_lrc_dir("/data/lyrics", download, None, std::slice::from_ref(&extra)),
             "/data/lyrics"
+        );
+        // One inside an extra library folder is refused like the main tree.
+        assert_eq!(
+            sanitize_lyrics_lrc_dir("/collection/lyrics", download, None, &[extra]),
+            DEFAULT_LYRICS_LRC_DIR
+        );
+    }
+
+    #[test]
+    fn lrc_sidecar_path_uses_the_external_folder_prefix() {
+        // Mirrors `test_sidecar_path_extra_folder`: a track under an extra
+        // library folder keys as `ext/<id>/…`, not a `..`-relative path.
+        let extra = PathBuf::from("/collection");
+        let roots = ResolvedLibraryRoots::from_dirs(
+            Path::new("/downloads"),
+            None,
+            std::slice::from_ref(&extra),
+        );
+        let settings = LrcSettings {
+            beside: false,
+            dir: PathBuf::from("/data/lyrics"),
+            roots,
+        };
+        let expected = PathBuf::from(format!(
+            "/data/lyrics/ext/{}/Song.lrc",
+            downtify_core::paths::extra_dir_id(&extra)
+        ));
+        assert_eq!(
+            lrc_sidecar_path(Path::new("/collection/Song.mp3"), &settings),
+            expected
         );
     }
 }

@@ -3079,6 +3079,8 @@ export default {
       auth_bad_key: 'slskd ha rifiutato la chiave API.',
       auth_bad_credentials:
         'Navidrome ha rifiutato il nome utente o la password.',
+      deemix_bad_credentials:
+        'Deemix ha rifiutato l’accesso. Controlla il file ARL che legge.',
       auth_api_error: 'Navidrome ha risposto: {detail}',
       soulseek_ok: 'slskd è connesso a Soulseek.',
       soulseek_offline:

@@ -13,13 +13,18 @@
 //! blocks a request only when the mode is on, the route is remote, and the path
 //! is not one of those local answers.
 //!
-//! Deferred with the settings slice: the Python `Policy`'s in-flight counter
-//! (`external`/`set_enabled`), which refuses to *enable* the mode while external
-//! work is running. Nothing here counts, so [`enabled`] is the only switch.
+//! The Python `Policy`'s in-flight counter (`external`/`_active`) is not counted
+//! here: the only enable-time refusal Rust makes is [`validated_enable`]'s queue
+//! check. Python's `Policy.set_enabled` also refuses while its own `_active`
+//! counter is non-zero, and `_set_library_only` additionally refuses while the
+//! library-upgrade runner is busy (`state.upgrade_runner.busy()`); neither has a
+//! Rust counterpart (there is no in-flight counter and no upgrade runner), so
+//! both are documented deviations.
 
 use axum::extract::{Request, State};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use serde_json::Value;
 
 use downtify_core::settings::Settings;
 
@@ -122,6 +127,43 @@ pub fn remote_route(path: &str, method: &str) -> bool {
 /// a remote route that has no local answer (`deps.library_only_guard`).
 pub fn blocks(settings: &Settings, path: &str, method: &str) -> bool {
     enabled(settings) && remote_route(path, method) && !LOCAL_ROUTES.contains(&path)
+}
+
+/// Validate a requested `library_only` value before the settings route stores
+/// it — Python's `_set_library_only` plus `Policy.set_enabled`'s type check.
+///
+/// * a value that is not a JSON boolean is refused with `400`
+///   (`library_only must be a boolean`);
+/// * turning the mode *on* while `queued` external work is running is refused
+///   with `409` (`Wait for external music operations to finish before enabling
+///   library-only mode.`) — `queued` is the route's
+///   [`JobRegistry::any_running`](crate::downloads_service::JobRegistry::any_running).
+///
+/// Returns the boolean to store; the caller writes it (Python writes
+/// `settings['library_only']` twice — once in `set_enabled`, once in the
+/// per-key loop — which is the same value both times).
+pub fn validated_enable(
+    settings: &Settings,
+    value: &Value,
+    queued: bool,
+) -> Result<bool, ApiError> {
+    let flag = match value {
+        Value::Bool(flag) => *flag,
+        _ => {
+            return Err(ApiError::BadRequest(
+                "library_only must be a boolean".into(),
+            ));
+        }
+    };
+    if flag && !enabled(settings) && queued {
+        return Err(ApiError::Conflict {
+            detail:
+                "Wait for external music operations to finish before enabling library-only mode."
+                    .into(),
+            code: None,
+        });
+    }
+    Ok(flag)
 }
 
 /// Router middleware: block a remote route with `409` while library-only mode
@@ -256,6 +298,28 @@ mod tests {
         let (dir, settings) = scratch("off", false);
         assert!(!blocks(&settings, "/api/monitor/playlists", "POST"));
         assert!(!blocks(&settings, "/api/download/url", "POST"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enabling_is_refused_on_a_busy_queue_but_never_when_already_on() {
+        let (dir, settings) = scratch("enable", false);
+        // A non-boolean is a `400`, whatever the queue is doing.
+        let err = validated_enable(&settings, &Value::from(1), false).unwrap_err();
+        assert!(
+            matches!(err, ApiError::BadRequest(ref m) if m == "library_only must be a boolean")
+        );
+
+        // Turning it on while downloads run is a `409` …
+        let err = validated_enable(&settings, &Value::Bool(true), true).unwrap_err();
+        assert!(matches!(err, ApiError::Conflict { ref detail, .. }
+            if detail == "Wait for external music operations to finish before enabling library-only mode."));
+        // … but turning it *off* is always allowed.
+        assert!(!validated_enable(&settings, &Value::Bool(false), true).unwrap());
+
+        // Once it is on, a busy queue no longer refuses (it is already on).
+        settings.set("library_only", Value::Bool(true));
+        assert!(validated_enable(&settings, &Value::Bool(true), true).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

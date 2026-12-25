@@ -22,10 +22,12 @@
 //! The router is a library-only remote set, mounted behind `library_only`, like
 //! `routes::downloads`: a `POST` answers `409` while the app serves a read-only
 //! library. Replacing a song's video is admin-only, enforced inside the handler
-//! (`403` otherwise). The storage-quota guard (`quota.ensure_storage_quota`) and
-//! the stream-fetch traffic record are skipped: no quota or per-file traffic
-//! infrastructure exists on this rebuild yet.
+//! (`403` otherwise). The storage-quota guard (`quota.ensure_storage_quota`) is
+//! wired (an out-of-space account is answered `507`); the stream-fetch traffic
+//! record is skipped: no per-file traffic infrastructure exists on this rebuild
+//! yet.
 
+use crate::routes::api_path;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -57,20 +59,24 @@ use downtify_sources::ytmusic_search::InnerTubeSearch;
 use crate::activity_service;
 use crate::auth::{self, Principal};
 use crate::error::{ApiError, ApiResult};
+use crate::quota::{QuotaContext, ensure_storage_quota};
 use crate::state::AppState;
 use crate::stream::{self, StreamError};
 
 /// The music-video routes.
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/api/music-video", get(get_music_video))
-        .route("/api/music-video/file", get(stream_music_video))
-        .route("/api/music-videos", get(list_music_videos))
-        .route("/api/music-video/poster", get(music_video_poster))
-        .route("/api/music-video/search", get(search_music_videos))
-        .route("/api/music-video/preview", get(preview_music_video))
-        .route("/api/music-video/song", get(music_video_song))
-        .route("/api/music-video/download", post(download_music_video))
+        .route(&api_path("/music-video"), get(get_music_video))
+        .route(&api_path("/music-video/file"), get(stream_music_video))
+        .route(&api_path("/music-videos"), get(list_music_videos))
+        .route(&api_path("/music-video/poster"), get(music_video_poster))
+        .route(&api_path("/music-video/search"), get(search_music_videos))
+        .route(&api_path("/music-video/preview"), get(preview_music_video))
+        .route(&api_path("/music-video/song"), get(music_video_song))
+        .route(
+            &api_path("/music-video/download"),
+            post(download_music_video),
+        )
 }
 
 /// A store or provider failure the API reports as `500`.
@@ -499,6 +505,9 @@ async fn download_music_video(
             "Only an admin can replace a song's music video".into(),
         ));
     }
+
+    // Out of space: say so before saving anything (`ensure_storage_quota`).
+    ensure_storage_quota(&QuotaContext::from_state(&state), &principal).await?;
 
     let label = activity_service::song_label(&json!({
         "name": entry.title,

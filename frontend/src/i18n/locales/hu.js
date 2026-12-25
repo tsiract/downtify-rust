@@ -2997,6 +2997,8 @@ export default {
       auth_bad_key: 'A slskd elutasította az API-kulcsot.',
       auth_bad_credentials:
         'A Navidrome elutasította a felhasználónevet vagy a jelszót.',
+      deemix_bad_credentials:
+        'A Deemix elutasította a bejelentkezést. Ellenőrizze a beolvasott ARL-fájlt.',
       auth_api_error: 'A Navidrome ezt válaszolta: {detail}',
       soulseek_ok: 'A slskd be van jelentkezve a Soulseekbe.',
       soulseek_offline:

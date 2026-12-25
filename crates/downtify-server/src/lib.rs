@@ -8,6 +8,11 @@
 //! part of this slice; the pieces here are the ones every other capability
 //! builds on.
 
+// The settings defaults are one large `serde_json::json!` object; expanding it
+// needs more macro recursion than the default `recursion_limit` allows.
+#![recursion_limit = "512"]
+
+pub mod access;
 pub mod activity_service;
 pub mod auth;
 pub mod clock;
@@ -17,22 +22,28 @@ pub mod downloads_service;
 pub mod error;
 pub mod etag;
 pub mod identity;
+pub mod integration_check;
 pub mod library;
 pub mod library_only;
 pub mod logging;
 pub mod media;
 pub mod monitor_engine;
 pub mod music_video_save;
+pub mod navidrome;
+pub mod navidrome_ratings;
 pub mod net;
 pub mod now_playing;
 pub mod pairing;
 pub mod playback_sync;
 pub mod presence;
+pub mod quota;
 pub mod routes;
+pub mod settings_service;
 pub mod signing;
 pub mod state;
 pub mod static_files;
 pub mod stream;
+pub mod subsonic;
 pub mod sync;
 pub mod traffic;
 pub mod transcode;
@@ -92,6 +103,14 @@ pub async fn serve(cli_port: Option<u16>, cli_host: Option<String>) -> anyhow::R
     if let Err(err) = state.visibility.ensure_schema().await {
         tracing::warn!(error = %err, "could not create the library visibility schema");
     }
+    if let Err(err) = state.track_index.ensure_schema().await {
+        tracing::warn!(error = %err, "could not create the track index schema");
+    }
+    if let Some(trash) = &state.library_trash
+        && let Err(err) = trash.ensure_schema().await
+    {
+        tracing::warn!(error = %err, "could not create the library trash schema");
+    }
 
     // Bring the download queue back up before serving: clear what unfinished
     // downloads left behind, move finished staging songs into the library, then
@@ -116,6 +135,7 @@ pub async fn serve(cli_port: Option<u16>, cli_host: Option<String>) -> anyhow::R
     spawn_disk_watch(state.clone());
     spawn_monitor_watch(&state);
     spawn_reconcile_watch(state.clone());
+    spawn_trash_watch(state.clone());
     let app = build_router(state);
 
     let listener = tokio::net::TcpListener::bind(config.bind_addr()).await?;
@@ -298,6 +318,16 @@ fn spawn_reconcile_watch(state: AppState) {
     });
 }
 
+/// Watch the recoverable music trash: publish the journal's changes and, with
+/// the embedded worker, carry out the queued moves, restores and expiries
+/// (`API-21`; `trash.py:watch_trash`). The loop does nothing while no trash is
+/// configured.
+fn spawn_trash_watch(state: AppState) {
+    tokio::spawn(async move {
+        routes::trash::watch_trash(state).await;
+    });
+}
+
 /// Tell every open page the queue's state (`_broadcast_queue_state`).
 fn announce_queue_state(state: &AppState) {
     state
@@ -372,8 +402,78 @@ pub fn build_router(state: AppState) -> Router {
                 library_only::guard,
             )),
         )
+        // The playlist writes (`API-09`) and the mobile follow/unfollow pair
+        // (`API-20`) are a library-only remote set like the catalogue: a
+        // `POST`/`PUT`/`DELETE` answers `409` while that mode is on.
+        .merge(
+            routes::playlists::router().route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                library_only::guard,
+            )),
+        )
+        // The liked-songs API carries the Python router's `library_only_guard`
+        // too, like the catalogue: every route answers from the library.
+        .merge(
+            routes::likes::router().route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                library_only::guard,
+            )),
+        )
+        // The saved playlist/album links (`API-09-10`…`12`) are a library-only
+        // remote set like the other playlist writes: a `PUT`/`DELETE` answers
+        // `409` while that mode is on (its reads stay open).
+        .merge(
+            routes::saved_links::router().route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                library_only::guard,
+            )),
+        )
+        // The search, URL-resolution and preview routes (`API-04`) carry the
+        // Python router's `library_only_guard` too: the four local carve-outs
+        // answer from the library, while `/api/finder/*`, `/api/preview`,
+        // `/api/url` and `/api/song/url` are refused while the mode is on.
+        .merge(
+            routes::search::router().route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                library_only::guard,
+            )),
+        )
+        // The settings and integration routes (`API-16`) carry the Python
+        // router's `library_only_guard`: the integration probes
+        // (`/api/{deemix,slskd,navidrome,proxy}/test`) and `/api/slskd/misses`
+        // reach out, so they answer `409` while the mode is on.
+        .merge(
+            routes::settings::router().route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                library_only::guard,
+            )),
+        )
+        // The Stats page routes (`API-19`) reach no external service, so they
+        // carry no `library_only` guard.
+        .merge(routes::stats::router())
+        // The administrative download-policy exclusions (`API-28`) answer from
+        // the monitor database only, so they carry no `library_only` guard
+        // either; every route re-checks the admin role itself.
+        .merge(routes::download_policy::router())
+        // The AcoustID settings routes (`API-27`) read the key file and may
+        // probe for a fingerprinter only; they reach AcoustID over the network
+        // on `/test`, so they carry no `library_only` guard. Every route
+        // re-checks the admin role itself.
+        .merge(routes::acoustid::router())
+        // The storage-quota routes (`API-18`) answer from the quotas store and
+        // the library listing only, so they carry no `library_only` guard; the
+        // rule table already classifies `/api/users/storage*` as admin-only
+        // and `/api/me/storage` as any signed-in principal.
+        .merge(routes::storage_quota::router())
+        // The recoverable music trash (`API-21`) answers from the journal and
+        // the configured roots only, so it carries no `library_only` guard;
+        // every route re-checks the admin role itself.
+        .merge(routes::trash::router())
         .merge(routes::files::router())
         .merge(routes::stream::router())
+        // The Subsonic bridge answers at `/rest/<method>`, the one prefix the
+        // auth rule table lets through; the route does its own sign-in.
+        .merge(routes::subsonic::router())
         // The queue is not part of the library-only remote set: its reads are
         // open and its two controls are admin-scoped by the rule table.
         .merge(routes::queue::router())

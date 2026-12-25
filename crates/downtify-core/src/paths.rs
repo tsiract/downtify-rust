@@ -251,6 +251,34 @@ fn slskd_relative(stored: &str) -> Option<String> {
     }
 }
 
+/// `(tree root, path relative to it)` for a library stored key (`library_file_root`).
+///
+/// Extra folders (`ext/<id>/…`) and slskd (`slskd/…`) live outside
+/// `download_dir`, so deletes and leftover pruning must stop at that tree
+/// rather than treat the key as a file under the download folder. The returned
+/// root is resolved where the key names another tree, and the raw
+/// `download_dir` for a plain key (what Python returns).
+pub fn library_file_root(
+    stored: &str,
+    download_dir: &Path,
+    slskd_dir: Option<&Path>,
+    extra_dirs: &[PathBuf],
+) -> (PathBuf, String) {
+    let text = stored.replace('\\', "/");
+    if let Some((folder_id, rel)) = extra_library_relative(&text) {
+        if let Some(root) = extra_dir_lookup(extra_dirs).get(&folder_id) {
+            return (resolved(root), rel);
+        }
+        return (download_dir.to_path_buf(), text);
+    }
+    if let Some(slskd) = slskd_dir
+        && let Some(rest) = text.strip_prefix(SLSKD_LIBRARY_PREFIX)
+    {
+        return (resolved(slskd), rest.to_string());
+    }
+    (download_dir.to_path_buf(), text)
+}
+
 /// Stable library key for API/DB/URLs (no `..` segments).
 ///
 /// Files under `download_dir` stay relative to it; files under `slskd_dir`
@@ -442,6 +470,40 @@ mod tests {
         assert_eq!(
             roots.stored_for(Path::new("/extra/z.mp3")),
             "ext/abc123/z.mp3"
+        );
+    }
+
+    #[test]
+    fn library_file_root_picks_the_tree_the_key_belongs_to() {
+        let download = PathBuf::from("/downloads");
+        let extra = vec![PathBuf::from("/extra")];
+        let extra_id = extra_dir_id(Path::new("/extra"));
+
+        // A plain key stays under the download folder, unchanged.
+        assert_eq!(
+            library_file_root("a/b.mp3", &download, None, &[]),
+            (download.clone(), "a/b.mp3".to_string())
+        );
+        // An `ext/<id>/…` key maps onto its extra root.
+        assert_eq!(
+            library_file_root(&format!("ext/{extra_id}/c/d.mp3"), &download, None, &extra),
+            (PathBuf::from("/extra"), "c/d.mp3".to_string())
+        );
+        // An unknown extra id falls back to the download folder with the raw key.
+        let unknown = format!("ext/{extra_id}/c/d.mp3");
+        assert_eq!(
+            library_file_root(&unknown, &download, None, &[]),
+            (download.clone(), unknown)
+        );
+        // A `slskd/…` key maps onto the slskd root when one is configured.
+        assert_eq!(
+            library_file_root("slskd/e/f.mp3", &download, Some(Path::new("/slskd")), &[]),
+            (PathBuf::from("/slskd"), "e/f.mp3".to_string())
+        );
+        // Without a slskd root the key stays a plain path under the download folder.
+        assert_eq!(
+            library_file_root("slskd/e/f.mp3", &download, None, &[]),
+            (download, "slskd/e/f.mp3".to_string())
         );
     }
 }

@@ -2968,6 +2968,8 @@ export default {
       auth_bad_key: 'slskd отхвърли API ключа.',
       auth_bad_credentials:
         'Navidrome отхвърли потребителското име или паролата.',
+      deemix_bad_credentials:
+        'Deemix отхвърли влизането. Проверете ARL файла, който чете.',
       auth_api_error: 'Navidrome отговори: {detail}',
       soulseek_ok: 'slskd е свързан със Soulseek.',
       soulseek_offline:

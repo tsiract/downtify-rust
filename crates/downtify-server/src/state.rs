@@ -12,10 +12,14 @@ use downtify_db::store::Stores;
 use downtify_download::driver::YtDlpDriver;
 use downtify_download::queue::QueueOptions;
 use downtify_download::{DiskWatch, DownloadQueue, ProgressBus, QueuePause, SlotPool, Staging};
+use downtify_library::track_index::TrackIndex;
+use downtify_library::trash::{LibraryTrash, trash_from_env};
 use downtify_library::video_posters::VideoPosters;
 use downtify_library::visibility::LibraryVisibility;
 use downtify_monitor::retry_backoff::Backoff;
 use downtify_monitor::{ArtistCatalogue, MonitorStore, ReconcileLog};
+use downtify_sources::cookie_refresh;
+use downtify_sources::cookies::CookiesStore;
 use downtify_sources::http::HttpClient;
 
 use crate::downloader::DownloadRunner;
@@ -100,6 +104,14 @@ pub struct AppState {
     /// What admins hide from the other users' view of the library (`CAP-06`,
     /// `RULE-20`).
     pub visibility: Arc<LibraryVisibility>,
+    /// The Spotify track id → library file index (`DATA-01`), so a moved file
+    /// keeps its identity across a folder move (`CAP-06`).
+    pub track_index: TrackIndex,
+    /// The recoverable music trash (`API-21`): the journal, the covered roots
+    /// and the embedded worker. `None` unless `DOWNTIFY_TRASH` (or
+    /// `DOWNTIFY_TRASH_CONFIG`) turned it on; the trash routes answer `503
+    /// trash_not_configured` while it is absent.
+    pub library_trash: Option<Arc<LibraryTrash>>,
     /// Whether `DOWNTIFY_DISABLE_AUTH` turned sign-in off.
     pub auth_disabled: bool,
     /// Signs (and verifies) URLs a player can fetch without a header.
@@ -114,10 +126,17 @@ pub struct AppState {
     pub identity: Arc<ServerIdentity>,
     /// The persisted settings (`<data>/settings.json`).
     pub settings: Arc<Settings>,
+    /// The uploaded YouTube `cookies.txt` (`API-16`): validated and stored by
+    /// the settings page, kept alive by the cookie keep-alive, and read by
+    /// yt-dlp and the YouTube Music lookups. `None` until start-up builds it,
+    /// which is the `503` the cookie routes answer.
+    pub cookies_store: Option<CookiesStore>,
     /// Failed sign-ins per address.
     pub login_limiter: Arc<RateLimiter>,
     /// Failed pairing attempts per address.
     pub pair_limiter: Arc<RateLimiter>,
+    /// Failed Subsonic sign-ins per address (`subsonic.py:_limiter`, 20/300 s).
+    pub subsonic_limiter: Arc<RateLimiter>,
 }
 
 impl AppState {
@@ -144,25 +163,58 @@ impl AppState {
             hub.clone(),
             Arc::clone(&downloads),
         ))));
-        let runner = Arc::new(DownloadRunner::new(
-            Arc::new(HttpClient::new()),
-            Arc::new(YtDlpDriver::new()),
-            Arc::clone(&settings),
-            paths.clone(),
+        // The monitor store owns the download policy (`CAP-11`); the runner
+        // needs it before it is built, so the store is created first.
+        let monitor = Arc::new(MonitorStore::new(db.clone()));
+        // The recoverable music trash (`API-21`): built only when configured
+        // (`DOWNTIFY_TRASH` or `DOWNTIFY_TRASH_CONFIG`). A bad config disables
+        // it rather than aborting boot — the routes then answer `503`. The
+        // runner reads it as an exclusion before any download.
+        let library_trash = match trash_from_env(&paths.download_dir, db.clone(), |key| {
+            std::env::var(key).ok()
+        }) {
+            Ok(value) => value.map(Arc::new),
+            Err(err) => {
+                tracing::warn!(error = %err, "invalid trash configuration; trash disabled");
+                None
+            }
+        };
+        let runner = Arc::new(
+            DownloadRunner::new(
+                Arc::new(HttpClient::new()),
+                Arc::new(YtDlpDriver::new()),
+                Arc::clone(&settings),
+                paths.clone(),
+            )
+            .with_policy(monitor.download_policy().clone())
+            .with_trash(library_trash.clone()),
+        );
+        let auth_disabled = crate::auth::auth_disabled_from_env();
+        // The queue asks this guard before every job starts, so a quota that
+        // filled up while a batch waited still refuses it (`SEC-AUTH-11a`).
+        let quota_guard = Arc::new(crate::quota::StoreQuotaGuard::new(
+            crate::quota::QuotaContext::new(
+                stores.clone(),
+                paths.download_dir.clone(),
+                auth_disabled,
+            ),
         ));
-        let queue = Arc::new(DownloadQueue::new(
-            stores.queue.clone(),
-            stores.downloads.clone(),
-            Arc::clone(&pause),
-            pool,
-            Arc::clone(&progress),
-            QueueOptions {
-                library_root: Some(paths.download_dir.clone()),
-                staging: Staging::new(paths.ytdlp_dir.clone()),
-                after_resume: 0.0,
-            },
-            runner,
-        ));
+        let queue = Arc::new(
+            DownloadQueue::new(
+                stores.queue.clone(),
+                stores.downloads.clone(),
+                Arc::clone(&pause),
+                pool,
+                Arc::clone(&progress),
+                QueueOptions {
+                    library_root: Some(paths.download_dir.clone()),
+                    staging: Staging::new(paths.ytdlp_dir.clone()),
+                    after_resume: 0.0,
+                },
+                runner,
+            )
+            .with_quota_guard(quota_guard),
+        );
         // A drain means the last download of a paused queue just ended, so
         // everyone learns the new state (`queue_pause.on_drained`).
         {
@@ -184,6 +236,13 @@ impl AppState {
             Arc::clone(&settings),
             Arc::new(YtDlpDriver::new()),
         ));
+
+        // The uploaded YouTube cookies.txt lives beside settings.json so it
+        // survives a container update (`web/app.py`). Binding it registers the
+        // store process-wide, so yt-dlp and the YouTube Music lookups read the
+        // same file the settings page manages (`cookie_refresh.bind_store`).
+        let cookies_store = CookiesStore::new(data_dir.join("cookies.txt"));
+        cookie_refresh::bind_store(Some(cookies_store.clone()));
 
         AppState {
             version: config::app::VERSION,
@@ -211,20 +270,24 @@ impl AppState {
             progress,
             downloads,
             disk,
-            monitor: Arc::new(MonitorStore::new(db.clone())),
+            monitor,
             catalogue: Arc::new(ArtistCatalogue::new(db.clone())),
             reconcile_log: Arc::new(ReconcileLog::new()),
             backoff: Arc::new(Backoff::new()),
             visibility: Arc::new(LibraryVisibility::new(db.clone())),
-            auth_disabled: crate::auth::auth_disabled_from_env(),
+            track_index: TrackIndex::new(db.clone()),
+            library_trash,
+            auth_disabled,
             signer: Arc::new(UrlSigner::new(&data_dir.join(".auth_secret"))),
             tickets: Arc::new(TicketStore::new()),
             pairing: Arc::new(PairingStore::new()),
             trusted_proxies: net::trusted_proxies_from_env(),
             identity: Arc::new(ServerIdentity::new(&data_dir)),
             settings,
+            cookies_store: Some(cookies_store),
             login_limiter: Arc::new(RateLimiter::new(10, Duration::from_secs(300))),
             pair_limiter: Arc::new(RateLimiter::new(10, Duration::from_secs(300))),
+            subsonic_limiter: Arc::new(RateLimiter::new(20, Duration::from_secs(300))),
         }
     }
 

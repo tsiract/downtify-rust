@@ -33,13 +33,19 @@
 //! Deferred, each its own capability, and documented here so nothing is silently
 //! missing: the `skip_if_in_library` early return and the `{status:
 //! "already_in_library", …}` answer (they need the library-ownership index, which
-//! no route wires yet and the SPA does not call); the storage-quota guard and its
-//! `507` (`QUOTA_STATUS_CODE`, no quota infrastructure exists yet); the playlist
-//! context a `client_hints` body may carry (`subdir`, `spotify_playlist_id`,
+//! no route wires yet and the SPA does not call); the playlist context a
+//! `client_hints` body may carry (`subdir`, `spotify_playlist_id`,
 //! `track_order` — the playlist-sync work); and a yt-dlp metadata probe for a
 //! *bare* YouTube/SoundCloud link, so those rows are built from the client's own
 //! resolved metadata (or a minimal row) rather than re-fetched.
+//!
+//! The storage-quota guard is wired: every handler calls
+//! [`crate::quota::ensure_storage_quota`] before it does any work, so an account
+//! out of space is answered `507` (`QUOTA_STATUS_CODE`) instead of registering a
+//! job, and the queue refuses a job that started with space and ran out while it
+//! waited (`SEC-AUTH-11a`).
 
+use crate::routes::api_path;
 use axum::Json;
 use axum::Router;
 use axum::extract::{Extension, Query, Request, State};
@@ -65,6 +71,7 @@ use downtify_sources::ytmusic_search::InnerTubeSearch;
 use crate::activity_service;
 use crate::auth::{self, Principal};
 use crate::error::{ApiError, ApiResult};
+use crate::quota::{QuotaContext, ensure_storage_quota};
 use crate::state::AppState;
 use crate::ws::queue_reload_frame;
 
@@ -74,10 +81,10 @@ const CLIENT_RESOLVED_SOURCES: [&str; 2] = ["text_search", "deezer"];
 /// The download routes.
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/api/download/url", post(download_url))
-        .route("/api/download/batch", post(download_batch))
-        .route("/api/download/csv", post(download_csv))
-        .route("/api/download/album", post(download_album))
+        .route(&api_path("/download/url"), post(download_url))
+        .route(&api_path("/download/batch"), post(download_batch))
+        .route(&api_path("/download/csv"), post(download_csv))
+        .route(&api_path("/download/album"), post(download_album))
 }
 
 /// A store or provider failure the API reports as `500`.
@@ -100,6 +107,9 @@ async fn download_url(
     let headers = request.headers().clone();
     let ip = auth::request_ip(&state, &request);
     let hints = read_json(request).await;
+
+    // Out of space: say so before resolving anything (`ensure_storage_quota`).
+    ensure_storage_quota(&QuotaContext::from_state(&state), &principal).await?;
 
     let mut song = resolve_song(&url, &hints).await?;
 
@@ -167,6 +177,9 @@ async fn download_batch(
         .ok_or_else(|| ApiError::BadRequest("songs must be a non-empty list".to_string()))?;
     let mut songs = wanted.clone();
 
+    // Out of space: say so before queueing anything (`ensure_storage_quota`).
+    ensure_storage_quota(&QuotaContext::from_state(&state), &principal).await?;
+
     let playlist_url = text_hint(body.get("playlist_url")).unwrap_or_default();
     let playlist_name = text_hint(body.get("playlist_name")).unwrap_or_default();
     let cover_url = text_hint(body.get("cover_url")).unwrap_or_default();
@@ -220,6 +233,9 @@ async fn download_csv(
     Extension(principal): Extension<Principal>,
     request: Request,
 ) -> ApiResult<Json<Value>> {
+    // Out of space: say so before reading the file (`ensure_storage_quota`).
+    ensure_storage_quota(&QuotaContext::from_state(&state), &principal).await?;
+
     let body = read_json_strict(request).await?;
     let Some(payload) = body.as_object() else {
         return Err(ApiError::BadRequest("Invalid payload".to_string()));
@@ -271,6 +287,10 @@ async fn download_album(
     let headers = request.headers().clone();
     let ip = auth::request_ip(&state, &request);
     let url = params.url.trim().to_string();
+
+    // Out of space: say so before resolving the tracklist
+    // (`ensure_storage_quota`).
+    ensure_storage_quota(&QuotaContext::from_state(&state), &principal).await?;
 
     let Some(YouTubeRef::Album(browse_id)) = parse_youtube_url(&url) else {
         return Err(ApiError::BadRequest(
@@ -479,7 +499,7 @@ async fn read_json(request: Request) -> Value {
 }
 
 /// The song to download for a request (`song_from_download_request`).
-async fn resolve_song(url: &str, hints: &Value) -> ApiResult<Value> {
+pub(crate) async fn resolve_song(url: &str, hints: &Value) -> ApiResult<Value> {
     if hints.get("download_by_metadata").and_then(Value::as_bool) == Some(true) {
         let mut row = hints.clone();
         if let Value::Object(map) = &mut row {
@@ -608,7 +628,7 @@ fn merge_client_track_hints(base: &mut Value, hints: &Value) {
 }
 
 /// Say on `song` what queued it, unless it already says (`mark_queued_by`).
-fn mark_queued_by(song: &mut Value, kind: &str, name: &str, url: &str) {
+pub(crate) fn mark_queued_by(song: &mut Value, kind: &str, name: &str, url: &str) {
     let Some(map) = song.as_object_mut() else {
         return;
     };
@@ -627,7 +647,7 @@ fn mark_queued_by(song: &mut Value, kind: &str, name: &str, url: &str) {
 }
 
 /// `"<artist> - <name>"`, else the name (`activity_service.song_label`).
-fn song_label(song: &Value) -> Option<String> {
+pub(crate) fn song_label(song: &Value) -> Option<String> {
     let name = text_hint(song.get("name"))?;
     let artist = text_hint(song.get("artist"))
         .or_else(|| text_hint(song.get("artists")))

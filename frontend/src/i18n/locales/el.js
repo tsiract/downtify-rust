@@ -3038,6 +3038,8 @@ export default {
       auth_bad_key: 'Το slskd απέρριψε το κλειδί API.',
       auth_bad_credentials:
         'Το Navidrome απέρριψε το όνομα χρήστη ή τον κωδικό.',
+      deemix_bad_credentials:
+        'Το Deemix απέρριψε τη σύνδεση. Ελέγξτε το αρχείο ARL που διαβάζει.',
       auth_api_error: 'Το Navidrome απάντησε: {detail}',
       soulseek_ok: 'Το slskd είναι συνδεδεμένο στο Soulseek.',
       soulseek_offline:

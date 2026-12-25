@@ -3339,6 +3339,8 @@ export default {
       connection_http_error: 'Сервер ответил ошибкой ({detail}).',
       auth_bad_key: 'slskd отклонил API-ключ.',
       auth_bad_credentials: 'Navidrome отклонил имя пользователя или пароль.',
+      deemix_bad_credentials:
+        'Deemix отклонил вход. Проверьте файл ARL, который он читает.',
       auth_api_error: 'Navidrome ответил: {detail}',
       soulseek_ok: 'slskd залогинен в Soulseek.',
       soulseek_offline:

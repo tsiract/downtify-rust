@@ -13,6 +13,7 @@ downtify-core.workspace = true
 downtify-db.workspace = true
 downtify-sources.workspace = true
 downtify-tagging.workspace = true
+chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -22,7 +23,8 @@ regex.workspace = true
 sha1.workspace = true
 sha2.workspace = true
 unicode-normalization.workspace = true
+libc.workspace = true
 tokio = { workspace = true, features = ["rt", "time", "process", "sync"] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

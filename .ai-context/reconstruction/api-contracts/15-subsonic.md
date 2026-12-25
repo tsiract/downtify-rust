@@ -267,7 +267,8 @@ Registered via the `@method(...)` decorator into `_HANDLERS`. Evidence:
 | API-31-48 | `getPlayQueue` | Play queue | the saved queue, if any. |
 | API-31-49 | `savePlayQueue` | Play queue | `id` (repeating), `current`, `position`. |
 | API-31-50 | `getBookmarks` | Play queue | `{bookmarks:{}}`. |
-| API-31-51 | `getPodcasts`, `getNewestPodcasts`, `getInternetRadioStations`, `getShares`, `getChatMessages` | Unsupported | empty result objects. |
+| API-31-51 | `getPodcasts`, `getNewestPodcasts`, `getInternetRadioStations`, `getChatMessages` | Unsupported | empty result objects. |
+| API-31-52 | `getShares`, `createShare`, `updateShare`, `deleteShare` | Shares | a share **is** a public playlist (rebuild bridge, `RG-SUB-03`): `id` is the playlist's Subsonic id, `url` the app's playlist page. |
 
 Evidence: the handler decorators and bodies at
 `downtify/web/routes/subsonic.py:394-1795`.
@@ -316,6 +317,80 @@ Evidence: `downtify/subsonic/credentials.py:9-20,36-56,104-297`.
 - **Account password reuse is impossible by design** (scrypt vs. md5 challenge).
   Evidence: `downtify/subsonic/credentials.py:1-14`.
 
+## Client-driven extension gaps
+
+The method set above is what the **original** server implemented. A first-party
+Subsonic/OpenSubsonic client can use more of the surface; the rebuild SHOULD close
+these gaps (tracked as `RG-SUB-01`…`RG-SUB-11` in
+`../rebuild-guide/02-build-order.md`, `RG-STEP-09`):
+
+- **Playlist `public` flag** — `updatePlaylist` (`API-31-33`) documents only add /
+  remove / rename; a client's Public toggle is therefore a no-op and `getPlaylists`
+  (`API-31-30`) does not surface other users' public playlists. The **native web
+  surface likewise hides a public playlist from other ordinary users** (`DEV-16`),
+  so `public` must be one authoritative, cross-surface state. A leave by one user
+  MUST NOT rewrite `public` into an enumerated `shared` list — it is a per-user
+  opt-out, not an owner visibility change (`DEV-18`, `RG-SUB-11`).
+- **Shares** — **closed (`RG-SUB-03`).** `getShares` / `createShare` /
+  `updateShare` / `deleteShare` now bridge onto the app's own sharing store: a
+  Subsonic **share** *is* a Downtify **public playlist** (`DEV-16`), its `id` the
+  playlist's Subsonic id and its `url` the app's playlist page
+  (`/library/playlist?name=…`). `createShare` makes the named playlist public,
+  `deleteShare` makes it private, `updateShare` acknowledges (a Downtify share
+  carries no description/expiry of its own). The original stubbed `getShares`
+  empty (`API-31-51`).
+- **OpenSubsonic extensions** — **closed bar `transcodeOffset` (`RG-SUB-04`).**
+  `apiKeyAuthentication`, `formPost`, `songLyrics`, `playQueueByIndex`
+  (`getPlayQueueByIndex` / `savePlayQueueByIndex`) and `playbackReport`
+  (`reportPlayback`, acknowledged) are advertised and implemented;
+  `transcodeOffset` stays acknowledged-only.
+- **`getUser` roles** — **closed (`RG-SUB-05`).** `getUser` emits `adminRole` and
+  `shareRole`; a client gates its Scan/Share UI on them. `shareRole` stays
+  `false`, so the client's Share UI is deliberately hidden while Downtify sharing
+  is playlist-only.
+- **`getLyricsBySongId` reachability** — **closed (`RG-SUB-06`).** A client may
+  key structured lyrics off the server type / version rather than the extension
+  list; the classic `getLyrics` fallback is populated, so lyrics still arrive.
+- **`changePassword`, podcasts, internet radio, videos** — left out or stubbed
+  above; bridge from the web-app surfaces (`API-12`, music video) if a client
+  exposes them.
+- **Playlist name collisions** — `createPlaylist` (`API-31-32`) is "new by `name`";
+  because playlist names are **globally unique** (`DEV-15`), a second user's
+  same-named create cannot succeed, and the failure is an HTTP-200 failed document
+  (`DEV-02`) that app clients read as **success**.
+- **Playlist `owner` omitted** — `getPlaylists`/`getPlaylist` MUST emit `owner`; a
+  client that sees no `owner` treats the playlist as its own and offers **delete**
+  to a sharee (`DEV-17`). `deletePlaylist`/`updatePlaylist` MUST stay owner-only;
+  a **non-owner's** `deletePlaylist` is downgraded to a self-scoped **leave**
+  (removes it for that caller only) and recorded as an attributable activity entry
+  so the owner sees which user left (`DEV-17` refinement; `SEC-AUTH-10d`, `SEC-12f`).
+
+Evidence (client, cloned for reference at `~/Projects/substreamer`):
+`src/services/subsonicService.ts`, `modules/subsonic-api/src/index.ts`,
+`src/services/serverCapabilityService.ts`.
+
+## Observed client workaround (playlists surfaced as albums)
+
+**Maintainer report, 2026-12-24 — unverified against source.** A playlist exposed
+as an **album** is picked up by a Subsonic client's **Recently Added** shelf
+(`getAlbumList2?type=newest|recent`). The maintainer uses this to make Downtify
+playlists show up in **Substreamer** today, precisely because the playlist surface
+itself is scoped/private (`RG-SUB-01`/`RG-SUB-02` above).
+
+This is a **semantics mismatch**, not intended contract: it means playlists are
+masquerading as albums. The rebuild MUST decide it deliberately rather than lean
+on the accident —
+
+- either playlists stay only in `getPlaylists` (and the album list stays albums), or
+- playlists are *also* projected as `AlbumID3` entries, in which case the mapping
+  (which playlists, what `created` / `songCount` / `coverArt`, how they interact
+  with real albums in `newest` / `recent`) must be specified.
+
+Until decided, treat the "playlist shows in Recently Added" behaviour as
+**emergent, not contractual**. The original Python bridge is not available to
+confirm the mechanism (the package is source-free); verify against a live server
+before promoting it. See `Q-5`.
+
 ## Open questions
 
 - `Q-1` — `getArtistInfo`/`getAlbumInfo` return empty biographies/notes and a
@@ -325,9 +400,16 @@ Evidence: `downtify/subsonic/credentials.py:9-20,36-56,104-297`.
 - `Q-2` — The exact `Child`/`AlbumID3`/`ArtistID3` fields actually consumed by a
   given app vary; the field list above is what `views.py` emits.
 - `Q-3` — `getLicense`, `getScanStatus`, `getVideos`, `getBookmarks`,
-  `getPodcasts`, `getNewestPodcasts`, `getInternetRadioStations`, `getShares`,
+  `getPodcasts`, `getNewestPodcasts`, `getInternetRadioStations`,
   `getChatMessages` are stubs; their exact empty-object key names are as listed at
-  `downtify/web/routes/subsonic.py:399-401,420-428,671-673,1765-1795`.
+  `downtify/web/routes/subsonic.py:399-401,420-428,671-673,1765-1795`. (`getShares`
+  is no longer among them — it is bridged to public playlists, `API-31-52`.)
+- `Q-5` — Should playlists be projected as albums? A maintainer reports that
+  turning a playlist into an album makes it appear in a client's **Recently
+  Added** (`getAlbumList2 type=newest`), used as a workaround while the playlist
+  surface is private (`RG-SUB-01`/`02`). Whether the bridge SHOULD model playlists
+  as `AlbumID3` entries (and if so how) is a product decision, not derivable here.
+  See "Observed client workaround" above.
 - `Q-4` — Online-song identifiers (`yt-`) are non-standard; `docs/mobile-client-contract.md`
   documents the first-party app flow, not this extension. Cross-check `Q-*` there.
 

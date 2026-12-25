@@ -318,7 +318,7 @@ pub fn parse_duration(value: Option<&Value>) -> i64 {
 
 /// The candidate's duration in seconds (`duration_seconds`, else
 /// `_parse_duration(duration)`).
-fn candidate_duration(result: &Value) -> i64 {
+pub fn candidate_duration(result: &Value) -> i64 {
     integer_field(result.get("duration_seconds"))
         .filter(|&value| value != 0)
         .unwrap_or_else(|| parse_duration(result.get("duration")))
@@ -619,5 +619,664 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    // ---- `tests/test_providers.py` (mirror) ----
+    //
+    // The pure matching helpers `_artists_overlap`, `_albums_match`,
+    // `_titles_match` and `_pick_best`, and every case the suite pins on them
+    // (its `test_enrich_from_match_*` / `find_match` / SoundCloud halves are
+    // network- or cache-bound and wait on those seams).
+
+    fn s(text: &str) -> Value {
+        Value::String(text.to_string())
+    }
+
+    fn names(items: &[&str]) -> Vec<String> {
+        items.iter().map(|name| name.to_string()).collect()
+    }
+
+    /// `tests/test_providers.py::_song_row`.
+    fn song_row(title: &str, artist: &str, album: &str, duration: i64, video_id: &str) -> Value {
+        json!({
+            "videoId": video_id,
+            "title": title,
+            "artists": [{ "name": artist }],
+            "album": { "name": album },
+            "duration_seconds": duration,
+        })
+    }
+
+    fn titles(target: &str, candidate: &str) -> bool {
+        titles_match(Some(&s(target)), Some(&s(candidate)))
+    }
+
+    fn albums(target: &str, candidate: &str) -> bool {
+        albums_match(Some(&s(target)), Some(&s(candidate)))
+    }
+
+    fn pick(
+        results: &[Value],
+        duration: i64,
+        title: &str,
+        artists: &[&str],
+        album: &str,
+    ) -> Option<Value> {
+        pick_best(
+            results,
+            duration,
+            title,
+            Some(&names(artists)),
+            album,
+            &HashSet::new(),
+        )
+    }
+
+    // ── _artists_overlap ──────────────────────────────────────────────────
+
+    /// Mirrors `test_artists_overlap_true_when_shared_artist`.
+    #[test]
+    fn artists_overlap_true_when_shared_artist() {
+        let result = json!({ "artists": [{ "name": "Mica Ferreira" }] });
+        assert!(artists_overlap(Some(&names(&["Mica Ferreira"])), &result));
+    }
+
+    /// Mirrors `test_artists_overlap_false_for_unrelated_artist`.
+    #[test]
+    fn artists_overlap_false_for_unrelated_artist() {
+        let result = json!({ "artists": [{ "name": "Kid Spirit" }, { "name": "Maggie Szabo" }] });
+        assert!(!artists_overlap(Some(&names(&["Mica Ferreira"])), &result));
+    }
+
+    /// Mirrors `test_artists_overlap_true_when_any_credited_artist_matches`.
+    #[test]
+    fn artists_overlap_true_when_any_credited_artist_matches() {
+        let result = json!({ "artists": [{ "name": "Solenne" }] });
+        assert!(artists_overlap(
+            Some(&names(&["Solenne", "Mica Ferreira"])),
+            &result
+        ));
+    }
+
+    /// Mirrors `test_artists_overlap_vacuously_true_without_target_artists`.
+    #[test]
+    fn artists_overlap_vacuously_true_without_target_artists() {
+        let result = json!({ "artists": [{ "name": "Anyone" }] });
+        assert!(artists_overlap(Some(&[]), &result));
+        assert!(artists_overlap(None, &result));
+    }
+
+    /// Mirrors `test_artists_overlap_case_insensitive`.
+    #[test]
+    fn artists_overlap_case_insensitive() {
+        let result = json!({ "artists": [{ "name": "MICA FERREIRA" }] });
+        assert!(artists_overlap(Some(&names(&["mica ferreira"])), &result));
+    }
+
+    /// Mirrors `test_artists_overlap_ignores_leading_the`.
+    #[test]
+    fn artists_overlap_ignores_leading_the() {
+        assert!(artists_overlap(
+            Some(&names(&["Eden Project"])),
+            &json!({ "artists": [{ "name": "The Eden Project" }] })
+        ));
+        assert!(artists_overlap(
+            Some(&names(&["The Beatles"])),
+            &json!({ "artists": [{ "name": "Beatles, and Someone" }] })
+        ));
+        assert!(!artists_overlap(
+            Some(&names(&["Eden Project"])),
+            &json!({ "artists": [{ "name": "EDEN" }] })
+        ));
+    }
+
+    /// Mirrors `test_artists_overlap_splits_packed_credit`.
+    #[test]
+    fn artists_overlap_splits_packed_credit() {
+        let packed =
+            json!({ "artists": [{ "name": "JIRAYAUAI, DOUTH!, VITOR BUENO, and SAM SAM" }] });
+        assert!(artists_overlap(
+            Some(&names(&["JIRAYAUAI", "Douth!"])),
+            &packed
+        ));
+        assert!(artists_overlap(Some(&names(&["Sam Sam"])), &packed));
+        assert!(!artists_overlap(Some(&names(&["Ana Castela"])), &packed));
+        let duo = json!({ "artists": [{ "name": "Rionegro & Solimões" }] });
+        assert!(artists_overlap(
+            Some(&names(&["Rionegro & Solimões"])),
+            &duo
+        ));
+    }
+
+    // ── _albums_match ─────────────────────────────────────────────────────
+
+    /// Mirrors `test_albums_match_exact_casefold`.
+    #[test]
+    fn albums_match_exact_casefold() {
+        assert!(albums("Equilibristi", "equilibristi"));
+    }
+
+    /// Mirrors `test_albums_match_tolerates_cosmetic_edition_suffix`.
+    #[test]
+    fn albums_match_tolerates_cosmetic_edition_suffix() {
+        assert!(albums("Amber Field", "Amber Field (Deluxe)"));
+        assert!(albums("Equilibristi", "Equilibristi (Deluxe Edition)"));
+        assert!(albums("Unplugged", "Unplugged [Remastered 2011]"));
+    }
+
+    /// Mirrors `test_albums_match_rejects_version_qualified_suffix`.
+    #[test]
+    fn albums_match_rejects_version_qualified_suffix() {
+        assert!(!albums("Nevermind", "Nevermind - Live"));
+    }
+
+    /// Mirrors `test_albums_match_rejects_different_albums`.
+    #[test]
+    fn albums_match_rejects_different_albums() {
+        assert!(!albums(
+            "Equilibristi",
+            "Ferretti Bruno Conti Live al Foro Italico"
+        ));
+    }
+
+    /// Mirrors `test_albums_match_short_names_do_not_collide`.
+    #[test]
+    fn albums_match_short_names_do_not_collide() {
+        assert!(!albums("RIP", "Drip"));
+    }
+
+    /// Mirrors `test_albums_match_empty_is_false`.
+    #[test]
+    fn albums_match_empty_is_false() {
+        assert!(!albums("", "Equilibristi"));
+        assert!(!albums("Equilibristi", ""));
+    }
+
+    // ── _titles_match ─────────────────────────────────────────────────────
+
+    /// Mirrors `test_titles_match_exact_casefold`.
+    #[test]
+    fn titles_match_exact_casefold() {
+        assert!(titles("Quiet Static", "quiet static"));
+    }
+
+    /// Mirrors `test_titles_match_tolerates_only_whitespace_differences`.
+    #[test]
+    fn titles_match_tolerates_only_whitespace_differences() {
+        assert!(titles("Quiet  Static", "Quiet Static"));
+    }
+
+    /// Mirrors `test_titles_match_tolerates_cosmetic_suffix`.
+    #[test]
+    fn titles_match_tolerates_cosmetic_suffix() {
+        assert!(titles(
+            "Quiet Static - Remastered 2023",
+            "Quiet Static - Remastered 2023"
+        ));
+        assert!(titles("Quiet Static - Remastered 2023", "Quiet Static"));
+        assert!(titles("Song (Radio Edit)", "Song"));
+    }
+
+    /// Mirrors `test_titles_match_rejects_unrelated_titles`.
+    #[test]
+    fn titles_match_rejects_unrelated_titles() {
+        assert!(!titles("Quiet Static", "Paper Weight"));
+        assert!(!titles("Quiet Static", "Faint Signal"));
+    }
+
+    /// Mirrors `test_titles_match_short_names_do_not_collide`.
+    #[test]
+    fn titles_match_short_names_do_not_collide() {
+        assert!(!titles("U", "You & We"));
+    }
+
+    /// Mirrors `test_titles_match_rejects_containment`.
+    #[test]
+    fn titles_match_rejects_containment() {
+        assert!(!titles("Storm - Live", "A Perfect Storm"));
+        assert!(!titles("Storm", "A Perfect Storm"));
+    }
+
+    /// Mirrors `test_titles_match_live_target_rejects_studio_candidate`.
+    #[test]
+    fn titles_match_live_target_rejects_studio_candidate() {
+        assert!(!titles("Wait It Out - Live", "Wait It Out"));
+    }
+
+    /// Mirrors `test_titles_match_accepts_differently_formatted_live_tag`.
+    #[test]
+    fn titles_match_accepts_differently_formatted_live_tag() {
+        assert!(titles("Wait It Out - Live", "Wait It Out (Live)"));
+        assert!(titles("Wait It Out - Live", "Wait It Out - Live"));
+        assert!(!titles(
+            "Wait It Out - Live",
+            "Wait It Out (Live at Wembley)"
+        ));
+    }
+
+    /// Mirrors `test_titles_match_title_with_dash_and_feat_suffix`.
+    #[test]
+    fn titles_match_title_with_dash_and_feat_suffix() {
+        let cases: &[(&str, &str, bool)] = &[
+            (
+                "Tu - Na Sever, Ya - Na Yug",
+                "Tu - Na Sever, Ya - Na Yug (feat. Ирина Билык)",
+                true,
+            ),
+            ("Song - Remastered 2011", "Song (Remastered 2011)", true),
+            ("Yellow - Live", "Yellow (Live)", true),
+            ("Tubarões - Ao Vivo", "Tubarões", false),
+            ("Yellow", "Yellow - Live", false),
+            ("A - B", "A - B (Live)", false),
+            ("Wait It Out - Live", "Wait It Out - Live at Wembley", false),
+            ("A - B", "A - B - Bonus", false),
+            ("U", "Unplugged", false),
+        ];
+        for (target, candidate, expected) in cases {
+            assert_eq!(
+                titles(target, candidate),
+                *expected,
+                "{target} / {candidate}"
+            );
+        }
+    }
+
+    /// Mirrors `test_titles_match_ignores_featuring_credits`.
+    #[test]
+    fn titles_match_ignores_featuring_credits() {
+        let cases: &[(&str, &str, bool)] = &[
+            (
+                "Lantern Road (feat. Ines Baur, Tom Okoye & Vale) (Metal Cover)",
+                "Lantern Road (Metal Cover) (feat. Ines Baur & Tom Okoye)",
+                true,
+            ),
+            (
+                "Paper Doll (Metal Version)",
+                "Paper Doll feat. Ines Baur (feat. Ines Baur & Tom Okoye)",
+                true,
+            ),
+            (
+                "Paper Doll [ft. Ines Baur] (Live)",
+                "Paper Doll (Live)",
+                true,
+            ),
+            (
+                "Paper Doll (feat. Ines Baur)",
+                "Paper Doll (Live) (feat. Ines Baur)",
+                false,
+            ),
+            (
+                "Paper Doll (feat. Ines Baur) (Live)",
+                "Paper Doll (feat. Tom Okoye)",
+                false,
+            ),
+            (
+                "Paper Doll (feat. Ines Baur)",
+                "Glass Doll (feat. Ines Baur)",
+                false,
+            ),
+            ("(feat. Ines Baur)", "(feat. Tom Okoye)", false),
+            ("Six Ft Under (Demo)", "Six (Demo)", false),
+        ];
+        for (target, candidate, expected) in cases {
+            assert_eq!(
+                titles(target, candidate),
+                *expected,
+                "{target} / {candidate}"
+            );
+        }
+    }
+
+    /// Mirrors `test_titles_match_studio_target_rejects_live_candidate`.
+    #[test]
+    fn titles_match_studio_target_rejects_live_candidate() {
+        assert!(!titles("Wait It Out", "Wait It Out (Live)"));
+    }
+
+    /// Mirrors `test_titles_match_rejects_remix_for_plain_target`.
+    #[test]
+    fn titles_match_rejects_remix_for_plain_target() {
+        assert!(!titles("Fernglow", "Fernglow (DJ Koze Remix)"));
+    }
+
+    /// Mirrors `test_titles_match_qualifier_words_are_word_bounded`.
+    #[test]
+    fn titles_match_qualifier_words_are_word_bounded() {
+        assert!(titles("Storm", "Storm (Olive Edition)"));
+    }
+
+    /// Mirrors `test_titles_match_spotify_dash_suffix_vs_parenthesised`.
+    #[test]
+    fn titles_match_spotify_dash_suffix_vs_parenthesised() {
+        let pairs: &[(&str, &str)] = &[
+            ("Tubarões - Ao Vivo", "Tubarões (Ao Vivo)"),
+            (
+                "Ai Cowboy - BeM Interior, Ao Vivo",
+                "Ai Cowboy (BeM Interior, Ao Vivo)",
+            ),
+            (
+                "Voltinha de Trator (Bom de Cama) - Ao Vivo",
+                "Voltinha de Trator (Bom de Cama) (Ao Vivo)",
+            ),
+            ("Yellow - Live", "Yellow (Live)"),
+            ("Song - Remastered 2011", "Song (Remastered 2011)"),
+        ];
+        for (spotify, ytm) in pairs {
+            assert!(titles(spotify, ytm), "{spotify} / {ytm}");
+            assert!(titles(ytm, spotify), "{ytm} / {spotify}");
+        }
+    }
+
+    /// Mirrors `test_titles_match_keeps_live_and_studio_apart`.
+    #[test]
+    fn titles_match_keeps_live_and_studio_apart() {
+        assert!(!titles("Tubarões - Ao Vivo", "Tubarões"));
+        assert!(!titles("Tubarões", "Tubarões (Ao Vivo)"));
+        assert!(!titles("Canción", "Canción (En Vivo)"));
+    }
+
+    /// Mirrors `test_titles_match_accepts_title_as_dash_segment`.
+    #[test]
+    fn titles_match_accepts_title_as_dash_segment() {
+        let pairs: &[(&str, &str)] = &[
+            ("Kuchizuke Diamond", "くちづけDiamond - Kuchizuke Diamond"),
+            (
+                "Smash Hit Theme",
+                "Smash Hit OST - Smash Hit Theme Full Version - Douglas Holmquist",
+            ),
+            (
+                "Tubarões - Ao Vivo",
+                "Diego & Victor Hugo - Tubarões (Ao Vivo)",
+            ),
+        ];
+        for (target, candidate) in pairs {
+            assert!(titles(target, candidate), "{target} / {candidate}");
+            assert!(titles(candidate, target), "{candidate} / {target}");
+        }
+    }
+
+    /// Mirrors `test_titles_match_segment_rejections`.
+    #[test]
+    fn titles_match_segment_rejections() {
+        let pairs: &[(&str, &str)] = &[
+            (
+                "Smash Hit Theme",
+                "Smash Hit - All Boss Soundtracks - Artist",
+            ),
+            ("Yellow", "Yellow - Live"),
+            ("Yellow", "Coldplay - Yellow - Remix"),
+            ("Tubarões - Ao Vivo", "Diego & Victor Hugo - Tubarões"),
+            ("Storm", "Artist - A Perfect Storm"),
+        ];
+        for (target, candidate) in pairs {
+            assert!(!titles(target, candidate), "{target} / {candidate}");
+        }
+    }
+
+    /// Mirrors `test_titles_match_rejects_other_language_version`.
+    #[test]
+    fn titles_match_rejects_other_language_version() {
+        assert!(!titles("Song", "Song (Spanish Version)"));
+        assert!(!titles("Song", "Song (Versión en Español)"));
+        assert!(titles("Song", "Song (Remastered 2011)"));
+    }
+
+    // ── _pick_best album disambiguation ───────────────────────────────────
+
+    /// Mirrors `test_pick_best_prefers_correct_album_over_closer_duration`.
+    #[test]
+    fn pick_best_prefers_correct_album_over_closer_duration() {
+        let correct = song_row(
+            "La mia strada",
+            "Marco Ferretti",
+            "Equilibristi",
+            240,
+            "right",
+        );
+        let wrong = song_row(
+            "La mia strada",
+            "Marco Ferretti",
+            "Ferretti Bruno Conti Live al Foro Italico",
+            238,
+            "wrong",
+        );
+        let best = pick(
+            &[wrong, correct],
+            238,
+            "La mia strada",
+            &["Marco Ferretti"],
+            "Equilibristi",
+        )
+        .unwrap();
+        assert_eq!(best["videoId"], json!("right"));
+    }
+
+    /// Mirrors `test_pick_best_without_album_is_unchanged`.
+    #[test]
+    fn pick_best_without_album_is_unchanged() {
+        let a = song_row("La mia strada", "Marco Ferretti", "Equilibristi", 240, "a");
+        let b = song_row("La mia strada", "Marco Ferretti", "Live", 238, "b");
+        let best = pick(&[a, b], 238, "La mia strada", &["Marco Ferretti"], "").unwrap();
+        assert_eq!(best["videoId"], json!("b"));
+    }
+
+    /// Mirrors `test_pick_best_prefers_exact_album_match`.
+    #[test]
+    fn pick_best_prefers_exact_album_match() {
+        let correct = song_row("Song", "Artist", "The Album", 200, "right");
+        let other = song_row("Song", "Artist", "Some Compilation", 200, "other");
+        let best = pick(&[other, correct], 200, "Song", &["Artist"], "The Album").unwrap();
+        assert_eq!(best["videoId"], json!("right"));
+    }
+
+    /// Mirrors `test_pick_best_does_not_penalise_albumless_video_results`.
+    #[test]
+    fn pick_best_does_not_penalise_albumless_video_results() {
+        let only = json!({
+            "videoId": "vid",
+            "title": "Song",
+            "artists": [{ "name": "Artist" }],
+            "duration_seconds": 200,
+        });
+        let best = pick(&[only], 200, "Song", &["Artist"], "Some Album").unwrap();
+        assert_eq!(best["videoId"], json!("vid"));
+    }
+
+    // ── _pick_best rejects title-mismatched candidates ────────────────────
+
+    /// Mirrors `test_pick_best_rejects_all_candidates_with_wrong_title`.
+    #[test]
+    fn pick_best_rejects_all_candidates_with_wrong_title() {
+        let candidates = vec![
+            song_row("Steps We Never Made", "Mica Ferreira", "", 307, "a"),
+            song_row("Faint Signal", "Mica Ferreira", "", 161, "b"),
+            song_row("Paper Weight", "Mica Ferreira", "", 172, "c"),
+        ];
+        let best = pick(
+            &candidates,
+            172,
+            "Quiet Static - Remastered 2023",
+            &["Mica Ferreira"],
+            "",
+        );
+        assert!(best.is_none());
+    }
+
+    /// Mirrors `test_pick_best_rejects_title_collision_across_unrelated_artists`.
+    #[test]
+    fn pick_best_rejects_title_collision_across_unrelated_artists() {
+        let kid_spirit = song_row(
+            "Fallen Wires",
+            "Kid Spirit",
+            "Fallen Wires",
+            165,
+            "wrong-close",
+        );
+        let solenne = song_row("Fallen Wires", "Solenne", "Nightfall", 233, "wrong-far");
+        let best = pick(
+            &[kid_spirit, solenne],
+            118,
+            "Fallen Wires",
+            &["Mica Ferreira"],
+            "",
+        );
+        assert!(best.is_none());
+    }
+
+    /// Mirrors `test_pick_best_accepts_featured_artist_not_in_candidate_list`.
+    #[test]
+    fn pick_best_accepts_featured_artist_not_in_candidate_list() {
+        let candidate = song_row("Fallen Wires", "Solenne", "Nightfall", 233, "right");
+        let best = pick(
+            &[candidate],
+            233,
+            "Fallen Wires",
+            &["Solenne", "Mica Ferreira"],
+            "",
+        )
+        .unwrap();
+        assert_eq!(best["videoId"], json!("right"));
+    }
+
+    /// Mirrors `test_pick_best_accepts_guests_credited_after_the_version_tag`.
+    #[test]
+    fn pick_best_accepts_guests_credited_after_the_version_tag() {
+        let candidate = song_row(
+            "Lantern Road (Metal Cover) (feat. Ines Baur & Tom Okoye)",
+            "Solenne",
+            "",
+            639,
+            "right",
+        );
+        let best = pick(
+            &[candidate],
+            638,
+            "Lantern Road (feat. Ines Baur, Tom Okoye & Vale) (Metal Cover)",
+            &["Solenne", "Ines Baur", "Tom Okoye", "Vale"],
+            "",
+        )
+        .unwrap();
+        assert_eq!(best["videoId"], json!("right"));
+    }
+
+    /// Mirrors `test_pick_best_rejects_containment_match`.
+    #[test]
+    fn pick_best_rejects_containment_match() {
+        let candidates = vec![song_row(
+            "A Perfect Storm",
+            "Mica Ferreira",
+            "",
+            185,
+            "wrong",
+        )];
+        let best = pick(&candidates, 185, "Storm - Live", &["Mica Ferreira"], "");
+        assert!(best.is_none());
+    }
+
+    /// Mirrors `test_pick_best_rejects_remix_when_no_plain_take_available`.
+    #[test]
+    fn pick_best_rejects_remix_when_no_plain_take_available() {
+        let candidates = vec![song_row(
+            "Fernglow (DJ Koze Remix)",
+            "Mica Ferreira",
+            "Amber Field (Deluxe)",
+            363,
+            "remix",
+        )];
+        let best = pick(
+            &candidates,
+            154,
+            "Fernglow",
+            &["Mica Ferreira"],
+            "Amber Field",
+        );
+        assert!(best.is_none());
+    }
+
+    /// Mirrors `test_pick_best_accepts_deluxe_album_for_plain_target`.
+    #[test]
+    fn pick_best_accepts_deluxe_album_for_plain_target() {
+        let candidates = vec![song_row(
+            "Fernglow",
+            "Mica Ferreira",
+            "Amber Field (Deluxe)",
+            154,
+            "right",
+        )];
+        let best = pick(
+            &candidates,
+            154,
+            "Fernglow",
+            &["Mica Ferreira"],
+            "Amber Field",
+        )
+        .unwrap();
+        assert_eq!(best["videoId"], json!("right"));
+    }
+
+    /// Mirrors `test_pick_best_prefers_exact_title_match_over_studio_take`.
+    #[test]
+    fn pick_best_prefers_exact_title_match_over_studio_take() {
+        let studio = song_row("North Bend", "Mica Ferreira", "Driftlight", 441, "studio");
+        let live = song_row(
+            "North Bend - Live",
+            "Mica Ferreira",
+            "After Hours",
+            430,
+            "live",
+        );
+        let best = pick(
+            &[studio, live],
+            430,
+            "North Bend - Live",
+            &["Mica Ferreira"],
+            "",
+        )
+        .unwrap();
+        assert_eq!(best["videoId"], json!("live"));
+    }
+
+    /// Mirrors `test_pick_best_errors_out_when_only_studio_take_available`.
+    #[test]
+    fn pick_best_errors_out_when_only_studio_take_available() {
+        let studio_only = vec![song_row(
+            "Wait It Out",
+            "Mica Ferreira",
+            "Driftlight",
+            200,
+            "studio",
+        )];
+        let best = pick(
+            &studio_only,
+            200,
+            "Wait It Out - Live",
+            &["Mica Ferreira"],
+            "",
+        );
+        assert!(best.is_none());
+    }
+
+    /// Mirrors `test_pick_best_accepts_title_matching_candidate_among_noise`.
+    #[test]
+    fn pick_best_accepts_title_matching_candidate_among_noise() {
+        let candidates = vec![
+            song_row("Paper Weight", "Mica Ferreira", "", 172, "wrong"),
+            song_row(
+                "Quiet Static - Remastered 2023",
+                "Mica Ferreira",
+                "Driftlight",
+                172,
+                "right",
+            ),
+        ];
+        let best = pick(
+            &candidates,
+            172,
+            "Quiet Static - Remastered 2023",
+            &["Mica Ferreira"],
+            "Driftlight",
+        )
+        .unwrap();
+        assert_eq!(best["videoId"], json!("right"));
     }
 }

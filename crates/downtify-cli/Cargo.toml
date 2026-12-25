@@ -14,7 +14,10 @@ path = "src/main.rs"
 
 [dependencies]
 downtify-core.workspace = true
+downtify-db.workspace = true
+downtify-library.workspace = true
 downtify-server.workspace = true
 clap.workspace = true
 anyhow.workspace = true
+serde_json.workspace = true
 tokio.workspace = true

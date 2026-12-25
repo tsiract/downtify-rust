@@ -11,6 +11,7 @@
 //! through without reading a credential — the handler resolves the principal
 //! itself with [`crate::auth::identify`].
 
+use crate::routes::api_path;
 use axum::body::Body;
 use axum::extract::{Extension, Path as UrlPath, Request, State};
 use axum::http::HeaderValue;
@@ -46,35 +47,35 @@ const SUBSONIC_ONLINE_SETTING: &str = "subsonic_online_search";
 /// The auth and server-identity routes.
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/api/server/info", get(get_server_info))
-        .route("/api/server", patch(update_server))
+        .route(&api_path("/server/info"), get(get_server_info))
+        .route(&api_path("/server"), patch(update_server))
         .route(
-            "/api/server/port",
+            &api_path("/server/port"),
             get(get_server_port).put(set_server_port),
         )
-        .route("/api/auth/status", get(auth_status))
-        .route("/api/auth/oidc", get(oidc_unavailable))
-        .route("/api/auth/oidc/callback", get(oidc_unavailable))
-        .route("/api/auth/login", post(login))
-        .route("/api/auth/logout", post(logout))
-        .route("/api/auth/devices", get(list_devices))
+        .route(&api_path("/auth/status"), get(auth_status))
+        .route(&api_path("/auth/oidc"), get(oidc_unavailable))
+        .route(&api_path("/auth/oidc/callback"), get(oidc_unavailable))
+        .route(&api_path("/auth/login"), post(login))
+        .route(&api_path("/auth/logout"), post(logout))
+        .route(&api_path("/auth/devices"), get(list_devices))
         .route(
-            "/api/auth/devices/{device_id}",
+            &api_path("/auth/devices/{device_id}"),
             patch(rename_device).delete(revoke_device),
         )
-        .route("/api/auth/revoke-all", post(revoke_all))
+        .route(&api_path("/auth/revoke-all"), post(revoke_all))
         .route(
-            "/api/auth/subsonic",
+            &api_path("/auth/subsonic"),
             get(subsonic_info).post(create_subsonic_password),
         )
-        .route("/api/auth/pairing", post(start_pairing))
+        .route(&api_path("/auth/pairing"), post(start_pairing))
         .route(
-            "/api/auth/pairing/{pairing_id}",
+            &api_path("/auth/pairing/{pairing_id}"),
             get(pairing_status).delete(cancel_pairing),
         )
-        .route("/api/auth/pair", post(pair))
-        .route("/api/auth/token", post(sign_in_device))
-        .route("/api/auth/ws-ticket", post(ws_ticket))
+        .route(&api_path("/auth/pair"), post(pair))
+        .route(&api_path("/auth/token"), post(sign_in_device))
+        .route(&api_path("/auth/ws-ticket"), post(ws_ticket))
 }
 
 // ── Small shared helpers ────────────────────────────────────────────────

@@ -11,6 +11,7 @@
 //! * `POST /api/stream/prefetch` — start caching that audio in the background
 //!   and answer `{queued: true}` at once.
 
+use crate::routes::api_path;
 use std::path::PathBuf;
 
 use axum::extract::{Query, Request, State};
@@ -31,9 +32,9 @@ use crate::stream::{self, StreamError};
 /// The streaming routes.
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/api/stream", get(stream_url))
-        .route("/api/stream/file", get(stream_file))
-        .route("/api/stream/prefetch", post(prefetch))
+        .route(&api_path("/stream"), get(stream_url))
+        .route(&api_path("/stream/file"), get(stream_file))
+        .route(&api_path("/stream/prefetch"), post(prefetch))
 }
 
 /// Map a stream failure onto the documented status (`400`/`503`).

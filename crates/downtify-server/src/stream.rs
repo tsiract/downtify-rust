@@ -603,10 +603,9 @@ fn cookies_from_browser() -> Option<String> {
 /// The cookies.txt streaming should use (`resolve_cookies_file`): the UI upload
 /// wins, the environment next.
 pub fn resolve_cookies_file() -> String {
-    std::env::var("DOWNTIFY_COOKIES_FILE")
+    downtify_sources::cookies::active_cookies_file()
+        .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_default()
-        .trim()
-        .to_string()
 }
 
 fn touch_atime(path: &Path) {

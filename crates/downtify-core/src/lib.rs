@@ -9,8 +9,11 @@
 //! Nothing here depends on the web layer; it is the part of the rebuild that
 //! must not drift from the documented contracts.
 
+pub mod backup;
 pub mod env;
 pub mod error;
+pub mod fs_suggest;
+pub mod memory;
 pub mod naming;
 pub mod paths;
 pub mod scopes;

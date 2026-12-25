@@ -12,6 +12,16 @@ Where version control or file hashes are available, compare the prior scope to t
 
 This is an agent workflow, not a guarantee that Context Forge performs automatic graph-aware incremental analysis. If no reliable change or dependency graph is available, state that limitation and perform a scoped review or propose a full re-analysis. Request approval before rewriting any existing artifact, especially when ownership or concurrent modifications are uncertain. Make updates reviewable and avoid broad replacement of unrelated sections.
 
+## Read the fact set on a large tree
+
+On a large tree the extract is a **bounded sample, not a census**. Before you cite its numbers, read the tool's own limits (`references/14-ctxforge-cli.md`):
+
+- **Scan truncation.** `totals.truncated` true, or `files scanned` at the `--max-files` cap, means the scan stopped early. Raise `--max-files`, or slice the tree per application, and state the result is partial.
+- **History truncation.** `git.truncated` true, with its `git.max_files` / `git.max_commits` caps, means older creation and change facts were not walked. Never present a truncated history as complete.
+- **A dominant corpus.** `documents` counts every recognised text file, so an in-tree documentation site or changelog can be most of the list. Those are **documented claims** to read, not behavior and not coverage. Filter them out before you count units.
+- **Signals, not coverage.** Path-based `topics` hits (a large `tests-and-fixtures` or `data-model-or-migrations` count) are routing signals and a size estimate. A high count is not coverage; a zero count is not absence.
+- **One shape per tree, not per app.** `purpose` and each `Platform` entry are reported **once per marker**, so a repository holding a backend, a front end and a docs site reports a single shape. Frame each candidate application separately and give each its own slice, coverage ledger and index section (see `workflows/unfamiliar-codebase-orientation.md`, step 6).
+
 ## Large output and resource discipline
 
 Summarize evidence progressively rather than loading whole repositories into context. Read minimal relevant excerpts in the agent session; never duplicate whole files into generated output. Treat huge/generated/vendor artifacts and unbounded graphs carefully, document exclusions and limitations, and seek confirmation before time-consuming execution or accessing external tooling. For each slice, ship a coherent behavior-focused artifact and a list of missing neighboring slices. A project cannot be called fully reconstructed merely because a selected slice is complete.

@@ -522,7 +522,10 @@ dependencies = [
  "anyhow",
  "clap",
  "downtify-core",
+ "downtify-db",
+ "downtify-library",
  "downtify-server",
+ "serde_json",
  "tokio",
 ]
 
@@ -579,10 +582,12 @@ dependencies = [
 name = "downtify-library"
 version = "3.16.1"
 dependencies = [
+ "chrono",
  "downtify-core",
  "downtify-db",
  "downtify-sources",
  "downtify-tagging",
+ "libc",
  "lofty",
  "regex",
  "serde",
@@ -606,12 +611,15 @@ dependencies = [
  "downtify-library",
  "downtify-sources",
  "downtify-tagging",
+ "rand 0.8.8",
  "regex",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "tokio",
  "tracing",
+ "unicode-normalization",
 ]
 
 [[package]]
@@ -633,7 +641,11 @@ dependencies = [
  "futures-util",
  "hmac",
  "lofty",
+ "md-5",
  "mime_guess",
+ "percent-encoding",
+ "rand 0.8.8",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",
@@ -652,15 +664,18 @@ dependencies = [
 name = "downtify-sources"
 version = "3.16.1"
 dependencies = [
+ "chrono",
  "downtify-core",
  "percent-encoding",
  "regex",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "tokio",
  "tracing",
+ "zip",
 ]
 
 [[package]]
@@ -3415,6 +3430,7 @@ checksum = "2818a6b0a5ec71ca380f55ac6af397b26bfdb8e3764115e2e628245e096a6611"
 dependencies = [
  "constant_time_eq",
  "crc32fast",
+ "flate2",
  "getrandom 0.4.4",
  "indexmap",
  "libc",

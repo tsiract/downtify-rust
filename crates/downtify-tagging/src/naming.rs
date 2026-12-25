@@ -15,7 +15,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use downtify_core::naming::{UNKNOWN_NAME, sanitize_file_name};
+use downtify_core::naming::{UNKNOWN_NAME, casefold, sanitize_file_name};
 use downtify_sources::song::Song;
 
 /// Extensions counted as audio when matching existing files (the two that
@@ -269,10 +269,10 @@ pub fn matching_name(
     siblings: &[String],
     holds_next: Option<&dyn Fn(&str) -> bool>,
 ) -> String {
-    let folded = wanted.to_lowercase();
+    let folded = casefold(wanted);
     let mut matches: Vec<&String> = siblings
         .iter()
-        .filter(|name| name.to_lowercase() == folded)
+        .filter(|name| casefold(name) == folded)
         .collect();
     matches.sort();
     if matches.len() < 2 {
@@ -362,10 +362,10 @@ pub fn has_audio_bytes(path: &Path) -> bool {
 /// Whether the folder `candidate` in `parent` has a folder called `name`, any
 /// case.
 pub fn holds_folder(parent: &Path, name: &str, candidate: &str) -> bool {
-    let folded = name.to_lowercase();
+    let folded = casefold(name);
     subfolder_names(&parent.join(candidate))
         .iter()
-        .any(|n| n.to_lowercase() == folded)
+        .any(|n| casefold(n) == folded)
 }
 
 /// Whether the song's album has a track number / total for the tagging frames.
@@ -562,6 +562,87 @@ mod tests {
         // The wanted spelling wins among equals.
         assert_eq!(matching_name("a", &multi, None), "a");
         assert_eq!(matching_name("A", &multi, None), "A");
+    }
+
+    // ---- `tests/test_folder_case.py` (Picking the spelling, mirror) ----
+
+    #[test]
+    fn a_new_name_is_kept_as_it_is() {
+        assert_eq!(matching_name("LINKIN PARK", &[], None), "LINKIN PARK");
+        let siblings = vec!["Linkin Park Tribute".to_string(), "Muse".to_string()];
+        assert_eq!(matching_name("LINKIN PARK", &siblings, None), "LINKIN PARK");
+    }
+
+    #[test]
+    fn an_existing_folder_differing_only_in_case_is_reused() {
+        let siblings = vec!["Muse".to_string(), "Linkin Park".to_string()];
+        assert_eq!(matching_name("LINKIN PARK", &siblings, None), "Linkin Park");
+        let motley = vec!["Mötley Crüe".to_string()];
+        assert_eq!(matching_name("MÖTLEY CRÜE", &motley, None), "Mötley Crüe");
+    }
+
+    #[test]
+    fn one_match_does_not_look_inside_it() {
+        fn holds_next(_name: &str) -> bool {
+            panic!("only consulted when several folders match");
+        }
+        let siblings = vec!["Linkin Park".to_string()];
+        assert_eq!(
+            matching_name("linkin park", &siblings, Some(&holds_next)),
+            "Linkin Park"
+        );
+    }
+
+    #[test]
+    fn several_matches_take_the_first_in_sorted_order() {
+        let siblings = vec!["linkin park".to_string(), "Linkin Park".to_string()];
+        assert_eq!(matching_name("LINKIN PARK", &siblings, None), "Linkin Park");
+        let never = |_name: &str| false;
+        assert_eq!(
+            matching_name("LINKIN PARK", &siblings, Some(&never)),
+            "Linkin Park"
+        );
+    }
+
+    #[test]
+    fn several_matches_prefer_the_song_s_own_spelling() {
+        let siblings = vec![
+            "linkin park".to_string(),
+            "Linkin Park".to_string(),
+            "LINKIN PARK".to_string(),
+        ];
+        assert_eq!(matching_name("linkin park", &siblings, None), "linkin park");
+        let never = |_name: &str| false;
+        assert_eq!(
+            matching_name("Linkin Park", &siblings, Some(&never)),
+            "Linkin Park"
+        );
+    }
+
+    #[test]
+    fn several_matches_prefer_the_one_holding_the_next_folder() {
+        let siblings = vec![
+            "linkin park".to_string(),
+            "Linkin Park".to_string(),
+            "LINKIN PARK".to_string(),
+        ];
+        let holding = ["linkin park", "Linkin Park"];
+        let holds = |name: &str| holding.contains(&name);
+        assert_eq!(
+            matching_name("LINKIN PARK", &siblings, Some(&holds)),
+            "Linkin Park"
+        );
+        // The holder wins over the song's own spelling.
+        let only = |name: &str| name == "linkin park";
+        assert_eq!(
+            matching_name("LINKIN PARK", &siblings, Some(&only)),
+            "linkin park"
+        );
+        // Among holders, the song's own spelling.
+        assert_eq!(
+            matching_name("linkin park", &siblings, Some(&holds)),
+            "linkin park"
+        );
     }
 
     #[test]

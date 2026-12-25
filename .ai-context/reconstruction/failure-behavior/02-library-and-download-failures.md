@@ -155,7 +155,7 @@ The library upgrade is a resume step at startup: it continues where it stopped
 
 A download or upgrade MUST NOT overwrite a file the operator hand-replaced;
 hand-replaced files are recorded and protected. Evidence:
-`downtify/library/hand_replaced.py`; `../security-requirements.md` SEC-16;
+`downtify/upgrade/hand_replaced.py`; `../security-requirements.md` SEC-16;
 `../data-contracts.md` DATA-01 (`hand_replaced_files`).
 
 ### FAIL-117 — A library file's metadata is unreadable
@@ -200,7 +200,7 @@ forced.
   treated as working providers (`DEV-03`). Evidence:
   `downtify/tagging/lyrics.py:10,43-53`.
 - **Hand-replaced protection is a contract.** An unapproved overwrite of a
-  hand-replaced file is a defect. Evidence: `downtify/library/hand_replaced.py`.
+  hand-replaced file is a defect. Evidence: `downtify/upgrade/hand_replaced.py`.
 
 ## Open questions
 
@@ -224,7 +224,7 @@ forced.
 | `downtify/sources/deemix.py` | 1, 19-27, 34-60 |
 | `downtify/tagging/lyrics.py` | 10, 43-53 |
 | `downtify/core/paths.py` | 20-23 |
-| `downtify/library/hand_replaced.py` | (protection) |
+| `downtify/upgrade/hand_replaced.py` | (protection) |
 | `downtify/library/trash.py` | 170, 174, 176, 202, 227, 287, 321, 325, 331, 383, 396 |
 | `docs/how-it-works.md` | 30, 34-41 |
 | `../integration-contracts.md` | INT-02, INT-03, INT-05, INT-06, INT-07, INT-17 |

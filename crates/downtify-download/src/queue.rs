@@ -130,6 +130,21 @@ pub trait JobRunner: Send + Sync {
     ) -> JobFuture<'a>;
 }
 
+/// The boxed future a [`QuotaGuard`] returns (so the trait stays object-safe
+/// and free of `async fn` in trait).
+pub type QuotaFuture<'a> = Pin<Box<dyn Future<Output = Option<String>> + Send + 'a>>;
+
+/// Decides whether a download may start for the accounts behind it
+/// (`SEC-AUTH-11`): every one of them being out of space refuses it. The queue
+/// owns the mechanics but not the quotas store, so this stays a trait the
+/// server implements over its own stores.
+pub trait QuotaGuard: Send + Sync {
+    /// Why a job for `user_ids` may not start, or `None` when it may. MUST be
+    /// **fail-open**: a quota hiccup returns `None` and never blocks a
+    /// download.
+    fn refusal<'a>(&'a self, user_ids: &'a [i64]) -> QuotaFuture<'a>;
+}
+
 /// What a [`DownloadQueue::restore`] found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestoreReport {
@@ -150,6 +165,9 @@ pub struct DownloadQueue {
     progress: Arc<ProgressBus>,
     options: Arc<QueueOptions>,
     runner: Arc<dyn JobRunner>,
+    /// Whether a job may start, asked before every job runs (`SEC-AUTH-11`);
+    /// `None` when the server wires no quotas at all.
+    quota: Option<Arc<dyn QuotaGuard>>,
     jobs: Arc<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>,
 }
 
@@ -172,8 +190,16 @@ impl DownloadQueue {
             progress,
             options: Arc::new(options),
             runner,
+            quota: None,
             jobs: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Hand the queue the guard it asks before every job starts (`SEC-AUTH-11`).
+    /// Consumes and returns the queue, so it chains off [`Self::new`].
+    pub fn with_quota_guard(mut self, guard: Arc<dyn QuotaGuard>) -> Self {
+        self.quota = Some(guard);
+        self
     }
 
     /// The queue switch.
@@ -380,6 +406,16 @@ impl DownloadQueue {
             "",
             STATUS_DOWNLOADING,
         );
+
+        // Out of space: refused when it starts, not only when it was asked for
+        // (`SEC-AUTH-11a`) — a batch tolerates a quota that filled up while it
+        // waited, and the job lands on the failed list like any other.
+        if let Some(guard) = &self.quota
+            && let Some(message) = guard.refusal(&users).await
+        {
+            self.record_failure(job, &message).await;
+            return JobOutcome::Failed { message };
+        }
 
         let progress = self.progress.clone();
         let outcome = self
@@ -606,6 +642,18 @@ mod tests {
         }
     }
 
+    /// A quota guard that always refuses with the given message.
+    struct RefusingQuota {
+        message: String,
+    }
+
+    impl QuotaGuard for RefusingQuota {
+        fn refusal<'a>(&'a self, _user_ids: &'a [i64]) -> QuotaFuture<'a> {
+            let message = self.message.clone();
+            Box::pin(async move { Some(message) })
+        }
+    }
+
     #[tokio::test]
     async fn a_submitted_job_runs_then_leaves_the_queue() {
         let runs = Arc::new(AtomicUsize::new(0));
@@ -628,8 +676,13 @@ mod tests {
     async fn a_failed_job_is_recorded_and_the_queue_carries_on() {
         let (queue, dir) = build(Arc::new(Failing), 2).await;
         queue.submit(vec![job("a", &[1])], false).await.unwrap();
+        // Wait for the whole transition, not just the failed row: `record_failure`
+        // saves the failed row before it forgets the pending one, so seeing the
+        // failed list filled does not yet mean the job has left `pending`.
         for _ in 0..100 {
-            if !queue.failed().await.unwrap().is_empty() {
+            if !queue.failed().await.unwrap().is_empty()
+                && queue.pending().await.unwrap().is_empty()
+            {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -650,6 +703,33 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert_eq!(queue.failed().await.unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_started_job_is_refused_when_the_account_is_out_of_space() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (queue, dir) = build(Arc::new(Completing { runs: runs.clone() }), 2).await;
+        let queue = queue.with_quota_guard(Arc::new(RefusingQuota {
+            message: "Storage quota reached".to_string(),
+        }));
+
+        let outcome = queue.run_now(job("a", &[7]), false).await.unwrap();
+        match outcome {
+            JobOutcome::Failed { message } => {
+                assert!(message.contains("Storage quota reached"), "{message}");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        // The downloader was never asked to run it.
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+        // It lands on the failed list like any other failure, and leaves the
+        // pending queue.
+        let failed = queue.failed().await.unwrap();
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].song_id, "a");
+        assert!(failed[0].message.contains("Storage quota reached"));
+        assert!(queue.pending().await.unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

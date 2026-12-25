@@ -160,6 +160,18 @@ impl JobRegistry {
             .collect()
     }
 
+    /// Whether any row is still `queued` or `downloading` — the Python
+    /// `any(j.get('status') in {'queued', 'downloading'} …)` check
+    /// `_set_library_only` runs before turning library-only mode on.
+    pub fn any_running(&self) -> bool {
+        let inner = self.inner.lock().expect("job registry lock");
+        inner.jobs.values().any(|row| {
+            row.get("status")
+                .and_then(Value::as_str)
+                .is_some_and(|status| status == STATUS_QUEUED || status == STATUS_DOWNLOADING)
+        })
+    }
+
     /// The rows a request may see, in the order first queued, each with its
     /// `user_ids` list sorted (the caller adds `position`).
     pub fn visible(&self, admin: bool, user_id: i64) -> Vec<Value> {

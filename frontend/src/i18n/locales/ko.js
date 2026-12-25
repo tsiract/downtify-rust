@@ -2952,6 +2952,8 @@ export default {
       auth_bad_key: 'slskd에서 API 키를 거부했습니다.',
       auth_bad_credentials:
         'Navidrome에서 사용자 이름 또는 비밀번호를 거부했습니다.',
+      deemix_bad_credentials:
+        'Deemix에서 로그인을 거부했습니다. 읽어 들이는 ARL 파일을 확인하세요.',
       auth_api_error: 'Navidrome 응답 오류: {detail}',
       soulseek_ok: 'slskd가 Soulseek에 로그인되어 있습니다.',
       soulseek_offline:

@@ -60,10 +60,20 @@ pub enum Decision {
 /// `min_free_space_gb` as a whole number of GB, `0` = off
 /// (`DEFAULT_MIN_FREE_GB` for a missing or unreadable value).
 pub fn min_free_gb(settings: &Settings) -> i64 {
-    let value = match settings.get("min_free_space_gb") {
+    min_free_gb_of(settings.get("min_free_space_gb").as_ref())
+}
+
+/// [`min_free_gb`] off a one-key settings mapping, the shape the settings
+/// update clamp reads (`disk_guard.min_free_gb({key: value})`).
+pub fn min_free_gb_value(settings: &Value) -> i64 {
+    min_free_gb_of(settings.get("min_free_space_gb"))
+}
+
+fn min_free_gb_of(value: Option<&Value>) -> i64 {
+    let value = match value {
         None => return DEFAULT_MIN_FREE_GB,
-        Some(Value::String(ref text)) if text.trim().is_empty() => return DEFAULT_MIN_FREE_GB,
-        Some(raw) => to_f64(&raw),
+        Some(Value::String(text)) if text.trim().is_empty() => return DEFAULT_MIN_FREE_GB,
+        Some(raw) => to_f64(raw),
     };
     let Some(number) = value else {
         return DEFAULT_MIN_FREE_GB;
@@ -98,6 +108,26 @@ pub fn free_space(path: &Path) -> Option<u64> {
         return None;
     }
     Some(stats.f_bavail as u64 * stats.f_frsize as u64)
+}
+
+/// `(total, used, free)` bytes of the filesystem holding `path`, or `None` when
+/// it cannot be read (`shutil.disk_usage`: `used` is what is not free to root,
+/// `free` what is free to this user).
+pub fn disk_usage(path: &Path) -> Option<(u64, u64, u64)> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let bytes = path.as_os_str().as_bytes();
+    let cpath = std::ffi::CString::new(bytes).ok()?;
+    let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(cpath.as_ptr(), &mut stats) };
+    if rc != 0 {
+        return None;
+    }
+    let frsize = stats.f_frsize as u64;
+    let total = stats.f_blocks as u64 * frsize;
+    let free = stats.f_bavail as u64 * frsize;
+    let used = (stats.f_blocks as u64 - stats.f_bfree as u64) * frsize;
+    Some((total, used, free))
 }
 
 /// The folder of `paths` with the least free space (folders that can't be read

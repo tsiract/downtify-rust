@@ -5,6 +5,9 @@
 //! pool — SQLite or PostgreSQL — is behind it, and which driver-specific row
 //! type comes back, so no store branches on the backend.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use sqlx::Row as _;
 use sqlx::postgres::{PgPool, PgRow};
 use sqlx::sqlite::{SqlitePool, SqliteRow};
@@ -120,6 +123,15 @@ impl AnyRow {
         }
     }
 
+    /// A nullable 64-bit float column (a `REAL` / `double precision` that may
+    /// be SQL NULL, e.g. the trash journal's `expires` / `moved`).
+    pub fn opt_f64(&self, name: &str) -> Result<Option<f64>> {
+        match self {
+            AnyRow::Sqlite(row) => row.try_get::<Option<f64>, _>(name).map_err(DbError::from),
+            AnyRow::Postgres(row) => row.try_get::<Option<f64>, _>(name).map_err(DbError::from),
+        }
+    }
+
     /// A required text column.
     pub fn text(&self, name: &str) -> Result<String> {
         match self {
@@ -163,25 +175,36 @@ pub struct Conn {
     backend: Backend,
     sqlite: Option<SqlitePool>,
     postgres: Option<PgPool>,
+    /// Counts the statements this handle runs, shared with its [`crate::Db`] —
+    /// the fixed-query-count invariants (a report runs *N* queries however many
+    /// rows there are) are testable because of it.
+    count: Arc<AtomicU64>,
 }
 
 impl Conn {
     /// Wrap a SQLite pool.
-    pub fn sqlite(pool: SqlitePool) -> Self {
+    pub fn sqlite(pool: SqlitePool, count: Arc<AtomicU64>) -> Self {
         Conn {
             backend: Backend::Sqlite,
             sqlite: Some(pool),
             postgres: None,
+            count,
         }
     }
 
     /// Wrap a PostgreSQL pool.
-    pub fn postgres(pool: PgPool) -> Self {
+    pub fn postgres(pool: PgPool, count: Arc<AtomicU64>) -> Self {
         Conn {
             backend: Backend::Postgres,
             sqlite: None,
             postgres: Some(pool),
+            count,
         }
+    }
+
+    /// Note that one statement ran.
+    fn count_one(&self) {
+        self.count.fetch_add(1, Ordering::Relaxed);
     }
 
     /// The active backend.
@@ -196,6 +219,7 @@ impl Conn {
 
     /// Run a statement, returning the number of rows affected.
     pub async fn execute(&self, sql: &str, args: &[Value]) -> Result<u64> {
+        self.count_one();
         let sql = self.prepare(sql);
         let affected = match (&self.sqlite, &self.postgres) {
             (Some(pool), _) => bind_all!(sqlx::query(&sql), args)
@@ -213,6 +237,7 @@ impl Conn {
 
     /// Run a statement and return the first row, if any.
     pub async fn fetch_optional(&self, sql: &str, args: &[Value]) -> Result<Option<AnyRow>> {
+        self.count_one();
         let sql = self.prepare(sql);
         let row = match (&self.sqlite, &self.postgres) {
             (Some(pool), _) => bind_all!(sqlx::query(&sql), args)
@@ -230,6 +255,7 @@ impl Conn {
 
     /// Run a statement and return every row.
     pub async fn fetch_all(&self, sql: &str, args: &[Value]) -> Result<Vec<AnyRow>> {
+        self.count_one();
         let sql = self.prepare(sql);
         let rows = match (&self.sqlite, &self.postgres) {
             (Some(pool), _) => bind_all!(sqlx::query(&sql), args)
@@ -254,6 +280,7 @@ impl Conn {
     /// SQLite answers `last_insert_rowid()` on the **same** connection as the
     /// insert; PostgreSQL gets `RETURNING id` appended (DATA-00-4).
     pub async fn insert_returning_id(&self, sql: &str, args: &[Value]) -> Result<i64> {
+        self.count_one();
         match (&self.sqlite, &self.postgres) {
             (Some(pool), _) => {
                 let sql = self.prepare(sql);

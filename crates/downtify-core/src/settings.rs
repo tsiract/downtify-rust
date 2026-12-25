@@ -71,6 +71,17 @@ impl Settings {
         self.save();
     }
 
+    /// Replace every stored setting with `map` and persist the file (the
+    /// multi-key `settings/update` write, where Python rebinds the whole
+    /// `state.settings` dict).
+    pub fn replace_all(&self, map: Map<String, Value>) {
+        {
+            let mut data = self.data.write().expect("settings lock");
+            *data = map;
+        }
+        self.save();
+    }
+
     /// Write the settings file (best effort, like the Python `save_settings`).
     pub fn save(&self) {
         let text = {

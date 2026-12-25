@@ -35,6 +35,6 @@ pub use group::{GROUPS, StoreGroup};
 pub use migrate::Migration;
 pub use pool::Db;
 pub use store::{
-    ActivityLog, AuthStore, DownloadJob, DownloadLog, FailedJob, LogEntry, QueueStore, Stores,
-    SubsonicStore, TrafficCounters,
+    ActivityLog, AuthStore, DownloadJob, DownloadLog, FailedJob, LibrarySync, LogEntry, QueueStore,
+    SlskdMisses, Stores, SubsonicStore, SyncInput, TrafficCounters,
 };

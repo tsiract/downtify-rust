@@ -16,7 +16,7 @@
 ## Scope
 
 - **In scope:** the contract-test strategy and the acceptance records `RG-VER-01` …
-  `RG-VER-14`; the cross-checking procedure that uses the package's own docs.
+  `RG-VER-16`; the cross-checking procedure that uses the package's own docs.
 - **Out of scope:** the readiness gates (`01`), the build order (`02`) and the
   per-capability recipes (`03`); migration verification (`05`).
 - **Compatibility target:** behavioural equivalence against the contract documents.
@@ -68,6 +68,8 @@ the upstream project's public documentation under `docs/`: `how-it-works.md`,
 | `RG-VER-12` | Header/edge conventions parity | interface | `api-contracts/01-system-health-and-conventions.md` |
 | `RG-VER-13` | Web-UI behavioural parity | interface | `web-frontend.md`, `web-frontend/*` |
 | `RG-VER-14` | External-service degradation | failure | `external-services.md`, `integration-contracts.md` |
+| `RG-VER-15` | Client conformance (Substreamer × Downtify) | interface | `api-contracts/15-subsonic.md`, `02-build-order.md` `RG-STEP-09`, `known-deviations.md` DEV-02/DEV-15 |
+| `RG-VER-16` | Python test-suite parity (1:1 coverage baseline) | coverage | upstream `tests/**`, `rebuild-guide/06-python-test-parity.md`, `known-deviations.md` `UP-*` |
 
 ---
 
@@ -233,6 +235,79 @@ test buttons report success/failure without echoing exception text. Evidence:
 `.ai-context/reconstruction/integration-contracts.md:311-327`,
 `.ai-context/reconstruction/failure-behavior.md:51-75`.
 
+### `RG-VER-15` — Client conformance (Substreamer × Downtify)
+
+**Assert.** A real Subsonic/OpenSubsonic client — **Substreamer** (React Native;
+reference clone at `~/Projects/substreamer`) — drives the `/rest/<method>` bridge
+end-to-end, and every method it calls answers the documented shape with the
+**in-body** status convention. This is a *client-driven* suite: it exercises the
+surface the client actually uses (`RG-STEP-09`, `RG-SUB-01`…`RG-SUB-09`), not the
+whole `API-31` table. Cases (Given/When/Then) run against a **two-user** server:
+
+- **CT-01 — playlist create name collision.** GIVEN users A and B, WHEN B calls
+  `createPlaylist(name="Chill")` and A already owns `Chill`, THEN the client MUST
+  see a **failed** in-body status (never a silent 200-success) and the bridge MUST
+  NOT mutate A's playlist. (`DEV-15`, `RG-SUB-09`.)
+- **CT-02 — public playlist visibility (cross-surface).** GIVEN A sets a playlist
+  public via `updatePlaylist({public:true})`, WHEN B calls `getPlaylists`, THEN B
+  sees it — **and** the same playlist MUST appear in B's **native web** playlist
+  list; a playlist set public on the web MUST also appear in `getPlaylists`.
+  (`RG-SUB-01`, `RG-SUB-02`, `DEV-16`.)
+- **CT-03 — shares round-trip.** `createShare` → `getShares` → `updateShare` →
+  `deleteShare` return real `share` objects. (`RG-SUB-03`.)
+- **CT-04 — cross-device resume.** `getPlayQueueByIndex` / `savePlayQueueByIndex`
+  and `reportPlayback` round-trip once the extensions are advertised. (`RG-SUB-04`.)
+- **CT-05 — roles.** `getUser` reports `adminRole` / `shareRole`, so the client's
+  Scan/Share UI gates correctly. (`RG-SUB-05`.)
+- **CT-06 — Recently Added.** `getAlbumList2(type=newest|recent)` returns the
+  documented album set; assert whether playlists appear (the `15-subsonic.md` `Q-5`
+  decision).
+- **CT-07 — 200-error parity.** Every failing method answers HTTP 200 with
+  `status="failed"` and an `error{code,message}`. (`DEV-02`, `RG-VER-07`.)
+- **CT-08 — admin sees all.** GIVEN playlists owned by several users, WHEN an admin
+  lists playlists (native **and** `getPlaylists`), THEN they see every one.
+  (`API-31-30`.)
+- **CT-09 — sharee cannot delete; a sharee's "delete" is a leave.** GIVEN A shares a
+  playlist to B, WHEN B's client lists playlists, THEN the entry MUST carry `owner=A`
+  (so B's UI hides edit/delete), and WHEN B calls `updatePlaylist`, THEN the server
+  MUST answer the in-body **failed** status and the playlist MUST remain. WHEN B
+  calls `deletePlaylist`, THEN the playlist MUST vanish from **B's** listing only —
+  it MUST remain for A and for every other sharee — and A's activity trail MUST
+  record an entry naming **B** as the user who removed it (a share removal, not a
+  "deleted by B"). An owner's `deletePlaylist` MUST still destroy it. A later
+  re-share to B MUST succeed (a leave is not a blacklist). (`DEV-17`, `RG-SUB-10`,
+  `SEC-AUTH-10d`, `SEC-12f`.)
+- **CT-10 — a public playlist stays public after a leave.** GIVEN A owns a `public`
+  playlist visible to N other users, WHEN one of them removes it on their side, THEN
+  A's playlist MUST still report `visibility=public` (NOT a `shared` list of the
+  remaining N-1), its `shared_with` MUST NOT be enumerated, the leaver MUST stop
+  seeing it, and a user created **afterwards** MUST still see it. Only the owner's
+  `PUT /api/library/playlists/visibility` may change visibility. (`DEV-18`,
+  `RG-SUB-11`, `API-20-13`/`API-20-14`.)
+
+**Pass criterion.** Substreamer completes each flow with no silent success on a
+failed call, and the two-user isolation cases (CT-01, CT-02) hold.
+
+### `RG-VER-16` — Python test-suite parity (1:1 coverage baseline)
+
+**Assert.** Every Python test module under `tests/**` (≈338 modules, v3.16.1) has an
+equivalent Rust test — a unit test, an integration test, or a case in an existing
+`RG-VER-*` harness — so the rebuild is **coverage-for-coverage** with the original,
+and then goes **beyond** it. The module→crate→record inventory is
+`rebuild-guide/06-python-test-parity.md`; the suite runs under **both** SQLite and
+PostgreSQL (`RG-VER-04`), matching the Python CI. The extras the rebuild MUST add
+on top of Python are the client cases (`RG-VER-15`) and the bug regressions
+(`UP-01`…`UP-10`, `DEV-15`…`DEV-18`). **Live status is kept in `.checkpoint.md`**
+(repo root, git-ignored): the acting session records which modules are mapped and
+which remain. Evidence: upstream `tests/**`,
+`.github/workflows/test.yml`, `rebuild-guide/06-python-test-parity.md`.
+
+**Criterion.** No Python `test_*.py` module is left without a Rust counterpart or a
+logged justification; the two-backend run passes; every `UP-*` becomes a failing
+test first, then a passing one.
+
+---
+
 ## Compatibility & deviations
 
 - **Contract tests beat binary diffs.** A rebuilt implementation MUST be accepted on
@@ -249,6 +324,11 @@ test buttons report success/failure without echoing exception text. Evidence:
 - **The route-table test is mandatory.** "Every route is listed" MUST be an
   executable test, or the default-deny guarantee is unproven. Evidence:
   `.ai-context/reconstruction/authorization-model.md:38-45`.
+- **Python coverage is the floor, not the ceiling.** `RG-VER-16` requires a 1:1
+  Rust counterpart for every Python `test_*.py` module; the client cases
+  (`RG-VER-15`) and the bug regressions (`UP-*`, `DEV-*`) are coverage the original
+  never had. Progress on this is logged in `.checkpoint.md`. Evidence:
+  `rebuild-guide/06-python-test-parity.md`.
 
 ## Open questions
 
@@ -282,7 +362,11 @@ test buttons report success/failure without echoing exception text. Evidence:
 | `.ai-context/reconstruction/target-architecture.md` | 108-147 |
 | `.ai-context/reconstruction/web-frontend.md` | 74-95 |
 | `.ai-context/reconstruction/index.md` | 5-8, 20-24, 77-79 |
+| `rebuild-guide/06-python-test-parity.md` | inventory + mapping (`RG-VER-16`) |
+| `downtify/tests/**` (upstream) | ≈338 Python test modules, v3.16.1 |
+| `downtify/.github/workflows/test.yml` (upstream) | two-backend pytest + frontend Vitest |
 
 Classification: observed, documented, inferred, unknown (per statement above).
 
-Last verified: 2026-12-23 — repo at /Users/daisoncarino/Projects/downtify
+Last verified: 2026-12-24 — repo at /Users/daisoncarino/Projects/downtify-rust
+(`RG-VER-16` added: 1:1 Python test-suite parity; status ledger in `.checkpoint.md`).

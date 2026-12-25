@@ -59,7 +59,8 @@ import API from '/src/model/api'
 import { useI18n } from '/src/i18n'
 
 const props = defineProps({
-  // 'slskd' | 'navidrome': which integration, and so which endpoint.
+  // 'slskd' | 'navidrome' | 'deemix': which integration, and so which
+  // endpoint.
   kind: { type: String, required: true },
   // The settings object as it is in the form (saved or not).
   config: { type: Object, required: true },
@@ -81,7 +82,9 @@ let serial = 0
 const ready = computed(() =>
   canTest(props.config, REQUIRED_FIELDS[props.kind] || [])
 )
-const lines = computed(() => describeTest(result.value, { url: props.url }))
+const lines = computed(() =>
+  describeTest(result.value, { url: props.url, source: props.kind })
+)
 
 // What was typed changed, so what a test said about it no longer holds —
 // nor should a slow answer to the old values land on the new ones.

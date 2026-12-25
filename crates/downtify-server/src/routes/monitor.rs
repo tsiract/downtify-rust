@@ -1,18 +1,26 @@
-//! Monitor reads: the watches, their progress, the reconcile log and the
-//! "Wanted" list (`API-13`, `RG-STEP-08`).
+//! The monitor routes: the watches, their progress, the reconcile log, the
+//! "Wanted" list and the checks that download (`API-13`, `RG-STEP-08`).
 //!
-//! The store-backed half of `downtify/web/routes/monitor.py` and the read half
-//! of `downtify/web/routes/wanted.py`. Every route here answers from what the
-//! monitor sweeps already kept and from the library as it stands; nothing is
-//! fetched, checked or downloaded — except "check what I have", which reads a
-//! release's tracklist in the background and stores it, downloading nothing.
-//! The routes that start a download — adding or editing a watch, an immediate
-//! check, downloading what a watch misses, and the `wanted` job family — belong
-//! to the slice that brings the check/download engine and are not mounted yet.
+//! The store-backed port of `downtify/web/routes/monitor.py` and the whole of
+//! `downtify/web/routes/wanted.py`. Reads answer from what the monitor sweeps
+//! already kept and from the library as it stands; the writes start the live
+//! engine ([`MonitorEngine`]): adding or retargeting a watch, an immediate
+//! check, downloading what a watch misses, and the `wanted` check-all /
+//! download-all job. "Check what I have" reads a release's tracklist in the
+//! background and stores it, downloading nothing.
 //!
-//! Deferred with them and documented inline: the running-check registry
-//! (`check_running`) so `checking` is always `false` for now.
+//! **Deferred, documented inline.** The `spotify_companion` is not ported, so a
+//! personal Spotify mix is never queued for a read and `POST …/check` always
+//! answers `check_started` (never `companion_queued`); the artist and podcast
+//! checks are their own capability (`RES-01`), so `download-missing` and the
+//! `wanted` job start a check that this engine answers with a clear error for
+//! an artist watch (the playlist half is complete). The companion-only
+//! `PlaylistNotPublic` fallback in the URL resolver is kept. The discover store
+//! is not ported either, so `GET /api/monitor/artist-suggestions` answers its
+//! *library* half (the artists the caller can see, by track then album count)
+//! with an empty *listening* list (`API-13-01`).
 
+use crate::routes::api_path;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{LazyLock, Mutex};
@@ -25,12 +33,16 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use downtify_core::naming::file_name_key;
 use downtify_core::paths::resolve_library_file;
 use downtify_library::catalog::Entry;
-use downtify_library::library_context::{LibraryContext, list_entries_for_stored_paths};
-use downtify_monitor::artist_suggestions::artist_candidates;
-use downtify_monitor::retry_backoff::Backoff;
+use downtify_library::library_context::{
+    LibraryContext, library_artist_index, list_entries_for_stored_paths,
+};
+use downtify_monitor::artist_suggestions::{artist_candidates, artist_suggestions};
+use downtify_monitor::retry_backoff::{Backoff, every_failure};
 use downtify_monitor::watch::normalize_release_types;
+use downtify_monitor::watch::{musicbrainz_artist_key, playlist_watch_key};
 use downtify_monitor::watch_cover::{saved_watch_cover, watch_cover_url};
 use downtify_monitor::watch_progress::{
     add_up, artist_progress, held_by_watch, playlist_progress, progress_row, repeats_by_watch,
@@ -39,63 +51,96 @@ use downtify_monitor::watch_stats::{first_events, holders_by_file, providers_fro
 use downtify_monitor::{
     CHOICES, EventFilter, Holding, KIND_ARTIST, KIND_PLAYLIST, KIND_PODCAST, LibrarySongs,
     MonitoredPlaylist, OUTCOME_UNKNOWN, QueuePause, ReconcileRoots, WatchEvent, WatchFailure,
-    WatchUpdate, artist_releases, artist_watches, musicbrainz_kinds_from, provenance, reads,
-    reconcile_downloaded_tracks, source_tracks, take_inventory, wanted_view, watch_stats,
+    WatchUpdate, artist_releases, artist_watches, fetch_playlist, musicbrainz_kinds_from,
+    parse_playlist_url, provenance, reads, reconcile_downloaded_tracks, source_tracks,
+    take_inventory, wanted_view, watch_stats,
 };
 use downtify_sources::http::HttpClient;
-use downtify_sources::ytmusic_artists::search_artists;
+use downtify_sources::ytmusic_artists::{
+    artist_name_from_channel_id, resolve_artist_channel_id, search_artists,
+};
+use downtify_sources::{SourceError, musicbrainz, spotify, urls};
 
+use crate::access::{admin_hidden_rules, allowed_entry_keys};
 use crate::auth::Principal;
 use crate::error::{ApiError, ApiResult};
 use crate::library;
+use crate::monitor_engine::{MonitorEngine, check_running};
 use crate::state::AppState;
 
-/// The monitor read routes.
+/// The monitor routes, reads and writes.
 pub fn router() -> Router<AppState> {
     Router::new()
         .route(
-            "/api/monitor/artist-suggestions/resolve",
+            &api_path("/monitor/artist-suggestions"),
+            get(artist_suggestions_route),
+        )
+        .route(
+            &api_path("/monitor/artist-suggestions/resolve"),
             get(resolve_artist_suggestion),
         )
         .route(
-            "/api/monitor/playlists",
-            get(list_playlists).patch(update_playlists),
+            &api_path("/monitor/playlists"),
+            get(list_playlists)
+                .post(add_monitor_playlist)
+                .patch(update_playlists),
         )
         .route(
-            "/api/monitor/playlists/{playlist_id}",
+            &api_path("/monitor/playlists/{playlist_id}"),
             patch(update_watch).delete(delete_watch),
         )
         .route(
-            "/api/monitor/playlists/{playlist_id}/releases",
+            &api_path("/monitor/playlists/{playlist_id}/check"),
+            post(manual_check),
+        )
+        .route(
+            &api_path("/monitor/playlists/{playlist_id}/releases"),
             get(watch_releases).patch(switch_releases),
         )
         .route(
-            "/api/monitor/playlists/{playlist_id}/releases/tracks",
+            &api_path("/monitor/playlists/{playlist_id}/releases/tracks"),
             get(release_tracks),
         )
         .route(
-            "/api/monitor/playlists/{playlist_id}/releases/inventory",
+            &api_path("/monitor/playlists/{playlist_id}/releases/inventory"),
             post(check_inventory),
         )
         .route(
-            "/api/monitor/playlists/{playlist_id}/tracks",
+            &api_path("/monitor/playlists/{playlist_id}/releases/download-missing"),
+            post(download_missing),
+        )
+        .route(
+            &api_path("/monitor/playlists/{playlist_id}/tracks"),
             get(watch_tracks),
         )
         .route(
-            "/api/monitor/playlists/{playlist_id}/cover",
+            &api_path("/monitor/playlists/{playlist_id}/cover"),
             get(watch_cover),
         )
         .route(
-            "/api/monitor/playlists/{playlist_id}/failures",
+            &api_path("/monitor/playlists/{playlist_id}/failures"),
             delete(forget_failures),
         )
-        .route("/api/monitor/progress", get(progress))
-        .route("/api/monitor/stats", get(monitor_stats))
-        .route("/api/monitor/provenance", get(monitor_provenance))
-        .route("/api/monitor/reconcile", get(reconcile_status))
-        .route("/api/monitor/reconcile/forget", post(reconcile_forget))
-        .route("/api/monitor/reconcile/clear", post(reconcile_clear))
-        .route("/api/monitor/wanted", get(wanted))
+        .route(&api_path("/monitor/progress"), get(progress))
+        .route(&api_path("/monitor/stats"), get(monitor_stats))
+        .route(&api_path("/monitor/provenance"), get(monitor_provenance))
+        .route(&api_path("/monitor/reconcile"), get(reconcile_status))
+        .route(
+            &api_path("/monitor/reconcile/forget"),
+            post(reconcile_forget),
+        )
+        .route(&api_path("/monitor/reconcile/clear"), post(reconcile_clear))
+        .route(&api_path("/monitor/wanted"), get(wanted))
+        .route(
+            &api_path("/monitor/wanted/check-all"),
+            post(wanted_check_all),
+        )
+        .route(
+            &api_path("/monitor/wanted/download-all"),
+            post(wanted_download_all),
+        )
+        .route(&api_path("/monitor/wanted/stop"), post(wanted_stop))
+        .route(&api_path("/monitor/wanted/job"), get(wanted_job))
 }
 
 /// A store failure the API reports as `500`.
@@ -213,15 +258,73 @@ struct ResolveQuery {
 /// Most candidates a suggestion resolver offers (`artist_candidates`).
 const ARTIST_CANDIDATE_LIMIT: usize = 10;
 
+/// The default and maximum page size of a suggestion list (`limit`).
+const SUGGESTION_LIMIT_DEFAULT: usize = 20;
+const SUGGESTION_LIMIT_MAX: usize = 100;
+
+/// The paging a suggestion list request carries.
+#[derive(Debug, Deserialize)]
+struct SuggestionQuery {
+    listening_offset: Option<usize>,
+    library_offset: Option<usize>,
+    limit: Option<usize>,
+}
+
+/// The suggestion `limit`: the default page size, clamped to 1..=100.
+fn suggestion_limit(limit: Option<usize>) -> usize {
+    limit
+        .unwrap_or(SUGGESTION_LIMIT_DEFAULT)
+        .clamp(1, SUGGESTION_LIMIT_MAX)
+}
+
+/// `GET /api/monitor/artist-suggestions` — artists to follow, from the library
+/// the caller can see (`monitor_artist_suggestions`).
+///
+/// The *library* list is the artists the request may see, ranked by track then
+/// album count, minus the ones already watched. The *listening* list needs the
+/// discover store, which is not ported, so it is always empty here; the shape
+/// (`{listening, library, half_life_days}`, each a page) is unchanged.
+async fn artist_suggestions_route(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Query(query): Query<SuggestionQuery>,
+) -> ApiResult<Json<Value>> {
+    if principal.user_id == 0 {
+        return Err(ApiError::Unauthorized("Sign in required".into()));
+    }
+    let ctx = LibraryContext::new(state.paths.download_dir.clone());
+    let allowed = allowed_entry_keys(&state, &ctx, &principal).await;
+    let hidden = admin_hidden_rules(&state, &principal).await;
+    let artists = library_artist_index(&ctx, None, allowed.as_ref(), hidden.as_ref()).await;
+    let library: Vec<Value> = artists
+        .iter()
+        .map(|row| serde_json::to_value(row).map_err(internal))
+        .collect::<ApiResult<Vec<Value>>>()?;
+    // Listens and watches are always the caller's own, an admin's too.
+    let watches = state
+        .monitor
+        .list_playlists(Some(principal.user_id))
+        .await
+        .map_err(internal)?;
+    let limit = suggestion_limit(query.limit);
+    Ok(Json(artist_suggestions(
+        &library,
+        &[],
+        &watches,
+        query.listening_offset.unwrap_or(0),
+        query.library_offset.unwrap_or(0),
+        limit,
+        None,
+    )))
+}
+
 /// `GET /api/monitor/artist-suggestions/resolve` — the YouTube Music artist to
 /// follow for a suggested *name*, or the ones to choose from
 /// (`resolve_monitor_artist_suggestion`).
 ///
 /// Searched for only when the user clicks Follow; it never adds the watch — the
 /// page then posts the chosen link to `POST /api/monitor/playlists`, as a pasted
-/// one. The companion list route (`GET /api/monitor/artist-suggestions`) stays
-/// deferred: it needs the discover store and the library access layer this
-/// server does not carry yet.
+/// one.
 async fn resolve_artist_suggestion(
     Extension(principal): Extension<Principal>,
     Query(query): Query<ResolveQuery>,
@@ -257,7 +360,7 @@ async fn watch_releases(
         &settings_value(&state),
         Some(&songs as &dyn LibrarySongs),
         inventory_of(watch.id),
-        false,
+        check_running(watch.id),
     )
     .await
     .map_err(internal)?;
@@ -418,7 +521,7 @@ async fn progress(
                 &settings,
                 Some(songs as &dyn LibrarySongs),
                 None,
-                false,
+                check_running(watch.id),
             )
             .await
             .map_err(internal)?;
@@ -777,10 +880,8 @@ async fn reconcile_forget(State(state): State<AppState>) -> ApiResult<Json<Value
 }
 
 /// `GET /api/monitor/wanted` — the wanted list across the enabled artist
-/// watches, plus the (currently always idle) job.
-///
-/// The `job` key is `null`: the check-all / download-all runner belongs to the
-/// slice that brings the check/download engine, so no job is ever running yet.
+/// watches, plus the running or last check-all / download-all job (its starter
+/// and admins only).
 async fn wanted(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
@@ -795,14 +896,362 @@ async fn wanted(
         &watches,
         &settings_value(&state),
         Some(&songs as &dyn LibrarySongs),
-        &|_| false,
+        &check_running,
     )
     .await
     .map_err(internal)?;
+    let job = visible_job(&principal)
+        .as_ref()
+        .and_then(public_job)
+        .unwrap_or(Value::Null);
     if let Some(map) = view.as_object_mut() {
-        map.insert("job".into(), Value::Null);
+        map.insert("job".into(), job);
     }
     Ok(Json(view))
+}
+
+/// The one wanted job (`wanted.py:_job`): `{}` until the first, then the live
+/// record the worker updates and the routes read.
+static WANTED_JOB: LazyLock<Mutex<Value>> = LazyLock::new(|| Mutex::new(Value::Null));
+
+/// The live job, when there is one (`None` while the record is empty).
+fn current_job() -> Option<Value> {
+    let job = WANTED_JOB.lock().ok()?.clone();
+    job.as_object().filter(|map| !map.is_empty())?;
+    Some(job)
+}
+
+/// Change the live job in place; a no-op when there is none (`job.update`).
+fn change_job(change: impl FnOnce(&mut serde_json::Map<String, Value>)) {
+    if let Ok(mut job) = WANTED_JOB.lock()
+        && let Some(map) = job.as_object_mut()
+    {
+        change(map);
+    }
+}
+
+/// Add *delta* to a counter of the live job.
+fn bump_job(field: &str, delta: i64) {
+    change_job(|job| {
+        let now = job.get(field).and_then(Value::as_i64).unwrap_or(0);
+        job.insert(field.to_string(), json!(now + delta));
+    });
+}
+
+/// Whether the live job has been asked to stop (`job['cancel']`).
+fn job_cancelled() -> bool {
+    WANTED_JOB
+        .lock()
+        .ok()
+        .and_then(|job| job.get("cancel").and_then(Value::as_bool))
+        .unwrap_or(false)
+}
+
+/// *job* as the page sees it, private fields dropped; `None` when there is none
+/// (`public_job`).
+fn public_job(job: &Value) -> Option<Value> {
+    let map = job.as_object()?;
+    if map.is_empty() {
+        return None;
+    }
+    let mut out = map.clone();
+    out.remove("cancel");
+    out.remove("user_id");
+    out.remove("watch_ids");
+    Some(Value::Object(out))
+}
+
+/// The job when *principal* may see it: admins and its starter (`_visible_job`).
+fn visible_job(principal: &Principal) -> Option<Value> {
+    let job = current_job()?;
+    if principal.is_admin() || job.get("user_id").and_then(Value::as_i64) == Some(principal.user_id)
+    {
+        Some(job)
+    } else {
+        None
+    }
+}
+
+/// The enabled artist watches *principal* may see: all for an admin, their own
+/// otherwise (`scoped_artist_watches`).
+async fn scoped_artist_watches(
+    state: &AppState,
+    principal: &Principal,
+) -> Result<Vec<MonitoredPlaylist>, ApiError> {
+    artist_watches(&state.monitor, principal.is_admin(), principal.user_id)
+        .await
+        .map_err(internal)
+}
+
+/// Read *watch*'s unread tracklists, mirroring the progress into its own
+/// "Check what I have" state; `false` means it was already running
+/// (`_check_one`).
+async fn check_one(state: &AppState, watch: &MonitoredPlaylist) -> Result<bool, String> {
+    if inventory_of(watch.id)
+        .and_then(|job| job["running"].as_bool())
+        .unwrap_or(false)
+    {
+        return Ok(false);
+    }
+    update_or_insert_inventory(
+        watch.id,
+        json!({
+            "running": true,
+            "done": 0,
+            "total": 0,
+            "checked": 0,
+            "failed": 0,
+            "started_at": downtify_db::time::now_iso(),
+            "finished_at": "",
+        }),
+    );
+    let id = watch.id;
+    let progress = move |done: usize, total: usize| {
+        update_inventory(id, |job| {
+            job["done"] = json!(done);
+            job["total"] = json!(total);
+        });
+    };
+    let stop = || job_cancelled();
+    let result = take_inventory(
+        &state.catalogue,
+        source_tracks(),
+        watch,
+        Some(&progress),
+        Some(&stop),
+    )
+    .await;
+    let outcome = match result {
+        Ok(fields) => {
+            let checked = fields["checked"].clone();
+            let failed = fields["failed"].clone();
+            update_inventory(id, |job| {
+                job["checked"] = checked;
+                job["failed"] = failed;
+            });
+            Ok(true)
+        }
+        Err(error) => {
+            tracing::error!(
+                "checking what the library has of \"{}\" failed: {error}",
+                watch.name
+            );
+            update_inventory(id, |job| job["error"] = json!(true));
+            Err(error.to_string())
+        }
+    };
+    update_inventory(id, |job| {
+        job["running"] = json!(false);
+        job["finished_at"] = json!(downtify_db::time::now_iso());
+    });
+    outcome
+}
+
+/// Go through the job's artists, one at a time (`_work`). The artist check is
+/// its own capability (`RES-01`): a download-all's check answers that for an
+/// artist watch and is recorded as a failure, while a check-all reads the
+/// tracklists through [`take_inventory`], which is built for artist watches.
+async fn work(state: AppState, kind: &'static str, watch_ids: Vec<i64>) {
+    for watch_id in watch_ids {
+        if job_cancelled() {
+            break;
+        }
+        match state.monitor.get_playlist(watch_id).await {
+            Ok(_) if job_cancelled() => break,
+            Ok(Some(watch)) if !watch.enabled => {
+                bump_job("skipped", 1);
+                bump_job("done", 1);
+                continue;
+            }
+            Ok(Some(watch)) => {
+                let name = watch.name.clone();
+                change_job(|job| {
+                    job.insert("current".into(), json!(name));
+                });
+                let result = if kind == "check" {
+                    match check_one(&state, &watch).await {
+                        Ok(true) => Ok(()),
+                        Ok(false) => {
+                            bump_job("skipped", 1);
+                            Ok(())
+                        }
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    every_failure(MonitorEngine::new(&state).check_now(watch))
+                        .await
+                        .map(|_| ())
+                };
+                if let Err(error) = result {
+                    tracing::warn!("Wanted: {kind} failed for \"{name}\": {error}");
+                    bump_job("failed", 1);
+                }
+            }
+            Ok(None) => {
+                bump_job("skipped", 1);
+                bump_job("done", 1);
+                continue;
+            }
+            Err(error) => {
+                let name = format!("#{watch_id}");
+                tracing::warn!("Wanted: {kind} failed for \"{name}\": {error}");
+                bump_job("failed", 1);
+            }
+        }
+        bump_job("done", 1);
+    }
+    // The job stops being `running` whatever happened (`finally`), its
+    // `stopped` recording whether it was asked to. A cancelled *task* is not
+    // handled: this server's shutdown drops the task, and the process ends.
+    change_job(|job| {
+        let stopped = job.get("stopped").and_then(Value::as_bool).unwrap_or(false)
+            || job.get("cancel").and_then(Value::as_bool).unwrap_or(false);
+        job.insert("running".into(), json!(false));
+        job.insert("stopping".into(), json!(false));
+        job.insert("stopped".into(), json!(stopped));
+        job.insert("current".into(), json!(""));
+        job.insert("finished_at".into(), json!(downtify_db::time::now_iso()));
+    });
+}
+
+/// Start a check-all or download-all over the artists the view picks out
+/// (`_start`); `409 wanted_busy` while one runs.
+async fn start_wanted_job(
+    kind: &'static str,
+    state: &AppState,
+    principal: &Principal,
+) -> Result<Value, ApiError> {
+    if current_job()
+        .and_then(|job| job["running"].as_bool())
+        .unwrap_or(false)
+    {
+        return Err(ApiError::Coded {
+            status: StatusCode::CONFLICT,
+            code: "wanted_busy",
+        });
+    }
+    let watches = scoped_artist_watches(state, principal).await?;
+    let songs = library_songs(state).await;
+    let view = wanted_view(
+        &state.monitor,
+        &state.catalogue,
+        &watches,
+        &settings_value(state),
+        Some(&songs as &dyn LibrarySongs),
+        &check_running,
+    )
+    .await
+    .map_err(internal)?;
+    let artists = view["artists"].as_array().cloned().unwrap_or_default();
+    let picked: Vec<i64> = artists
+        .iter()
+        .filter(|artist| {
+            let unchecked = artist["unchecked"].as_i64().unwrap_or(0);
+            if kind == "check" {
+                unchecked > 0
+            } else {
+                artist["missing"]["tracks"].as_i64().unwrap_or(0) > 0 || unchecked > 0
+            }
+        })
+        .filter_map(|artist| artist["watch"]["id"].as_i64())
+        .collect();
+    if current_job()
+        .and_then(|job| job["running"].as_bool())
+        .unwrap_or(false)
+    {
+        // Another start got in while the view was read.
+        return Err(ApiError::Coded {
+            status: StatusCode::CONFLICT,
+            code: "wanted_busy",
+        });
+    }
+    let job = json!({
+        "id": crate::auth::random_token(8),
+        "kind": kind,
+        "running": true,
+        "stopping": false,
+        "done": 0,
+        "total": picked.len(),
+        "current": "",
+        "failed": 0,
+        "skipped": 0,
+        "stopped": false,
+        "started_at": downtify_db::time::now_iso(),
+        "finished_at": "",
+        "cancel": false,
+        "user_id": principal.user_id,
+        "watch_ids": picked,
+    });
+    {
+        let mut live = WANTED_JOB
+            .lock()
+            .map_err(|_| internal("the wanted job lock is poisoned"))?;
+        if live["running"].as_bool().unwrap_or(false) {
+            return Err(ApiError::Coded {
+                status: StatusCode::CONFLICT,
+                code: "wanted_busy",
+            });
+        }
+        *live = job;
+    }
+    let work_state = state.clone();
+    tokio::spawn(async move { work(work_state, kind, picked).await });
+    current_job()
+        .as_ref()
+        .and_then(public_job)
+        .ok_or_else(|| internal("the wanted job vanished"))
+}
+
+/// `POST /api/monitor/wanted/check-all` — read the tracklists of every artist
+/// with unchecked releases.
+async fn wanted_check_all(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(start_wanted_job("check", &state, &principal).await?))
+}
+
+/// `POST /api/monitor/wanted/download-all` — download what every artist with
+/// gaps (or unchecked releases) misses.
+async fn wanted_download_all(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(
+        start_wanted_job("download", &state, &principal).await?,
+    ))
+}
+
+/// `POST /api/monitor/wanted/stop` — stop the job: a download-all after the
+/// artist it is on, a check-all at the next release it reads (`stop`).
+async fn wanted_stop(Extension(principal): Extension<Principal>) -> ApiResult<Json<Value>> {
+    let job = visible_job(&principal);
+    if job.is_none() && current_job().is_some() {
+        return Err(ApiError::Coded {
+            status: StatusCode::NOT_FOUND,
+            code: "no_job",
+        });
+    }
+    if let Some(job) = job.as_ref()
+        && job["running"].as_bool().unwrap_or(false)
+    {
+        change_job(|live| {
+            live.insert("cancel".into(), json!(true));
+            live.insert("stopping".into(), json!(true));
+        });
+    }
+    Ok(Json(
+        job.as_ref().and_then(public_job).unwrap_or(Value::Null),
+    ))
+}
+
+/// `GET /api/monitor/wanted/job` — just the job, for polling while it runs
+/// (`{'job': None}` when there is none, or it is someone else's).
+async fn wanted_job(Extension(principal): Extension<Principal>) -> ApiResult<Json<Value>> {
+    let job = visible_job(&principal);
+    Ok(Json(json!({
+        "job": job.as_ref().and_then(public_job).unwrap_or(Value::Null),
+    })))
 }
 
 /// The watch `playlist_id`, when it exists, *principal* may touch it and it is
@@ -851,6 +1300,291 @@ fn release_types_from(payload: &Value) -> Result<String, ApiError> {
         ));
     }
     Ok(types)
+}
+
+/// A Spotify listener-account URL, never an artist link.
+fn spotify_user_link(url: &str) -> bool {
+    let lower = url.trim().to_lowercase();
+    if lower.starts_with("spotify:user:") {
+        return true;
+    }
+    let Some((_, path)) = lower.split_once("spotify.com/") else {
+        return false;
+    };
+    let segments: Vec<&str> = path
+        .split(['/', '?', '#'])
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    if segments.first() == Some(&"user") {
+        return true;
+    }
+    let Some(locale) = segments.first().and_then(|part| part.strip_prefix("intl-")) else {
+        return false;
+    };
+    let valid_locale = match locale.split_once('-') {
+        Some((language, region)) => {
+            language.len() == 2 && region.len() == 2 && !region.contains('-')
+        }
+        None => locale.len() == 2,
+    };
+    valid_locale && segments.get(1) == Some(&"user")
+}
+
+/// Resolve an exact-name YouTube Music artist, preserving the Python route's
+/// 404 (no results) versus 409 (no exact match) distinction.
+async fn youtube_artist_for_name(name: &str) -> Result<(String, String), ApiError> {
+    const ARTIST_LINK_HINT: &str = "paste the artist's YouTube Music link instead, or their MusicBrainz link (musicbrainz.org/artist/…) for an artist YouTube Music doesn't have";
+    let results = search_artists(&HttpClient::new(), name, 10).await;
+    if results.is_empty() {
+        return Err(ApiError::NotFound(format!(
+            "No YouTube Music artist found for {name:?}: {ARTIST_LINK_HINT}"
+        )));
+    }
+    let wanted = file_name_key(name);
+    let best = results.iter().find(|row| {
+        row.get("artist_id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.is_empty())
+            && row
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|found| file_name_key(found) == wanted)
+    });
+    let Some(best) = best else {
+        return Err(ApiError::Conflict {
+            detail: format!(
+                "No YouTube Music artist is named exactly {name:?}: {ARTIST_LINK_HINT}"
+            ),
+            code: None,
+        });
+    };
+    let channel_id = best["artist_id"].as_str().unwrap_or_default().to_string();
+    let resolved_name = best["name"]
+        .as_str()
+        .filter(|found| !found.is_empty())
+        .unwrap_or(name)
+        .to_string();
+    Ok((channel_id, resolved_name))
+}
+
+/// Resolve a MusicBrainz artist as a direct watch target.
+async fn musicbrainz_artist_target(artist_id: &str) -> Result<(String, String, String), ApiError> {
+    let name = musicbrainz::artist_name(&musicbrainz::HttpWeb::new(), artist_id)
+        .await
+        .map_err(|error| match error {
+            SourceError::NotFound { .. } => {
+                ApiError::NotFound("MusicBrainz has no such artist".into())
+            }
+            other => ApiError::BadGateway(other.to_string()),
+        })?;
+    Ok((
+        KIND_ARTIST.to_string(),
+        musicbrainz_artist_key(artist_id),
+        name,
+    ))
+}
+
+/// Resolve *url* into `(kind, watch_key, display_name)` (`_resolve_watch_target`).
+async fn resolve_watch_target(url: &str) -> Result<(String, String, String), ApiError> {
+    if let Some((source, playlist_id)) = parse_playlist_url(url) {
+        let name = match fetch_playlist(source, &playlist_id).await {
+            Ok((name, _)) => name,
+            Err(SourceError::PlaylistNotPublic { .. }) if source == "spotify" => {
+                let client = spotify::SpotifyClient::new();
+                match client.playlist_name_from_id(&playlist_id).await {
+                    Ok(name) => name,
+                    Err(SourceError::PlaylistNotPublic { .. }) => {
+                        "Private Spotify playlist".to_string()
+                    }
+                    Err(error) => return Err(ApiError::BadGateway(error.to_string())),
+                }
+            }
+            Err(error) => return Err(ApiError::BadGateway(error.to_string())),
+        };
+        return Ok((
+            KIND_PLAYLIST.to_string(),
+            playlist_watch_key(source, &playlist_id),
+            name,
+        ));
+    }
+
+    if spotify_user_link(url) {
+        return Err(ApiError::BadRequest(
+            "That is a Spotify user link (a listener's account), not an artist link. Use the artist page, open.spotify.com/artist/…, or search the artist by name.".into(),
+        ));
+    }
+
+    if let Some((kind, artist_id)) = spotify::parse_spotify_url(url)
+        && kind == "artist"
+    {
+        let spotify_name = spotify::SpotifyClient::new()
+            .artist_name_from_id(&artist_id)
+            .await
+            .map_err(|error| ApiError::BadGateway(error.to_string()))?;
+        match youtube_artist_for_name(&spotify_name).await {
+            Ok((channel_id, name)) => {
+                return Ok((KIND_ARTIST.to_string(), channel_id, name));
+            }
+            Err(error @ (ApiError::NotFound(_) | ApiError::Conflict { .. })) => {
+                let fallback =
+                    musicbrainz::artist_id_for_spotify(&musicbrainz::HttpWeb::new(), &artist_id)
+                        .await
+                        .unwrap_or_default();
+                if !fallback.is_empty() {
+                    return Ok((
+                        KIND_ARTIST.to_string(),
+                        musicbrainz_artist_key(&fallback),
+                        spotify_name,
+                    ));
+                }
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+
+    if let Some(artist_id) = musicbrainz::parse_artist_url(url) {
+        return musicbrainz_artist_target(&artist_id).await;
+    }
+
+    if let Some(urls::YouTubeRef::Artist(channel_or_handle)) = urls::parse_youtube_url(url) {
+        let http = HttpClient::new();
+        let channel_id = resolve_artist_channel_id(&http, &channel_or_handle)
+            .await
+            .map_err(|error| match error {
+                SourceError::Message(message) => ApiError::NotFound(message),
+                other => ApiError::BadGateway(other.to_string()),
+            })?;
+        let name = artist_name_from_channel_id(&http, &channel_id)
+            .await
+            .map_err(|error| ApiError::BadGateway(error.to_string()))?;
+        let name = if name.is_empty() {
+            channel_id.clone()
+        } else {
+            name
+        };
+        return Ok((KIND_ARTIST.to_string(), channel_id, name));
+    }
+
+    Err(ApiError::BadRequest(
+        "A Spotify, Deezer, YouTube Music or ListenBrainz playlist URL, or a Spotify, YouTube Music or MusicBrainz artist URL, is required".into(),
+    ))
+}
+
+/// `POST /api/monitor/playlists` — add a watch and begin its first check.
+async fn add_monitor_playlist(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    request: Request,
+) -> ApiResult<Json<Value>> {
+    let payload = read_json(request).await;
+    let url = payload
+        .get("url")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let interval_minutes = payload.get("interval_minutes").map(int_of).unwrap_or(60);
+    let mut release_types = release_types_from(&payload)?;
+    let (kind, watch_key, name) = resolve_watch_target(&url).await?;
+    let new_only = kind == KIND_ARTIST && payload.get("new_only").is_some_and(truthy);
+    if kind != KIND_ARTIST {
+        release_types = downtify_monitor::watch::ALL_RELEASE_TYPES.to_string();
+    }
+    if state
+        .monitor
+        .get_by_spotify_id(&watch_key, Some(principal.user_id))
+        .await
+        .map_err(internal)?
+        .is_some()
+    {
+        return Err(ApiError::Conflict {
+            detail: if kind == KIND_ARTIST {
+                "This artist is already being watched".into()
+            } else {
+                "This playlist is already being monitored".into()
+            },
+            code: None,
+        });
+    }
+    let watch = state
+        .monitor
+        .add_playlist(
+            &watch_key,
+            &name,
+            &url,
+            interval_minutes,
+            &kind,
+            &release_types,
+            new_only,
+            principal.user_id,
+        )
+        .await
+        .map_err(internal)?;
+    let engine = MonitorEngine::new(&state);
+    let initial = watch.clone();
+    tokio::spawn(async move {
+        if let Err(error) = engine.check_now(initial).await {
+            tracing::error!("Initial check failed for watch {}: {error}", watch.id);
+        }
+    });
+    Ok(Json(watch.to_dict()))
+}
+
+/// `POST /api/monitor/playlists/{id}/check` — check the watch immediately,
+/// trying failed songs regardless of their scheduled retry time.
+async fn manual_check(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    UrlPath(playlist_id): UrlPath<i64>,
+) -> ApiResult<Json<Value>> {
+    let watch = watch_for(&state, &principal, playlist_id).await?;
+    let engine = MonitorEngine::new(&state);
+    let name = watch.name.clone();
+    tokio::spawn(async move {
+        if let Err(error) = every_failure(engine.check_now(watch)).await {
+            tracing::error!("Manual check failed for watch {playlist_id} ({name}): {error}");
+        }
+    });
+    Ok(Json(
+        json!({ "status": "check_started", "id": playlist_id }),
+    ))
+}
+
+/// `POST /api/monitor/playlists/{id}/releases/download-missing` — return the
+/// current release gaps and start an immediate check for the watch.
+async fn download_missing(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    UrlPath(playlist_id): UrlPath<i64>,
+) -> ApiResult<Json<Value>> {
+    let watch = artist_watch_for(&state, &principal, playlist_id).await?;
+    if check_running(watch.id) {
+        return Err(ApiError::Conflict {
+            detail: "This artist is being checked right now".into(),
+            code: None,
+        });
+    }
+    let songs = library_songs(&state).await;
+    let view = artist_releases(
+        &state.monitor,
+        &state.catalogue,
+        &watch,
+        &settings_value(&state),
+        Some(&songs as &dyn LibrarySongs),
+        inventory_of(watch.id),
+        check_running(watch.id),
+    )
+    .await
+    .map_err(internal)?;
+    let missing = view.get("missing").cloned().unwrap_or(Value::Null);
+    let engine = MonitorEngine::new(&state);
+    let name = watch.name.clone();
+    tokio::spawn(async move {
+        if let Err(error) = every_failure(engine.check_now(watch)).await {
+            tracing::error!("Downloading what \"{name}\" misses failed: {error}");
+        }
+    });
+    Ok(Json(json!({ "started": true, "missing": missing })))
 }
 
 /// `PATCH /api/monitor/playlists` — give several watches the same
@@ -929,13 +1663,8 @@ async fn update_playlists(
     Ok(Json(json!({ "updated": updated, "missing": missing })))
 }
 
-/// `PATCH /api/monitor/playlists/{id}` — a watch's interval, enabled state and
-/// (artist watches) its release filters.
-///
-/// A `url` in the body retargets a watch in the Python route; that needs the
-/// link resolver and is left to the slice that brings the check engine, so a
-/// `url` here is ignored. A filter change would start a check right away; with
-/// no engine yet the next sweep picks it up.
+/// `PATCH /api/monitor/playlists/{id}` — update a watch's target, schedule,
+/// enabled state or artist filters (`update_monitor_playlist`).
 async fn update_watch(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
@@ -946,6 +1675,49 @@ async fn update_watch(
     let current = watch_for(&state, &principal, playlist_id).await?;
 
     let mut update = WatchUpdate::default();
+    let mut retargeted = false;
+    let url = payload
+        .get("url")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    if !url.is_empty() && url != current.url {
+        let (kind, watch_key, name) = resolve_watch_target(url).await?;
+        if kind != current.kind {
+            return Err(ApiError::BadRequest(if current.kind == KIND_ARTIST {
+                "This watch follows an artist; paste an artist URL".into()
+            } else {
+                "This watch follows a playlist; paste a playlist URL".into()
+            }));
+        }
+        if watch_key == current.spotify_id {
+            update.url = Some(url.to_string());
+        } else {
+            let duplicate_scope = if principal.is_admin() {
+                None
+            } else {
+                Some(principal.user_id)
+            };
+            if let Some(other) = state
+                .monitor
+                .get_by_spotify_id(&watch_key, duplicate_scope)
+                .await
+                .map_err(internal)?
+            {
+                return Err(ApiError::Conflict {
+                    detail: format!("\"{}\" is already being watched", other.name),
+                    code: None,
+                });
+            }
+            state
+                .monitor
+                .retarget_playlist(playlist_id, &watch_key, &name, url)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| ApiError::NotFound("Monitored playlist not found".into()))?;
+            retargeted = true;
+        }
+    }
     if payload.get("interval_minutes").is_some() {
         update.interval_minutes = Some(int_of(&payload["interval_minutes"]));
     }
@@ -953,14 +1725,16 @@ async fn update_watch(
         update.enabled = Some(truthy(&payload["enabled"]));
     }
 
+    let mut filters_changed = false;
     if let Some(value) = payload.get("musicbrainz_kinds") {
         if current.kind != KIND_ARTIST {
             return Err(ApiError::BadRequest(
                 "Release kinds only apply to artist watches".into(),
             ));
         }
-        update.musicbrainz_kinds =
-            Some(musicbrainz_kinds_from(value).map_err(ApiError::BadRequest)?);
+        let kinds = musicbrainz_kinds_from(value).map_err(ApiError::BadRequest)?;
+        filters_changed = kinds != current.musicbrainz_kinds;
+        update.musicbrainz_kinds = Some(kinds);
     }
 
     let mut new_only: Option<bool> = None;
@@ -971,10 +1745,14 @@ async fn update_watch(
             ));
         }
         if payload.get("release_types").is_some() {
-            update.release_types = Some(release_types_from(&payload)?);
+            let types = release_types_from(&payload)?;
+            filters_changed = filters_changed || types != current.release_types;
+            update.release_types = Some(types);
         }
         if let Some(value) = payload.get("new_only") {
-            new_only = Some(truthy(value));
+            let flag = truthy(value);
+            filters_changed = filters_changed || flag != current.new_only;
+            new_only = Some(flag);
         }
     }
 
@@ -992,7 +1770,18 @@ async fn update_watch(
         .await
         .map_err(internal)?;
     match updated {
-        Some(watch) => Ok(Json(watch.to_dict())),
+        Some(watch) => {
+            if (retargeted || filters_changed) && watch.enabled {
+                let engine = MonitorEngine::new(&state);
+                let initial = watch.clone();
+                tokio::spawn(async move {
+                    if let Err(error) = engine.check_now(initial).await {
+                        tracing::error!("Initial check failed for watch {playlist_id}: {error}");
+                    }
+                });
+            }
+            Ok(Json(watch.to_dict()))
+        }
         None => Err(ApiError::NotFound("Monitored playlist not found".into())),
     }
 }
@@ -1034,8 +1823,7 @@ async fn forget_failures(
 
 /// `PATCH /api/monitor/playlists/{id}/releases` — switch releases of an artist
 /// watch on (`on`), off (`off`) or back to following it (`''`), then answer the
-/// releases as `GET` does. Switching on would start a check; deferred with the
-/// engine.
+/// releases as `GET` does.
 async fn switch_releases(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
@@ -1083,6 +1871,15 @@ async fn switch_releases(
             .forget_skipped(watch.id, &album_ids)
             .await
             .map_err(internal)?;
+        if watch.enabled {
+            let engine = MonitorEngine::new(&state);
+            let initial = watch.clone();
+            tokio::spawn(async move {
+                if let Err(error) = engine.check_now(initial).await {
+                    tracing::error!("Initial check failed for watch {playlist_id}: {error}");
+                }
+            });
+        }
     }
 
     let songs = library_songs(&state).await;
@@ -1093,7 +1890,7 @@ async fn switch_releases(
         &settings_value(&state),
         Some(&songs as &dyn LibrarySongs),
         None,
-        false,
+        check_running(watch.id),
     )
     .await
     .map_err(internal)?;
@@ -1486,6 +2283,14 @@ mod tests {
     }
 
     #[test]
+    fn a_suggestion_limit_defaults_and_clamps() {
+        assert_eq!(suggestion_limit(None), SUGGESTION_LIMIT_DEFAULT);
+        assert_eq!(suggestion_limit(Some(5)), 5);
+        assert_eq!(suggestion_limit(Some(0)), 1);
+        assert_eq!(suggestion_limit(Some(500)), SUGGESTION_LIMIT_MAX);
+    }
+
+    #[test]
     fn a_snapshot_matches_a_track_by_title_and_artist() {
         let snapshot = LibrarySnapshot {
             rows: vec![
@@ -1607,6 +2412,43 @@ mod tests {
             release_types_from(&json!({ "release_types": [] })),
             Err(ApiError::BadRequest(_))
         ));
+    }
+
+    #[test]
+    fn spotify_listener_links_are_not_artist_links() {
+        for url in [
+            "spotify:user:alice",
+            "https://open.spotify.com/user/alice",
+            "https://open.spotify.com/intl-en/user/alice",
+            "https://open.spotify.com/intl-en-us/user/alice",
+        ] {
+            assert!(spotify_user_link(url), "{url}");
+        }
+        for url in [
+            "https://open.spotify.com/artist/123",
+            "https://example.com/user/alice",
+            "spotify:artist:123",
+        ] {
+            assert!(!spotify_user_link(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn public_wanted_jobs_hide_private_fields() {
+        let job = json!({
+            "id": "job",
+            "running": true,
+            "cancel": false,
+            "user_id": 12,
+            "watch_ids": [1, 2],
+        });
+        let public = public_job(&job).unwrap();
+        assert_eq!(public["id"], "job");
+        assert_eq!(public["running"], true);
+        assert!(public.get("cancel").is_none());
+        assert!(public.get("user_id").is_none());
+        assert!(public.get("watch_ids").is_none());
+        assert_eq!(public_job(&Value::Null), None);
     }
 
     /// A signed-in principal for the scope checks.

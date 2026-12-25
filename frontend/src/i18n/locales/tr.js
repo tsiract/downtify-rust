@@ -2962,6 +2962,8 @@ export default {
       connection_http_error: 'Sunucu bir hatayla yanıt verdi ({detail}).',
       auth_bad_key: 'slskd API anahtarını reddetti.',
       auth_bad_credentials: 'Navidrome kullanıcı adını veya parolayı reddetti.',
+      deemix_bad_credentials:
+        'Deemix girişi reddetti. Okuduğu ARL dosyasını kontrol edin.',
       auth_api_error: 'Navidrome şunu yanıtladı: {detail}',
       soulseek_ok: 'slskd Soulseek’e bağlı.',
       soulseek_offline:

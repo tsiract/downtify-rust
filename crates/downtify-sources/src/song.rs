@@ -75,6 +75,21 @@ pub struct Song {
     /// The track's play count, when the provider reports one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub play_count: Option<i64>,
+    /// Set when the track shares its listed video with another and the search
+    /// could not give it one of its own, so the downloader must match it by
+    /// title/artist instead of trusting `song_id` (`_match_by_metadata`,
+    /// issue #662).
+    #[serde(
+        default,
+        rename = "_match_by_metadata",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub match_by_metadata: Option<bool>,
+    /// The client-facing twin of [`Song::match_by_metadata`]: `true` tells the
+    /// download request to resolve the track by its metadata rather than a
+    /// fixed video id (`download_by_metadata`, issue #662).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_by_metadata: Option<bool>,
 }
 
 impl Song {

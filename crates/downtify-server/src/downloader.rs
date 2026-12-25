@@ -36,6 +36,8 @@ use downtify_download::driver::{Acquire, AcquireRequest};
 use downtify_download::progress::{ProgressBus, ProgressEvent, STATUS_DOWNLOADING};
 use downtify_download::queue::{JobFuture, JobOutcome, JobRunner, QueueOptions};
 use downtify_download::{DownloadError, Result};
+use downtify_library::trash::LibraryTrash;
+use downtify_monitor::{Attempt, DownloadPolicy, PolicyError, PolicySong};
 use downtify_sources::http::HttpClient;
 use downtify_sources::song::Song;
 use downtify_sources::soundcloud::soundcloud_track_url;
@@ -53,6 +55,11 @@ const DEFAULT_MAX_TRACK_DURATION_SECONDS: i64 = 600;
 /// The settings value that means "keep the source's own audio" instead of
 /// converting it (the `keep_youtube_original` setting).
 const ORIGINAL_FORMAT: &str = "original";
+
+/// Audio providers a song may be resolved from, in the order the UI offers
+/// them (`AUDIO_PROVIDERS`). `slskd` and `deemix` only count once enabled.
+pub const AUDIO_PROVIDERS: [&str; 5] =
+    ["youtube-music", "youtube", "soundcloud", "slskd", "deemix"];
 
 /// The `artwork_sources`/`cover_largest` preference: ask every remote cover
 /// source and keep the largest image that beats the file's own.
@@ -143,6 +150,11 @@ pub struct DownloadRunner {
     acquire: Arc<dyn Acquire>,
     settings: Arc<Settings>,
     paths: Paths,
+    /// The automatic-download policy (`CAP-11`), when one is attached.
+    policy: Option<DownloadPolicy>,
+    /// The recoverable music trash (`API-21`), when one is configured: a song
+    /// held back there is an exclusion, not a failed attempt.
+    trash: Option<Arc<LibraryTrash>>,
 }
 
 impl DownloadRunner {
@@ -159,10 +171,62 @@ impl DownloadRunner {
             acquire,
             settings,
             paths,
+            policy: None,
+            trash: None,
         }
     }
 
+    /// Attach the recoverable music trash (`API-21`): the runner then refuses a
+    /// song an admin sent there, exactly as Python's `Downloader.trash_store`
+    /// gate sits at the top of `_download_impl`.
+    pub fn with_trash(mut self, trash: Option<Arc<LibraryTrash>>) -> Self {
+        self.trash = trash;
+        self
+    }
+
+    /// Attach the automatic-download policy (`CAP-11`): the runner then honours
+    /// the reversible exclusions and the cumulative attempt-time budget, exactly
+    /// as Python's `Downloader.download_policy` wraps `_download_inner`.
+    pub fn with_policy(mut self, policy: DownloadPolicy) -> Self {
+        self.policy = Some(policy);
+        self
+    }
+
+    /// Begin a policy attempt for *song* (`CAP-11`), or `None` when there is no
+    /// policy attached or the song cannot be identified at all (Python falls
+    /// through to a plain download on `identity_uncertain`).
+    async fn begin_attempt(
+        &self,
+        song: &PolicySong,
+    ) -> std::result::Result<Option<Attempt>, String> {
+        let Some(policy) = self.policy.as_ref() else {
+            return Ok(None);
+        };
+        match policy.begin(song, self.retry_budget_seconds()).await {
+            Ok(attempt) => Ok(Some(attempt)),
+            Err(PolicyError::IdentityUncertain) => Ok(None),
+            Err(error) => Err(policy_message(&error)),
+        }
+    }
+
+    /// The cumulative attempt budget, in seconds: the
+    /// `download_retry_budget_minutes` setting clamped to `0..=1440` minutes
+    /// (`0` = no budget), exactly as Python's `download_policy_limit` clamps.
+    fn retry_budget_seconds(&self) -> i64 {
+        int(self.settings.get("download_retry_budget_minutes").as_ref())
+            .unwrap_or(0)
+            .clamp(0, 1440)
+            * 60
+    }
+
     /// The pipeline body, shared by the trait's boxed future.
+    ///
+    /// Wraps [`DownloadRunner::body`] in the automatic-download policy
+    /// (`CAP-11`), mirroring Python's `Downloader.download` around
+    /// `_download_inner`: `begin` refuses a song that is excluded (and a second
+    /// run of one already going), `check` runs before the fetch, `body` checks
+    /// again before it may publish, and `finish` records the outcome however
+    /// the job ended.
     async fn run_job(
         &self,
         job: &DownloadJob,
@@ -174,14 +238,70 @@ impl DownloadRunner {
             .map_err(|error| DownloadError::Message(format!("unreadable song payload: {error}")))?;
         let config = JobConfig::from_settings(&self.settings, &self.paths, &job.options);
 
+        let mut attempt = match self.begin_attempt(&policy_song(&song)).await {
+            Ok(attempt) => attempt,
+            Err(message) => return Ok(JobOutcome::Failed { message }),
+        };
+        // A pending exclusion stops the job before it fetches anything. Python
+        // keeps this inside the `try`, so the `finally` still ends the attempt.
+        let precheck = match attempt.as_mut() {
+            Some(attempt) => attempt.check(true).await,
+            None => Ok(()),
+        };
+        let result = match precheck {
+            Ok(()) => {
+                self.body(&value, &song, &config, job, options, progress, &mut attempt)
+                    .await
+            }
+            Err(error) => Ok(JobOutcome::Failed {
+                message: policy_message(&error),
+            }),
+        };
+
+        // Like Python's `finally`, the attempt always ends. A skip or a
+        // completed download is a truthy result there, so both clear the
+        // budget; a monitor-driven release never counts, so its budget keeps
+        // accumulating (`_monitor_release`).
+        if let Some(attempt) = attempt.as_ref() {
+            let successful = matches!(
+                &result,
+                Ok(JobOutcome::Completed { .. }) | Ok(JobOutcome::Skipped { .. })
+            ) && value.get("_monitor_release").is_none();
+            if let Err(error) = attempt.finish(successful).await {
+                tracing::warn!(%error, "could not record the download policy outcome");
+            }
+        }
+        result
+    }
+
+    /// One job's whole work, from the on-disk skip to delivery. `attempt` is
+    /// the policy attempt the caller began; it is checked again here right
+    /// before the download may publish.
+    #[allow(clippy::too_many_arguments)]
+    async fn body(
+        &self,
+        value: &Value,
+        song: &Song,
+        config: &JobConfig,
+        job: &DownloadJob,
+        options: &QueueOptions,
+        progress: &ProgressBus,
+        attempt: &mut Option<Attempt>,
+    ) -> Result<JobOutcome> {
+        // 0. A song sent to the music trash stays out until an admin restores
+        //    it or allows it again — an exclusion, not a failed attempt.
+        if let Some(trash) = self.trash.as_ref()
+            && trash.blocked(value).await.unwrap_or(false)
+        {
+            return Ok(JobOutcome::Failed {
+                message: "library_trash_excluded".to_string(),
+            });
+        }
+
         // 1. Already in the library and overwriting is off: skip (RULE-14).
         if !config.overwrite_existing_files
-            && let Some(filename) = naming::existing_filename_for(
-                &song,
-                &config.placement,
-                config.subdir.as_deref(),
-                "",
-            )
+            && let Some(filename) =
+                naming::existing_filename_for(song, &config.placement, config.subdir.as_deref(), "")
         {
             return Ok(JobOutcome::Skipped {
                 bytes: file_bytes(&config.placement.download_dir.join(&filename)),
@@ -191,12 +311,12 @@ impl DownloadRunner {
         }
 
         // 2. The duration cap.
-        if let Some(message) = over_duration(&song, config.max_track_duration_seconds) {
+        if let Some(message) = over_duration(song, config.max_track_duration_seconds) {
             return Ok(JobOutcome::Failed { message });
         }
 
         // 3. Resolve the song to something yt-dlp can fetch.
-        let (video_id, provider) = match self.resolve(&value, &song).await {
+        let (video_id, provider) = match self.resolve(value, song).await {
             Some(resolved) => resolved,
             None => {
                 return Ok(JobOutcome::Failed {
@@ -210,8 +330,8 @@ impl DownloadRunner {
             DownloadError::Message(format!("could not start a staging folder: {error}"))
         })?;
         let (target_dir, prefix, basename) =
-            naming::expected_location(&song, &config.placement, config.subdir.as_deref(), "");
-        let request = acquire_request(&config, &video_id, folder.path(), basename);
+            naming::expected_location(song, &config.placement, config.subdir.as_deref(), "");
+        let request = acquire_request(config, &video_id, folder.path(), basename);
         let report = |percent: f64, message: &str| {
             progress.publish(
                 ProgressEvent::new(job.song_id.clone(), job.song.clone(), STATUS_DOWNLOADING)
@@ -233,22 +353,32 @@ impl DownloadRunner {
             });
         };
         let dest = target_dir.join(&final_name);
-        let cover = self.cover_for(&song, &acquired.path, &config).await;
-        let fields = tag_fields(&song, cover);
+        let cover = self.cover_for(song, &acquired.path, config).await;
+        let fields = tag_fields(song, cover);
         tags::embed_metadata(&acquired.path, &fields).map_err(|error| {
             DownloadError::Message(format!("could not tag the download: {error}"))
         })?;
-        if let Some(album_artist) = naming::album_artist_for_tags(&song).as_deref() {
+        if let Some(album_artist) = naming::album_artist_for_tags(song).as_deref() {
             let _ = tags::write_album_artist_tags(
                 &acquired.path,
                 album_artist,
                 song.compilation.unwrap_or(false),
             );
         }
-        self.embed_lyrics(&song, &acquired.path, &dest, &config)
-            .await;
+        self.embed_lyrics(song, &acquired.path, &dest, config).await;
 
-        // 6. Deliver the finished file into the library.
+        // 6. The policy is checked once more before the file may publish, so an
+        //    exclusion added while the download ran still stops it short of the
+        //    library (Python's `cancel_check` on the progress tick).
+        if let Some(attempt) = attempt.as_mut()
+            && let Err(error) = attempt.check(false).await
+        {
+            return Ok(JobOutcome::Failed {
+                message: policy_message(&error),
+            });
+        }
+
+        // 7. Deliver the finished file into the library.
         options
             .staging
             .deliver(&acquired.path, &dest, options.library_root.as_deref())
@@ -392,7 +522,19 @@ fn tag_fields(song: &Song, cover: Option<Vec<u8>>) -> tags::TagFields {
 
 /// The video id the song already carries: an explicit `youtube_id`, or, for a
 /// row resolved from a YouTube link, its `song_id`.
+///
+/// A track marked `_match_by_metadata` never trusts a carried id: it got one
+/// only because an album listed the same video for several tracks and the
+/// search could not give it a recording of its own (issue #662), so it must be
+/// matched by name/artist like Python's `_resolve_source` does.
 fn known_video_id(song: &Value) -> Option<String> {
+    if song
+        .get("_match_by_metadata")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return None;
+    }
     if let Some(video_id) = text(song.get("youtube_id")) {
         return Some(video_id);
     }
@@ -467,9 +609,34 @@ fn file_bytes(path: &Path) -> i64 {
         .unwrap_or(0)
 }
 
+/// The policy's view of a song: the fields Python reads off its `song` dict
+/// (`song_id`, `name`, `artists`/`artist`, `album_name`, `duration`).
+fn policy_song(song: &Song) -> PolicySong {
+    PolicySong {
+        song_id: Some(song.song_id.clone()),
+        name: Some(song.name.clone()),
+        artist: Some(song.artist.clone()),
+        artists: song.artists.clone(),
+        album_name: Some(song.album_name.clone()),
+        duration: Some(song.duration as f64),
+        ..PolicySong::default()
+    }
+}
+
+/// The message a policy refusal carries (Python's exception `str`), which the
+/// monitor broadcasts as the failed job's reason.
+fn policy_message(error: &PolicyError) -> String {
+    error.to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
+
+    use downtify_library::trash::{TrashRoot, TrashSelection, WorkerMode};
+
+    use downtify_db::{DatabaseSettings, Db};
     use downtify_download::driver::{AcquireFuture, Acquired, Report};
     use serde_json::json;
 
@@ -544,6 +711,25 @@ mod tests {
         assert_eq!(known_video_id(&explicit).as_deref(), Some("zzzzzzzzzzz"));
         assert!(!is_youtube_source(&explicit));
         assert_eq!(known_video_id(&json!({"source": "spotify"})), None);
+    }
+
+    #[test]
+    fn a_match_by_metadata_song_never_trusts_a_carried_video_id() {
+        // Issue #662: an album listed one video for several tracks; the extras
+        // are stamped `_match_by_metadata` and must be searched by name, never
+        // downloaded from the carried id.
+        let youtube = json!({
+            "source": "youtube",
+            "song_id": "sharedvid11",
+            "_match_by_metadata": true,
+        });
+        assert_eq!(known_video_id(&youtube), None);
+        let explicit = json!({
+            "source": "spotify",
+            "youtube_id": "sharedvid11",
+            "_match_by_metadata": true,
+        });
+        assert_eq!(known_video_id(&explicit), None);
     }
 
     #[tokio::test]
@@ -623,6 +809,152 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn an_excluded_song_is_refused_before_the_transport() {
+        // Mirror of `test_download_policy_integration_unittest.py::
+        // test_manual_block_prevents_source_fetch_and_is_reversible`: a manual
+        // exclusion stops the job before it touches the source, and turning it
+        // back on lets the wrapper begin an attempt again.
+        let dir = temp("policy-blocked");
+        let paths = paths_under(&dir);
+        let settings = Arc::new(Settings::load(&dir));
+        let policy = policy_under(&dir).await;
+        let song = policy_track();
+        let summary = policy.suppress(&policy_song(&song), 1).await.unwrap();
+
+        let acquire = Arc::new(CountingAcquire::default());
+        let runner = DownloadRunner::new(
+            Arc::new(HttpClient::new()),
+            acquire.clone(),
+            settings,
+            paths.clone(),
+        )
+        .with_policy(policy.clone());
+
+        let job = DownloadJob::new("song", serde_json::to_value(&song).unwrap());
+        let outcome = runner
+            .run_job(&job, &queue_options(&paths), &ProgressBus::new())
+            .await
+            .unwrap();
+        match outcome {
+            JobOutcome::Failed { message } => assert_eq!(message, "download_excluded"),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        assert_eq!(
+            acquire.calls.load(Ordering::Relaxed),
+            0,
+            "the transport was never reached"
+        );
+
+        // Reversible: resuming lets an attempt begin for the same song again.
+        policy.resume(&summary.id).await.unwrap();
+        let attempt = runner
+            .begin_attempt(&policy_song(&song))
+            .await
+            .unwrap()
+            .expect("an attempt after the exclusion was lifted");
+        attempt.finish(false).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_trashed_song_is_an_exclusion_not_a_failed_attempt() {
+        // Mirror of `test_trash_embedded.py::
+        // test_trashed_song_is_an_exclusion_not_a_failed_attempt`: a song sent
+        // to the music trash is refused as an exclusion (`library_trash_excluded`)
+        // before the transport is reached, and allowing it again lifts the gate.
+        let dir = temp("trash-gate");
+        let paths = paths_under(&dir);
+        let settings = Arc::new(Settings::load(&dir));
+        // The trash resolves its root, so mirror that (`/var` -> `/private/var`).
+        std::fs::create_dir_all(&paths.download_dir).unwrap();
+        let root = std::fs::canonicalize(&paths.download_dir).unwrap();
+        std::fs::write(root.join("track.flac"), b"original audio").unwrap();
+        let trash = trash_under(&dir, &root).await;
+
+        let song = policy_track();
+        let value = serde_json::to_value(&song).unwrap();
+        let preview = trash
+            .preview(1, &[trash_selection("track.flac", &value)])
+            .await
+            .unwrap();
+        let ids = trash.confirm(1, &preview.confirmation).await.unwrap();
+        assert!(trash.blocked(&value).await.unwrap());
+
+        let acquire = Arc::new(CountingAcquire::default());
+        let runner = DownloadRunner::new(
+            Arc::new(HttpClient::new()),
+            acquire.clone(),
+            settings,
+            paths.clone(),
+        )
+        .with_trash(Some(Arc::new(trash.clone())));
+
+        let job = DownloadJob::new("song", value.clone());
+        let outcome = runner
+            .run_job(&job, &queue_options(&paths), &ProgressBus::new())
+            .await
+            .unwrap();
+        match outcome {
+            JobOutcome::Failed { message } => assert_eq!(message, "library_trash_excluded"),
+            other => panic!("expected an exclusion, got {other:?}"),
+        }
+        assert_eq!(
+            acquire.calls.load(Ordering::Relaxed),
+            0,
+            "the transport was never reached"
+        );
+
+        // Run the worker once so the file actually moves (`trashed`), then allow
+        // it again: the exclusion lifts.
+        let done = trash.process(10, &|_| true, &HashSet::new()).await.unwrap();
+        assert!(done[0].ok);
+        trash.allow_download(&ids).await.unwrap();
+        assert!(!trash.blocked(&value).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn an_unnamable_song_falls_through_the_policy() {
+        // Python's `begin` raises `identity_uncertain`, and `download` falls
+        // through to a plain download. The runner must do the same rather than
+        // refuse a song it simply cannot name.
+        let dir = temp("policy-uncertain");
+        let paths = paths_under(&dir);
+        let settings = Arc::new(Settings::load(&dir));
+        let policy = policy_under(&dir).await;
+        let runner = DownloadRunner::new(
+            Arc::new(HttpClient::new()),
+            Arc::new(UnusedAcquire),
+            settings,
+            paths,
+        )
+        .with_policy(policy);
+        let begun = runner.begin_attempt(&PolicySong::default()).await.unwrap();
+        assert!(begun.is_none(), "an unnamed song downloads unrestricted");
+    }
+
+    #[test]
+    fn the_retry_budget_is_the_clamped_setting_in_seconds() {
+        // Python's `download_policy_limit` reads
+        // `download_retry_budget_minutes`, clamps it to `0..=1440` and the
+        // runner multiplies by 60.
+        let dir = temp("policy-budget");
+        let paths = paths_under(&dir);
+        let settings = Arc::new(Settings::load(&dir));
+        settings.set("download_retry_budget_minutes", Value::from(60));
+        let runner = DownloadRunner::new(
+            Arc::new(HttpClient::new()),
+            Arc::new(UnusedAcquire),
+            settings.clone(),
+            paths,
+        );
+        assert_eq!(runner.retry_budget_seconds(), 3600, "60 minutes");
+        // A negative value clamps to no budget; an oversized one to a day.
+        settings.set("download_retry_budget_minutes", Value::from(-5));
+        assert_eq!(runner.retry_budget_seconds(), 0);
+        settings.set("download_retry_budget_minutes", Value::from(5000));
+        assert_eq!(runner.retry_budget_seconds(), 1440 * 60);
+    }
+
     /// A partial `Path` tree pointing every volume at `dir`.
     fn paths_under(dir: &Path) -> Paths {
         Paths {
@@ -630,6 +962,79 @@ mod tests {
             database_dir: dir.join("data"),
             ytdlp_dir: dir.join("data").join("ytdlp"),
             web_gui_location: dir.join("web"),
+        }
+    }
+
+    /// The queue options the runner is driven with in these tests.
+    fn queue_options(paths: &Paths) -> QueueOptions {
+        QueueOptions {
+            library_root: Some(paths.download_dir.clone()),
+            staging: downtify_download::staging::Staging::new(paths.ytdlp_dir.clone()),
+            after_resume: 0.0,
+        }
+    }
+
+    /// A policy over its own scratch monitor database.
+    async fn policy_under(dir: &Path) -> DownloadPolicy {
+        let db = Db::new(DatabaseSettings::resolve(dir.join("monitor"), |_| None).unwrap());
+        let policy = DownloadPolicy::new(db);
+        policy.ensure_schema().await.unwrap();
+        policy
+    }
+
+    /// The song the Python integration test starts from, field for field.
+    fn policy_track() -> Song {
+        Song {
+            song_id: "track-123".to_string(),
+            name: "Song".to_string(),
+            artist: "Artist".to_string(),
+            artists: vec!["Artist".to_string()],
+            album_name: "Album".to_string(),
+            duration: 120,
+            ..Song::default()
+        }
+    }
+
+    /// A trash store over *root*, with its journal in its own scratch database.
+    async fn trash_under(dir: &Path, root: &Path) -> LibraryTrash {
+        let db = Db::new(DatabaseSettings::resolve(dir.join("trash"), |_| None).unwrap());
+        let mut roots = std::collections::HashMap::new();
+        roots.insert("music".to_string(), TrashRoot::new(root));
+        let store = LibraryTrash::new(db, roots, WorkerMode::Embedded);
+        store.ensure_schema().await.unwrap();
+        store
+    }
+
+    /// A trash selection whose metadata is the song being trashed.
+    fn trash_selection(stored: &str, metadata: &Value) -> TrashSelection {
+        TrashSelection {
+            stored: stored.to_string(),
+            root_key: "music".to_string(),
+            relative: stored.to_string(),
+            track_id: String::new(),
+            metadata: metadata.clone(),
+            extra_sidecars: Vec::new(),
+        }
+    }
+
+    /// An acquisition transport that counts its calls and produces nothing.
+    #[derive(Default)]
+    struct CountingAcquire {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Acquire for CountingAcquire {
+        fn acquire<'a>(
+            &'a self,
+            _request: &'a AcquireRequest,
+            _report: Option<Report<'a>>,
+        ) -> AcquireFuture<'a> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async {
+                Ok(Acquired {
+                    path: PathBuf::new(),
+                })
+            })
         }
     }
 

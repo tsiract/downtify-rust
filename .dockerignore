@@ -1,0 +1,29 @@
+# Docker build context hygiene — none of this is needed to build the image.
+
+# VCS + local agent/context state
+.git
+.github
+.githooks
+.ai-context
+.trae
+
+# Rust build output (rebuilt inside the image)
+target
+**/*.rs.bk
+
+# Frontend installs / build output (reinstalled + rebuilt inside the image)
+frontend/node_modules
+frontend/dist
+dev-dist
+.vite
+coverage
+
+# Local data volumes
+docker/data
+docker/downloads
+
+# Docs, editor + local-only files
+**/*.md
+.DS_Store
+commit-message.md
+.checkpoint.md

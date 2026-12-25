@@ -2994,6 +2994,8 @@ export default {
       connection_http_error: 'O servidor respondeu com um erro ({detail}).',
       auth_bad_key: 'O slskd recusou a chave de API.',
       auth_bad_credentials: 'O Navidrome recusou o usuário ou a senha.',
+      deemix_bad_credentials:
+        'O Deemix recusou o login. Verifique o arquivo ARL que ele lê.',
       auth_api_error: 'O Navidrome respondeu: {detail}',
       soulseek_ok: 'O slskd está conectado ao Soulseek.',
       soulseek_offline:

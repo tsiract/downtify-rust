@@ -14,23 +14,53 @@
 //! words swapped; **if nothing qualifies, fail the track — never download the
 //! wrong song.**
 
-use std::collections::HashSet;
-use std::sync::LazyLock;
+use std::collections::{HashMap, HashSet};
+use std::sync::{LazyLock, Mutex};
 
 use regex::Regex;
 use serde_json::{Value, json};
 
 use crate::error::Result;
 use crate::matching::{
-    STRONG_MATCH_MAX_DURATION_DIFF, artists_overlap, duration_diff, pick_best, text_or_empty,
-    titles_match,
+    STRONG_MATCH_MAX_DURATION_DIFF, artists_overlap, candidate_duration, duration_diff,
+    norm_compact_title, pick_best, text_or_empty, titles_match,
 };
+use crate::providers::extract_title_featuring_artist;
 use crate::song::Song;
 
 /// A standard-YouTube match is capped at this many seconds off the source.
 const YOUTUBE_MAX_DURATION_DIFF: i64 = 30;
 /// How many `ytsearch` results the YouTube fallback inspects.
 const YOUTUBE_SEARCH_LIMIT: usize = 10;
+
+/// YouTube Music's own classification of a track's upload (`videoType`): a
+/// studio recording uploaded with static artwork — the actual album/single
+/// release (`_MUSIC_VIDEO_TYPE_OFFICIAL_AUDIO`).
+const MUSIC_VIDEO_TYPE_OFFICIAL_AUDIO: &str = "MUSIC_VIDEO_TYPE_ATV";
+/// A genuine music video, which often uses a different edit of the song than
+/// the album version (`_MUSIC_VIDEO_TYPE_MUSIC_VIDEO`).
+const MUSIC_VIDEO_TYPE_MUSIC_VIDEO: &str = "MUSIC_VIDEO_TYPE_OMV";
+
+/// A cache key: an original video id and the normalised title of the track
+/// that asked about it, so an album listing that gives several tracks the same
+/// video still answers each title on its own (issue #662).
+type VideoTitleKey = (String, String);
+/// A resolved recording: its video id and length in seconds.
+type VideoChoice = (String, i64);
+
+/// Official-audio (ATV) preference per original (OMV) video id *and* title: an
+/// album listing can give several tracks the same music video, and each title
+/// has its own official audio, so the title is part of the key (issue #662).
+/// Bounded so a long-lived process cannot grow it without limit.
+static OMV_PREFERENCE_CACHE: LazyLock<Mutex<HashMap<VideoTitleKey, VideoChoice>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// The recording each shared video id *and* title resolves to: an album
+/// listing can point several tracks at one music video, and each is searched
+/// for on its own. `None` is a remembered "the search found none".
+static SHARED_VIDEO_CACHE: LazyLock<Mutex<HashMap<VideoTitleKey, Option<VideoChoice>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Both caches are cleared once they hold more than this many answers.
+const VIDEO_CACHE_MAX: usize = 5000;
 
 /// Which YouTube Music shelf a search targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -425,6 +455,10 @@ where
 /// / hidden-song handling) stay empty until a browse that returns the album
 /// header is ported. A row without a video id — an album header, an artist
 /// entry — is skipped, like the Python `_row_video_id` guard.
+///
+/// Each track is then given a recording of its own ([`split_shared_videos`],
+/// issue #662): YouTube Music sometimes lists one music video for several
+/// tracks, and downloading that would save one recording under all of them.
 pub async fn album_tracks_from_browse_id<S>(ytm: &S, browse_id: &str) -> Vec<Song>
 where
     S: YtMusicSearch + Sync,
@@ -436,14 +470,24 @@ where
         let Some(video_id) = row_video_id(track) else {
             continue;
         };
-        songs.push(album_track_song(track, &video_id, index as i64 + 1, total));
+        songs.push(album_track_song(ytm, track, &video_id, index as i64 + 1, total).await);
     }
-    songs
+    split_shared_videos(ytm, songs).await
 }
 
 /// One album-track browse row as a [`Song`] (`_album_track_song`), given its
-/// video id and 1-based place in the album.
-fn album_track_song(track: &Value, video_id: &str, position: i64, total: i64) -> Song {
+/// video id and 1-based place in the album. An official video is swapped for
+/// its official-audio (ATV) counterpart first, when one can be found.
+async fn album_track_song<S>(
+    ytm: &S,
+    track: &Value,
+    video_id: &str,
+    position: i64,
+    total: i64,
+) -> Song
+where
+    S: YtMusicSearch + Sync,
+{
     let artists: Vec<String> = track
         .get("artists")
         .and_then(Value::as_array)
@@ -463,20 +507,283 @@ fn album_track_song(track: &Value, video_id: &str, position: i64, total: i64) ->
         .and_then(|album| album.get("name"))
         .map(|name| text_or_empty(Some(name)))
         .unwrap_or_default();
+    let title = text_or_empty(track.get("title"));
+    // YouTube Music sometimes credits only the lead artist and names the guest
+    // in the title ("… (feat. X)"); add them (`_extract_title_featuring_artist`).
+    let artists = extract_title_featuring_artist(&title, &artists);
+    let duration = candidate_duration(track);
+    let video_type = track.get("videoType").and_then(Value::as_str).unwrap_or("");
+    let (video_id, duration) =
+        prefer_official_audio_track(ytm, video_id, duration, &title, &artists, video_type).await;
     Song {
-        song_id: video_id.to_string(),
-        name: text_or_empty(track.get("title")),
+        song_id: video_id.clone(),
+        name: title,
         artist: artists.join(", "),
         artists,
         album_name,
         cover_url: text_or_empty(track.get("cover_url")),
-        duration: int_field(track.get("duration_seconds")),
+        duration,
         url: format!("https://music.youtube.com/watch?v={video_id}"),
         source: "youtube".to_string(),
         track_number: Some(position),
         album_track_total: Some(total),
         ..Song::default()
     }
+}
+
+/// Give every track of a release a recording of its own
+/// (`_split_shared_videos`, issue #662).
+///
+/// YouTube Music's album listing sometimes points several tracks at one music
+/// video — three songs of a record all at one upload, or a song and its
+/// "(No Choir)" version at the same one — and downloading that would save one
+/// recording under every one of those titles.
+///
+/// Each such track is searched for by its own title and artists. A track the
+/// search finds a different song for gets it; one the search confirms the
+/// shared video for keeps it. The rest keep it only for the first of them: the
+/// others are downloaded by matching their name instead (marked
+/// `_match_by_metadata` / `download_by_metadata`), with no length, since the
+/// one listed was the shared video's. Tracks with the same title share a video
+/// legitimately, so titles are compared exactly.
+async fn split_shared_videos<S>(ytm: &S, songs: Vec<Song>) -> Vec<Song>
+where
+    S: YtMusicSearch + Sync,
+{
+    // Group by `song_id`, keeping first-appearance order (like the Python dict).
+    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+    let mut slot_of: HashMap<String, usize> = HashMap::new();
+    for (index, song) in songs.iter().enumerate() {
+        match slot_of.get(&song.song_id) {
+            Some(&slot) => groups[slot].1.push(index),
+            None => {
+                slot_of.insert(song.song_id.clone(), groups.len());
+                groups.push((song.song_id.clone(), vec![index]));
+            }
+        }
+    }
+
+    let mut out = songs;
+    for (shared_id, members) in groups {
+        if shared_id.is_empty() || members.len() < 2 {
+            continue;
+        }
+        let titles: HashSet<String> = members
+            .iter()
+            .map(|&index| norm_compact_title(Some(&json!(out[index].name))))
+            .collect();
+        if titles.len() < 2 {
+            continue;
+        }
+        let mut owner: Option<usize> = None;
+        let mut unresolved: Vec<usize> = Vec::new();
+        for &index in &members {
+            let found = {
+                let song = &out[index];
+                own_track_video(ytm, &shared_id, &song.name, &song.artists).await
+            };
+            match found {
+                Some((video_id, duration)) if video_id != shared_id => {
+                    out[index] = with_video(&out[index], &video_id, duration);
+                }
+                Some(_) if owner.is_none() => owner = Some(index),
+                _ => unresolved.push(index),
+            }
+        }
+        if owner.is_none() && !unresolved.is_empty() {
+            owner = Some(unresolved.remove(0));
+        }
+        let matched_by_name = unresolved.len();
+        for index in unresolved {
+            let song = &mut out[index];
+            song.match_by_metadata = Some(true);
+            song.download_by_metadata = Some(true);
+            song.duration = 0;
+        }
+        tracing::info!(
+            shared_id = %shared_id,
+            tracks = members.len(),
+            album = %out[members[0]].album_name,
+            owner = owner.map(|index| out[index].name.as_str()).unwrap_or(""),
+            found_own = members.len() - matched_by_name - usize::from(owner.is_some()),
+            matched_by_name,
+            "YouTube Music lists one video for several tracks of an album"
+        );
+    }
+    out
+}
+
+/// Swap a music-video (OMV) track for its official-audio (ATV) counterpart
+/// when one can be found (`_prefer_official_audio_track`), since the video
+/// edit sometimes differs from the album recording. Returns the original
+/// `(video_id, duration)` when the track isn't an OMV, or no matching ATV
+/// alternative turns up.
+async fn prefer_official_audio_track<S>(
+    ytm: &S,
+    video_id: &str,
+    duration: i64,
+    title: &str,
+    artists: &[String],
+    video_type: &str,
+) -> (String, i64)
+where
+    S: YtMusicSearch + Sync,
+{
+    if video_type != MUSIC_VIDEO_TYPE_MUSIC_VIDEO {
+        return (video_id.to_string(), duration);
+    }
+    let key = (
+        video_id.to_string(),
+        norm_compact_title(Some(&json!(title))),
+    );
+    if let Some(cached) = OMV_PREFERENCE_CACHE.lock().unwrap().get(&key).cloned() {
+        return cached;
+    }
+    let query = format!("{} {}", artists.join(" "), title)
+        .trim()
+        .to_string();
+    if query.is_empty() {
+        return (video_id.to_string(), duration);
+    }
+    let results = match ytm.search(&query, Some(SearchFilter::Songs), 10).await {
+        Ok(results) => results,
+        Err(error) => {
+            tracing::debug!(%error, title, "official-audio preference search failed");
+            return (video_id.to_string(), duration);
+        }
+    };
+    for result in &results {
+        if result.get("videoType").and_then(Value::as_str) != Some(MUSIC_VIDEO_TYPE_OFFICIAL_AUDIO)
+        {
+            continue;
+        }
+        if !titles_match(Some(&json!(title)), result.get("title")) {
+            continue;
+        }
+        if !artists_overlap(Some(artists), result) {
+            continue;
+        }
+        let Some(candidate) = result
+            .get("videoId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        let candidate_duration = candidate_duration(result);
+        let chosen = (
+            candidate.to_string(),
+            if candidate_duration != 0 {
+                candidate_duration
+            } else {
+                duration
+            },
+        );
+        tracing::info!(
+            candidate = %chosen.0,
+            video_id,
+            title,
+            "preferring the official-audio recording over the music video"
+        );
+        remember(&OMV_PREFERENCE_CACHE, key, chosen.clone());
+        return chosen;
+    }
+    remember(&OMV_PREFERENCE_CACHE, key, (video_id.to_string(), duration));
+    (video_id.to_string(), duration)
+}
+
+/// `(video_id, duration)` of the YouTube Music song that is *title* by
+/// *artists*, preferring an official-audio upload (`_own_track_video`); `None`
+/// when the search finds none (or fails, which isn't remembered).
+///
+/// *shared_id* is the video the release listed for this track and others: only
+/// a key for the cache, since the answer may well be it.
+async fn own_track_video<S>(
+    ytm: &S,
+    shared_id: &str,
+    title: &str,
+    artists: &[String],
+) -> Option<(String, i64)>
+where
+    S: YtMusicSearch + Sync,
+{
+    let key = (
+        shared_id.to_string(),
+        norm_compact_title(Some(&json!(title))),
+    );
+    if let Some(cached) = SHARED_VIDEO_CACHE.lock().unwrap().get(&key).cloned() {
+        return cached;
+    }
+    let query = format!("{} {}", artists.join(" "), title)
+        .trim()
+        .to_string();
+    if query.is_empty() {
+        return None;
+    }
+    let results = match ytm.search(&query, Some(SearchFilter::Songs), 10).await {
+        Ok(results) => results,
+        Err(error) => {
+            tracing::debug!(%error, title, "own-recording search failed");
+            return None;
+        }
+    };
+    let wanted = norm_compact_title(Some(&json!(title)));
+    // The exact title first, then official audio; YouTube Music's own order
+    // otherwise (the sort is stable).
+    let mut hits: Vec<&Value> = results.iter().filter(|result| result.is_object()).collect();
+    hits.sort_by_key(|result| {
+        (
+            norm_compact_title(result.get("title")) != wanted,
+            result.get("videoType").and_then(Value::as_str)
+                != Some(MUSIC_VIDEO_TYPE_OFFICIAL_AUDIO),
+        )
+    });
+    let mut found: Option<(String, i64)> = None;
+    for result in hits {
+        let Some(candidate) = result.get("videoId").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        if candidate.is_empty() {
+            continue;
+        }
+        if !titles_match(Some(&json!(title)), result.get("title")) {
+            continue;
+        }
+        if !artists_overlap(Some(artists), result) {
+            continue;
+        }
+        found = Some((candidate.to_string(), candidate_duration(result)));
+        break;
+    }
+    remember(&SHARED_VIDEO_CACHE, key, found.clone());
+    found
+}
+
+/// The song with *video_id* swapped in as its recording (`_with_video`).
+fn with_video(song: &Song, video_id: &str, duration: i64) -> Song {
+    let mut updated = song.clone();
+    updated.song_id = video_id.to_string();
+    updated.url = format!("https://music.youtube.com/watch?v={video_id}");
+    updated.duration = if duration != 0 {
+        duration
+    } else {
+        song.duration
+    };
+    updated
+}
+
+/// Insert an answer into one of the bounded lookup caches, clearing it first
+/// once it is full.
+fn remember<K, V>(cache: &LazyLock<Mutex<HashMap<K, V>>>, key: K, value: V)
+where
+    K: Eq + std::hash::Hash,
+{
+    let mut map = cache.lock().unwrap();
+    if map.len() >= VIDEO_CACHE_MAX {
+        map.clear();
+    }
+    map.insert(key, value);
 }
 
 fn row_artist_names(row: &Value) -> Vec<String> {
@@ -676,6 +983,8 @@ mod tests {
         videos: Mutex<Vec<(String, Vec<Value>)>>,
         albums: Mutex<Vec<(String, Vec<Value>)>>,
         album_rows: Mutex<Vec<(String, Vec<Value>)>>,
+        /// How many `search` calls it has served, for the caching tests.
+        searches: Mutex<usize>,
     }
 
     impl YtMusicSearch for FakeYtm {
@@ -685,6 +994,7 @@ mod tests {
             filter: Option<SearchFilter>,
             _limit: usize,
         ) -> Result<Vec<Value>> {
+            *self.searches.lock().unwrap() += 1;
             let table = match filter {
                 None => &self.top,
                 Some(SearchFilter::Songs) => &self.songs,
@@ -746,6 +1056,44 @@ mod tests {
         })
     }
 
+    /// A `songs` search hit with YouTube Music's own `videoType`
+    /// (`_search_hit`).
+    fn search_hit(
+        video_id: &str,
+        title: &str,
+        artist: &str,
+        video_type: &str,
+        seconds: i64,
+    ) -> Value {
+        json!({
+            "videoId": video_id,
+            "title": title,
+            "artists": [{"name": artist}],
+            "videoType": video_type,
+            "duration_seconds": seconds,
+        })
+    }
+
+    /// One album-listing row (`_album_track_row`), carrying its place and album.
+    fn album_track_row(
+        video_id: &str,
+        title: &str,
+        track_number: i64,
+        artist: &str,
+        album: &str,
+    ) -> Value {
+        json!({
+            "videoId": video_id,
+            "title": title,
+            "artists": [{"name": artist}],
+            "trackNumber": track_number,
+            "duration_seconds": 200,
+            "isExplicit": false,
+            "album": {"name": album},
+            "cover_url": "https://cover/x.jpg",
+        })
+    }
+
     #[tokio::test]
     async fn album_rows_become_numbered_songs() {
         let ytm = FakeYtm::default();
@@ -793,6 +1141,525 @@ mod tests {
             album_tracks_from_browse_id(&ytm, "MPREb_none")
                 .await
                 .is_empty()
+        );
+    }
+
+    // ── issue #662: one recording per album track ──────────────────────────
+
+    /// A [`YtMusicSearch`] whose `search` always fails, for the "a search
+    /// error is not fatal" paths.
+    struct FailingYtm;
+
+    impl YtMusicSearch for FailingYtm {
+        async fn search(
+            &self,
+            _query: &str,
+            _filter: Option<SearchFilter>,
+            _limit: usize,
+        ) -> Result<Vec<Value>> {
+            Err(crate::error::SourceError::Message("network blew up".into()))
+        }
+
+        async fn album_tracks(&self, _browse_id: &str) -> Result<Vec<Value>> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn prefer_official_audio_track_swaps_omv_for_atv() {
+        // A music-video (OMV) upload sometimes uses a different edit than the
+        // album recording — prefer the official-audio (ATV) upload when one
+        // exists.
+        let ytm = FakeYtm::default();
+        ytm.songs.lock().unwrap().push((
+            "Artist Song".into(),
+            vec![
+                search_hit(
+                    "omv-id",
+                    "Song",
+                    "Artist",
+                    MUSIC_VIDEO_TYPE_MUSIC_VIDEO,
+                    240,
+                ),
+                search_hit(
+                    "atv-id",
+                    "Song",
+                    "Artist",
+                    MUSIC_VIDEO_TYPE_OFFICIAL_AUDIO,
+                    200,
+                ),
+            ],
+        ));
+        let (video_id, duration) = prefer_official_audio_track(
+            &ytm,
+            "omv-swap",
+            240,
+            "Song",
+            &["Artist".to_string()],
+            MUSIC_VIDEO_TYPE_MUSIC_VIDEO,
+        )
+        .await;
+        assert_eq!(video_id, "atv-id");
+        assert_eq!(duration, 200);
+    }
+
+    #[tokio::test]
+    async fn prefer_official_audio_track_leaves_non_omv_untouched() {
+        let ytm = FakeYtm::default();
+        let (video_id, duration) = prefer_official_audio_track(
+            &ytm,
+            "atv-swap",
+            200,
+            "Song",
+            &["Artist".to_string()],
+            MUSIC_VIDEO_TYPE_OFFICIAL_AUDIO,
+        )
+        .await;
+        assert_eq!(video_id, "atv-swap");
+        assert_eq!(duration, 200);
+        assert_eq!(
+            *ytm.searches.lock().unwrap(),
+            0,
+            "not an OMV: no search should run"
+        );
+    }
+
+    #[tokio::test]
+    async fn prefer_official_audio_track_keeps_omv_when_no_atv_found() {
+        let ytm = FakeYtm::default();
+        ytm.songs.lock().unwrap().push((
+            "Artist Song".into(),
+            vec![search_hit(
+                "omv-id",
+                "Song",
+                "Artist",
+                MUSIC_VIDEO_TYPE_MUSIC_VIDEO,
+                240,
+            )],
+        ));
+        let (video_id, duration) = prefer_official_audio_track(
+            &ytm,
+            "omv-keep",
+            240,
+            "Song",
+            &["Artist".to_string()],
+            MUSIC_VIDEO_TYPE_MUSIC_VIDEO,
+        )
+        .await;
+        assert_eq!(video_id, "omv-keep");
+        assert_eq!(duration, 240);
+    }
+
+    #[tokio::test]
+    async fn prefer_official_audio_track_rejects_wrong_title_match() {
+        let ytm = FakeYtm::default();
+        ytm.songs.lock().unwrap().push((
+            "Artist Song".into(),
+            vec![search_hit(
+                "atv-id",
+                "Unrelated Song",
+                "Artist",
+                MUSIC_VIDEO_TYPE_OFFICIAL_AUDIO,
+                200,
+            )],
+        ));
+        let (video_id, duration) = prefer_official_audio_track(
+            &ytm,
+            "omv-title",
+            240,
+            "Song",
+            &["Artist".to_string()],
+            MUSIC_VIDEO_TYPE_MUSIC_VIDEO,
+        )
+        .await;
+        assert_eq!(video_id, "omv-title");
+        assert_eq!(duration, 240);
+    }
+
+    #[tokio::test]
+    async fn prefer_official_audio_track_rejects_wrong_artist_match() {
+        let ytm = FakeYtm::default();
+        ytm.songs.lock().unwrap().push((
+            "Artist Song".into(),
+            vec![search_hit(
+                "atv-id",
+                "Song",
+                "Someone Else",
+                MUSIC_VIDEO_TYPE_OFFICIAL_AUDIO,
+                200,
+            )],
+        ));
+        let (video_id, duration) = prefer_official_audio_track(
+            &ytm,
+            "omv-artist",
+            240,
+            "Song",
+            &["Artist".to_string()],
+            MUSIC_VIDEO_TYPE_MUSIC_VIDEO,
+        )
+        .await;
+        assert_eq!(video_id, "omv-artist");
+        assert_eq!(duration, 240);
+    }
+
+    #[tokio::test]
+    async fn prefer_official_audio_track_survives_search_exception() {
+        let (video_id, duration) = prefer_official_audio_track(
+            &FailingYtm,
+            "omv-boom",
+            240,
+            "Song",
+            &["Artist".to_string()],
+            MUSIC_VIDEO_TYPE_MUSIC_VIDEO,
+        )
+        .await;
+        assert_eq!(video_id, "omv-boom");
+        assert_eq!(duration, 240);
+    }
+
+    #[tokio::test]
+    async fn prefer_official_audio_track_caches_swap_per_video_and_title() {
+        // Regression: the album tracklist is resolved several times per
+        // download; without caching, each music-video track reruns a live
+        // search every time, which made an album slow to start downloading.
+        let ytm = FakeYtm::default();
+        ytm.songs.lock().unwrap().push((
+            "Artist Song".into(),
+            vec![search_hit(
+                "atv-id",
+                "Song",
+                "Artist",
+                MUSIC_VIDEO_TYPE_OFFICIAL_AUDIO,
+                200,
+            )],
+        ));
+        for _ in 0..3 {
+            let (video_id, duration) = prefer_official_audio_track(
+                &ytm,
+                "omv-count",
+                240,
+                "Song",
+                &["Artist".to_string()],
+                MUSIC_VIDEO_TYPE_MUSIC_VIDEO,
+            )
+            .await;
+            assert_eq!(video_id, "atv-id");
+            assert_eq!(duration, 200);
+        }
+        assert_eq!(*ytm.searches.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn prefer_official_audio_track_caches_no_match_result() {
+        let ytm = FakeYtm::default();
+        for _ in 0..3 {
+            let (video_id, duration) = prefer_official_audio_track(
+                &ytm,
+                "omv-nomatch",
+                240,
+                "Song",
+                &["Artist".to_string()],
+                MUSIC_VIDEO_TYPE_MUSIC_VIDEO,
+            )
+            .await;
+            assert_eq!(video_id, "omv-nomatch");
+            assert_eq!(duration, 240);
+        }
+        assert_eq!(*ytm.searches.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn prefer_official_audio_track_answers_each_title_on_its_own() {
+        // Issue #662: an album listing gives "Divine Intervention (Choir)" and
+        // "Divine Intervention (No Choir)" the same music video. Cached by the
+        // video alone, the second title got the first one's official audio.
+        let ytm = FakeYtm::default();
+        ytm.songs.lock().unwrap().push((
+            "Two Steps from Hell Divine Intervention (Choir)".into(),
+            vec![search_hit(
+                "choir-atv",
+                "Divine Intervention (Choir)",
+                "Two Steps from Hell",
+                MUSIC_VIDEO_TYPE_OFFICIAL_AUDIO,
+                200,
+            )],
+        ));
+        ytm.songs.lock().unwrap().push((
+            "Two Steps from Hell Divine Intervention (No Choir)".into(),
+            vec![search_hit(
+                "no-choir-atv",
+                "Divine Intervention (No Choir)",
+                "Two Steps from Hell",
+                MUSIC_VIDEO_TYPE_OFFICIAL_AUDIO,
+                200,
+            )],
+        ));
+        let mut chosen = Vec::new();
+        for title in [
+            "Divine Intervention (Choir)",
+            "Divine Intervention (No Choir)",
+        ] {
+            let (video_id, _) = prefer_official_audio_track(
+                &ytm,
+                "dx7WbhET7kk",
+                300,
+                title,
+                &["Two Steps from Hell".to_string()],
+                MUSIC_VIDEO_TYPE_MUSIC_VIDEO,
+            )
+            .await;
+            chosen.push(video_id);
+        }
+        assert_eq!(chosen, ["choir-atv", "no-choir-atv"]);
+    }
+
+    #[tokio::test]
+    async fn album_track_song_prefers_official_audio() {
+        let ytm = FakeYtm::default();
+        ytm.songs.lock().unwrap().push((
+            "Artist Song".into(),
+            vec![search_hit(
+                "atv-id",
+                "Song",
+                "Artist",
+                MUSIC_VIDEO_TYPE_OFFICIAL_AUDIO,
+                200,
+            )],
+        ));
+        let track = json!({
+            "videoId": "omv-id",
+            "title": "Song",
+            "artists": [{"name": "Artist"}],
+            "trackNumber": 1,
+            "duration_seconds": 240,
+            "isExplicit": false,
+            "videoType": MUSIC_VIDEO_TYPE_MUSIC_VIDEO,
+        });
+        let song = album_track_song(&ytm, &track, "omv-e2e", 1, 1).await;
+        assert_eq!(song.song_id, "atv-id");
+        assert_eq!(song.url, "https://music.youtube.com/watch?v=atv-id");
+        assert_eq!(song.duration, 200);
+    }
+
+    #[tokio::test]
+    async fn album_tracks_from_browse_id_resolves_full_tracklist() {
+        let ytm = FakeYtm::default();
+        ytm.album_rows.lock().unwrap().push((
+            "MPREb_full".into(),
+            vec![
+                album_track_row(
+                    "aaaaaaaaaaa",
+                    "Quiet Static",
+                    1,
+                    "Mica Ferreira",
+                    "Driftlight",
+                ),
+                album_track_row(
+                    "bbbbbbbbbbb",
+                    "Held Together",
+                    2,
+                    "Mica Ferreira",
+                    "Driftlight",
+                ),
+            ],
+        ));
+        let songs = album_tracks_from_browse_id(&ytm, "MPREb_full").await;
+        assert_eq!(songs.len(), 2);
+        assert_eq!(songs[0].name, "Quiet Static");
+        assert_eq!(songs[0].album_name, "Driftlight");
+        assert_eq!(songs[0].track_number, Some(1));
+        assert_eq!(songs[0].album_track_total, Some(2));
+        assert_eq!(songs[0].source, "youtube");
+        assert_eq!(songs[0].song_id, "aaaaaaaaaaa");
+        assert_eq!(songs[1].name, "Held Together");
+        assert_eq!(songs[1].track_number, Some(2));
+    }
+
+    #[tokio::test]
+    async fn album_tracks_from_browse_id_gives_shared_video_tracks_their_own() {
+        // Issue #662: YouTube Music lists one music video for three songs of
+        // an album. Each title is searched for on its own: the one the video
+        // is keeps it, the others get the song the search found.
+        let artist = "Jonathan Young";
+        let ytm = FakeYtm::default();
+        ytm.album_rows.lock().unwrap().push((
+            "MPREb_shared".into(),
+            vec![
+                album_track_row("h21NK3f-9dc", "Ultramarines", 1, artist, "40K HEAVY METAL"),
+                album_track_row(
+                    "h21NK3f-9dc",
+                    "Death Korps of Krieg",
+                    2,
+                    artist,
+                    "40K HEAVY METAL",
+                ),
+                album_track_row("h21NK3f-9dc", "Tyranids", 3, artist, "40K HEAVY METAL"),
+            ],
+        ));
+        ytm.songs.lock().unwrap().push((
+            format!("{artist} Ultramarines"),
+            vec![search_hit(
+                "h21NK3f-9dc",
+                "Ultramarines",
+                artist,
+                MUSIC_VIDEO_TYPE_OFFICIAL_AUDIO,
+                180,
+            )],
+        ));
+        ytm.songs.lock().unwrap().push((
+            format!("{artist} Death Korps of Krieg"),
+            vec![search_hit(
+                "krieg-atv",
+                "Death Korps of Krieg",
+                artist,
+                MUSIC_VIDEO_TYPE_OFFICIAL_AUDIO,
+                180,
+            )],
+        ));
+        ytm.songs.lock().unwrap().push((
+            format!("{artist} Tyranids"),
+            vec![search_hit(
+                "tyranids-atv",
+                "Tyranids",
+                artist,
+                MUSIC_VIDEO_TYPE_OFFICIAL_AUDIO,
+                180,
+            )],
+        ));
+        let songs = album_tracks_from_browse_id(&ytm, "MPREb_shared").await;
+        let ids: Vec<&str> = songs.iter().map(|s| s.song_id.as_str()).collect();
+        assert_eq!(ids, ["h21NK3f-9dc", "krieg-atv", "tyranids-atv"]);
+        assert_eq!(songs[1].url, "https://music.youtube.com/watch?v=krieg-atv");
+        assert_eq!(songs[1].duration, 180);
+        assert!(songs.iter().all(|s| s.match_by_metadata.is_none()));
+
+        // The listing is read several times per download: searched once.
+        album_tracks_from_browse_id(&ytm, "MPREb_shared").await;
+        assert_eq!(*ytm.searches.lock().unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn album_tracks_from_browse_id_matches_unfound_shared_tracks_by_name() {
+        // Nothing found for either title: the first keeps the listed video,
+        // the other is downloaded by matching its name, with no length (the
+        // listed one was the shared video's).
+        let ytm = FakeYtm::default();
+        ytm.album_rows.lock().unwrap().push((
+            "MPREb_unfound".into(),
+            vec![
+                album_track_row("XIExyEe3WGI", "I Know", 7, "Eivør", "Some Album"),
+                album_track_row("XIExyEe3WGI", "Eg Veit", 11, "Eivør", "Some Album"),
+            ],
+        ));
+        let songs = album_tracks_from_browse_id(&ytm, "MPREb_unfound").await;
+        assert_eq!(songs.len(), 2);
+        let (first, second) = (&songs[0], &songs[1]);
+        assert_eq!(first.song_id, "XIExyEe3WGI");
+        assert!(first.match_by_metadata.is_none());
+        assert_eq!(first.duration, 200);
+        assert_eq!(second.match_by_metadata, Some(true));
+        assert_eq!(second.download_by_metadata, Some(true));
+        assert_eq!(second.duration, 0);
+    }
+
+    #[tokio::test]
+    async fn album_tracks_from_browse_id_splits_version_titles() {
+        // "(History Version)" passes title matching against the plain title,
+        // but it is another recording: searched for, and the exact title wins
+        // over a plain-title hit listed first.
+        let ytm = FakeYtm::default();
+        ytm.album_rows.lock().unwrap().push((
+            "MPREb_ver".into(),
+            vec![
+                album_track_row("ddddddddddd", "Varg", 1, "Mica Ferreira", "Varg"),
+                album_track_row(
+                    "ddddddddddd",
+                    "Varg (History Version)",
+                    2,
+                    "Mica Ferreira",
+                    "Varg",
+                ),
+            ],
+        ));
+        let both = vec![
+            search_hit(
+                "ddddddddddd",
+                "Varg",
+                "Mica Ferreira",
+                MUSIC_VIDEO_TYPE_OFFICIAL_AUDIO,
+                200,
+            ),
+            search_hit(
+                "history-atv",
+                "Varg (History Version)",
+                "Mica Ferreira",
+                MUSIC_VIDEO_TYPE_OFFICIAL_AUDIO,
+                200,
+            ),
+        ];
+        ytm.songs
+            .lock()
+            .unwrap()
+            .push(("Mica Ferreira Varg".into(), both.clone()));
+        ytm.songs
+            .lock()
+            .unwrap()
+            .push(("Mica Ferreira Varg (History Version)".into(), both.clone()));
+        let songs = album_tracks_from_browse_id(&ytm, "MPREb_ver").await;
+        let ids: Vec<&str> = songs.iter().map(|s| s.song_id.as_str()).collect();
+        assert_eq!(ids, ["ddddddddddd", "history-atv"]);
+    }
+
+    #[tokio::test]
+    async fn album_tracks_from_browse_id_keeps_shared_video_of_one_song() {
+        // Two listings of the same song (a reissue in a box set) may share a
+        // video: nothing is searched.
+        let ytm = FakeYtm::default();
+        ytm.album_rows.lock().unwrap().push((
+            "MPREb_same".into(),
+            vec![
+                album_track_row("ccccccccccc", "Held Together", 1, "Mica Ferreira", "X"),
+                album_track_row("ccccccccccc", "Held Together", 2, "Mica Ferreira", "X"),
+            ],
+        ));
+        let songs = album_tracks_from_browse_id(&ytm, "MPREb_same").await;
+        let ids: Vec<&str> = songs.iter().map(|s| s.song_id.as_str()).collect();
+        assert_eq!(ids, ["ccccccccccc", "ccccccccccc"]);
+        assert!(songs.iter().all(|s| s.match_by_metadata.is_none()));
+        assert_eq!(
+            *ytm.searches.lock().unwrap(),
+            0,
+            "one song: nothing to search"
+        );
+    }
+
+    #[tokio::test]
+    async fn album_tracks_from_browse_id_backfills_title_featuring_artist() {
+        // Regression: a real "Fine Art" (KNEECAP) track, "Better Way To Live
+        // (feat. Grian Chatten)", came back with artists=[{"name": "Turf
+        // Rebels"}] only — the featured artist is named in the title alone.
+        let ytm = FakeYtm::default();
+        ytm.album_rows.lock().unwrap().push((
+            "MPREb_feat".into(),
+            vec![
+                album_track_row("aaaaaaaaaaa", "PULSE WIRE", 1, "Turf Rebels", "Fine Art"),
+                album_track_row(
+                    "bbbbbbbbbbb",
+                    "Better Way To Live (feat. Grian Chatten)",
+                    2,
+                    "Turf Rebels",
+                    "Fine Art",
+                ),
+            ],
+        ));
+        let songs = album_tracks_from_browse_id(&ytm, "MPREb_feat").await;
+        let track = songs
+            .iter()
+            .find(|s| s.name.starts_with("Better Way To Live"))
+            .expect("the featuring track is in the listing");
+        assert_eq!(
+            track.artists,
+            vec!["Turf Rebels".to_string(), "Grian Chatten".to_string()]
         );
     }
 

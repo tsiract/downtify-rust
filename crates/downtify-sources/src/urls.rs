@@ -246,6 +246,64 @@ mod tests {
         );
     }
 
+    // ---- `tests/test_youtube_music_sources.py` (mirror) ----
+
+    /// The suite's pinned playlist (a share `si=` param rides along).
+    const YTM_PLAYLIST_ID: &str = "PLx6XKQDAhfWZ4vxtvdmpkDKUnR2omdAdr";
+    const YTM_PLAYLIST_URL: &str = "https://music.youtube.com/playlist?list=PLx6XKQDAhfWZ4vxtvdmpkDKUnR2omdAdr&si=icIkqaRdB2014lcl";
+
+    /// Mirrors `test_parse_playlist_url_with_share_param`,
+    /// `test_parse_playlist_browse_url` and
+    /// `test_parse_curated_youtube_music_playlist`.
+    #[test]
+    fn a_youtube_music_playlist_url_stays_a_playlist() {
+        // A share `si=` param does not confuse the parser.
+        assert_eq!(
+            parse_youtube_url(YTM_PLAYLIST_URL),
+            Some(YouTubeRef::Playlist(YTM_PLAYLIST_ID.to_string()))
+        );
+        // The `/browse/VL…` short form.
+        assert_eq!(
+            parse_youtube_url(&format!(
+                "https://music.youtube.com/browse/VL{YTM_PLAYLIST_ID}"
+            )),
+            Some(YouTubeRef::Playlist(YTM_PLAYLIST_ID.to_string()))
+        );
+        // A `RDCLAK5uy_…` curated playlist is a playlist, not a radio mix.
+        assert_eq!(
+            parse_youtube_url(
+                "https://music.youtube.com/playlist?list=RDCLAK5uy_kmPRjHDECIcuVwnKsx"
+            ),
+            Some(YouTubeRef::Playlist(
+                "RDCLAK5uy_kmPRjHDECIcuVwnKsx".to_string()
+            ))
+        );
+    }
+
+    /// Mirrors `test_parse_artist_handle_url` and
+    /// `test_parse_artist_handle_on_youtube_com_and_encoded`.
+    #[test]
+    fn a_youtube_handle_is_an_artist_and_is_percent_decoded() {
+        assert_eq!(
+            parse_youtube_url("https://music.youtube.com/@HenriqueeJuliano"),
+            Some(YouTubeRef::Artist("@HenriqueeJuliano".to_string()))
+        );
+        // The plain `youtube.com` host and a percent-encoded handle.
+        assert_eq!(
+            parse_youtube_url("https://www.youtube.com/@Jo%C3%A3oGomes/videos?si=x"),
+            Some(YouTubeRef::Artist("@JoãoGomes".to_string()))
+        );
+    }
+
+    /// Mirrors `test_parse_album_audio_playlist_is_still_an_album`.
+    #[test]
+    fn an_olak_audio_playlist_is_an_album() {
+        assert_eq!(
+            parse_youtube_url("https://music.youtube.com/playlist?list=OLAK5uy_abc123"),
+            Some(YouTubeRef::Album("OLAK5uy_abc123".to_string()))
+        );
+    }
+
     #[test]
     fn spotify_url_prefers_a_track_link_then_a_search() {
         assert_eq!(

@@ -3055,6 +3055,8 @@ export default {
       auth_bad_key: 'slskd hat den API-Schlüssel abgelehnt.',
       auth_bad_credentials:
         'Navidrome hat den Benutzernamen oder das Passwort abgelehnt.',
+      deemix_bad_credentials:
+        'Deemix hat die Anmeldung abgelehnt. Prüfe die ARL-Datei, die es liest.',
       auth_api_error: 'Antwort von Navidrome: {detail}',
       soulseek_ok: 'slskd ist bei Soulseek angemeldet.',
       soulseek_offline:

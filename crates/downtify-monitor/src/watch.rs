@@ -427,6 +427,25 @@ mod tests {
         assert_eq!(watch_source(""), SOURCE_SPOTIFY);
     }
 
+    /// Mirrors `tests/test_youtube_music_sources.py::test_watch_source_from_url`
+    /// (the YouTube Music handle and channel rows the parametrization pins).
+    #[test]
+    fn a_youtube_music_watch_is_youtube_music() {
+        assert_eq!(
+            watch_source("https://music.youtube.com/@HenriqueeJuliano"),
+            SOURCE_YOUTUBE_MUSIC
+        );
+        assert_eq!(
+            watch_source("https://music.youtube.com/channel/UCfLTxnQboSLcoSakgONmukQ"),
+            SOURCE_YOUTUBE_MUSIC
+        );
+        // A Spotify artist watch is Spotify.
+        assert_eq!(
+            watch_source("https://open.spotify.com/artist/0TnOYISbd1XYRBk9myaseg"),
+            SOURCE_SPOTIFY
+        );
+    }
+
     #[test]
     fn a_playlist_key_is_namespaced_per_service() {
         assert_eq!(playlist_watch_key(SOURCE_SPOTIFY, "abc"), "abc");

@@ -28,10 +28,11 @@ pub struct Migration {
 /// backend creates the same tables itself (`Stores::ensure_schemas`); this list
 /// is what brings a PostgreSQL database up to date. The runner is complete and
 /// exercised by the tests regardless.
-pub const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "music_videos",
-    up: "CREATE TABLE IF NOT EXISTS music_videos (\
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "music_videos",
+        up: "CREATE TABLE IF NOT EXISTS music_videos (\
             file TEXT PRIMARY KEY, \
             video TEXT NOT NULL, \
             video_id TEXT NOT NULL DEFAULT '', \
@@ -50,7 +51,127 @@ pub const MIGRATIONS: &[Migration] = &[Migration {
             found_at TEXT NOT NULL, \
             kind TEXT NOT NULL DEFAULT 'video'\
         );",
-}];
+    },
+    Migration {
+        version: 2,
+        name: "playlists",
+        up: "CREATE TABLE IF NOT EXISTS playlists (\
+            id BIGSERIAL PRIMARY KEY, \
+            owner_id BIGINT NOT NULL, \
+            name TEXT NOT NULL, \
+            name_key TEXT NOT NULL, \
+            manual BIGINT NOT NULL DEFAULT 1, \
+            source_id TEXT NOT NULL DEFAULT '', \
+            visibility TEXT NOT NULL DEFAULT 'private', \
+            cover TEXT, \
+            created_at TEXT NOT NULL, \
+            updated_at TEXT NOT NULL, \
+            UNIQUE(owner_id, name_key)\
+        );
+        CREATE TABLE IF NOT EXISTS playlist_tracks (\
+            id BIGSERIAL PRIMARY KEY, \
+            playlist_id BIGINT NOT NULL, \
+            position BIGINT NOT NULL, \
+            file TEXT NOT NULL, \
+            content_key TEXT NOT NULL DEFAULT '', \
+            UNIQUE(playlist_id, position)\
+        );
+        CREATE TABLE IF NOT EXISTS playlist_shares (\
+            playlist_id BIGINT NOT NULL, \
+            user_id BIGINT NOT NULL, \
+            role TEXT NOT NULL DEFAULT 'viewer', \
+            PRIMARY KEY (playlist_id, user_id)\
+        );
+        CREATE TABLE IF NOT EXISTS playlist_leaves (\
+            playlist_id BIGINT NOT NULL, \
+            user_id BIGINT NOT NULL, \
+            left_at TEXT NOT NULL, \
+            PRIMARY KEY (playlist_id, user_id)\
+        );
+        CREATE TABLE IF NOT EXISTS playlist_favorites (\
+            user_id BIGINT NOT NULL, \
+            playlist_id BIGINT NOT NULL, \
+            PRIMARY KEY (user_id, playlist_id)\
+        );",
+    },
+    Migration {
+        version: 3,
+        name: "likes_play_history_subsonic",
+        up: "CREATE TABLE IF NOT EXISTS liked_tracks (\
+            stored_path TEXT NOT NULL, \
+            user_id BIGINT NOT NULL DEFAULT 0, \
+            content_key TEXT NOT NULL DEFAULT '', \
+            title TEXT NOT NULL DEFAULT '', \
+            artist TEXT NOT NULL DEFAULT '', \
+            duration DOUBLE PRECISION NOT NULL DEFAULT 0, \
+            liked_at TEXT NOT NULL, \
+            PRIMARY KEY (user_id, stored_path)\
+        );
+        CREATE TABLE IF NOT EXISTS play_history (\
+            id BIGSERIAL PRIMARY KEY, \
+            user_id BIGINT NOT NULL, \
+            played_at TEXT NOT NULL, \
+            play_id TEXT, \
+            title TEXT NOT NULL DEFAULT '', \
+            artist TEXT NOT NULL DEFAULT '', \
+            album TEXT NOT NULL DEFAULT '', \
+            genre TEXT NOT NULL DEFAULT '', \
+            seconds BIGINT NOT NULL DEFAULT 0, \
+            track_key TEXT NOT NULL DEFAULT '', \
+            artist_key TEXT NOT NULL DEFAULT '', \
+            album_key TEXT NOT NULL DEFAULT '', \
+            UNIQUE (user_id, play_id)\
+        );
+        CREATE INDEX IF NOT EXISTS idx_play_history_user_time \
+            ON play_history (user_id, played_at);
+        CREATE TABLE IF NOT EXISTS subsonic_annotations (\
+            user_id BIGINT NOT NULL, \
+            kind TEXT NOT NULL, \
+            item_id TEXT NOT NULL, \
+            starred_at TEXT, \
+            rating BIGINT NOT NULL DEFAULT 0, \
+            PRIMARY KEY (user_id, kind, item_id)\
+        );
+        CREATE TABLE IF NOT EXISTS subsonic_play_queues (\
+            user_id BIGINT PRIMARY KEY, \
+            entries_json TEXT NOT NULL DEFAULT '[]', \
+            current TEXT NOT NULL DEFAULT '', \
+            position_ms BIGINT NOT NULL DEFAULT 0, \
+            changed_at TEXT NOT NULL, \
+            changed_by TEXT NOT NULL DEFAULT ''\
+        );",
+    },
+    Migration {
+        version: 4,
+        name: "saved_links",
+        up: "CREATE TABLE IF NOT EXISTS saved_links (\
+            id BIGSERIAL PRIMARY KEY, \
+            user_id BIGINT NOT NULL, \
+            url TEXT NOT NULL, \
+            source TEXT NOT NULL, \
+            kind TEXT NOT NULL, \
+            name TEXT NOT NULL DEFAULT '', \
+            cover TEXT NOT NULL DEFAULT '', \
+            saved_at TEXT NOT NULL, \
+            UNIQUE (user_id, url)\
+        );",
+    },
+    Migration {
+        version: 5,
+        name: "track_owners",
+        up: "CREATE TABLE IF NOT EXISTS track_owners (\
+            content_key TEXT NOT NULL, \
+            user_id BIGINT NOT NULL, \
+            added_at TEXT NOT NULL, \
+            stored_path TEXT NOT NULL DEFAULT '', \
+            PRIMARY KEY (content_key, user_id)\
+        );
+        CREATE INDEX IF NOT EXISTS idx_track_owners_user \
+            ON track_owners (user_id);
+        CREATE INDEX IF NOT EXISTS idx_track_owners_path \
+            ON track_owners (stored_path);",
+    },
+];
 
 /// Migrations sorted by version; used by the runner and the uniqueness check.
 fn ordered(migrations: &[Migration]) -> Vec<Migration> {

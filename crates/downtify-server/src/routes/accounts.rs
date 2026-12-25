@@ -19,6 +19,7 @@
 //! `_forget_user_library` fan-out is ported only as far as the stores already
 //! present (traffic) and documented inline.
 
+use crate::routes::api_path;
 use std::collections::HashMap;
 
 use axum::extract::{Extension, Path as UrlPath, Query, Request, State};
@@ -51,33 +52,39 @@ const COMMANDS: [&str; 7] = [
 /// The account, users, activity and playback routes.
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/api/me", get(get_me).patch(update_me))
-        .route("/api/me/password", put(change_my_password))
+        .route(&api_path("/me"), get(get_me).patch(update_me))
+        .route(&api_path("/me/password"), put(change_my_password))
         .route(
-            "/api/me/preferences",
+            &api_path("/me/preferences"),
             get(get_my_preferences).put(set_my_preferences),
         )
-        .route("/api/me/sign-out-everywhere", post(sign_out_everywhere))
-        .route("/api/users", get(list_users).post(create_user))
         .route(
-            "/api/users/{user_id}",
+            &api_path("/me/sign-out-everywhere"),
+            post(sign_out_everywhere),
+        )
+        .route(&api_path("/users"), get(list_users).post(create_user))
+        .route(
+            &api_path("/users/{user_id}"),
             patch(update_user).delete(delete_user),
         )
-        .route("/api/activity", get(get_activity))
-        .route("/api/activity/now", get(get_now_playing))
-        .route("/api/activity/playback", post(report_playback))
-        .route("/api/playback/sessions", get(playback_sessions))
-        .route("/api/playback/transfer", post(transfer_playback))
-        .route("/api/playback/command", post(command_playback))
+        .route(&api_path("/activity"), get(get_activity))
+        .route(&api_path("/activity/now"), get(get_now_playing))
+        .route(&api_path("/activity/playback"), post(report_playback))
+        .route(&api_path("/playback/sessions"), get(playback_sessions))
+        .route(&api_path("/playback/transfer"), post(transfer_playback))
+        .route(&api_path("/playback/command"), post(command_playback))
         .route(
-            "/api/playback/sync",
+            &api_path("/playback/sync"),
             get(get_playback_sync)
                 .post(start_playback_sync)
                 .delete(stop_playback_sync),
         )
-        .route("/api/playback/sync/leave", post(leave_playback_sync))
-        .route("/api/playback/sync/lead", post(lead_playback_sync))
-        .route("/api/playback/sync/output", post(output_playback_sync))
+        .route(&api_path("/playback/sync/leave"), post(leave_playback_sync))
+        .route(&api_path("/playback/sync/lead"), post(lead_playback_sync))
+        .route(
+            &api_path("/playback/sync/output"),
+            post(output_playback_sync),
+        )
 }
 
 // ── Small shared helpers ────────────────────────────────────────────────

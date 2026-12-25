@@ -81,6 +81,23 @@ describe('describeTest', () => {
     expect(lines.map((line) => line.key)).toEqual(['auth_bad_key'])
   })
 
+  it('words a Deemix login failure as Deemix’s, not Navidrome’s', () => {
+    // Both sources report `auth` + `bad_credentials`; only Navidrome's
+    // wording ("username or password") fits Navidrome. Deemix reads an ARL.
+    const check_ = check('auth', 'fail', 'bad_credentials')
+    const deemix = describeTest(
+      { ok: false, server: '', checks: [check('connection', 'ok'), check_] },
+      { source: 'deemix' }
+    )
+    expect(deemix.map((line) => line.key)).toEqual(['deemix_bad_credentials'])
+
+    const navidrome = describeTest(
+      { ok: false, server: '', checks: [check('connection', 'ok'), check_] },
+      { source: 'navidrome' }
+    )
+    expect(navidrome.map((line) => line.key)).toEqual(['auth_bad_credentials'])
+  })
+
   it('shows a code it does not know generically instead of a raw key', () => {
     const [line] = describeTest({
       ok: false,

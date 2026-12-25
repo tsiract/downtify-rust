@@ -34,6 +34,10 @@ anyhow.workspace = true
 blake2.workspace = true
 hmac.workspace = true
 sha2.workspace = true
+# Subsonic probe: `t = md5(password + salt)` for the integration check.
+md-5.workspace = true
+# Direct GETs for the integration probes (proxy / slskd / Navidrome reachability).
+reqwest.workspace = true
 mime_guess.workspace = true
 tokio-util.workspace = true
 tokio-stream.workspace = true
@@ -41,3 +45,6 @@ futures-util.workspace = true
 zip.workspace = true
 lofty.workspace = true
 chrono.workspace = true
+percent-encoding.workspace = true
+# Shuffling and sampling for the Subsonic list methods (random, similar).
+rand.workspace = true

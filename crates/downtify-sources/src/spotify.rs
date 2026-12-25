@@ -545,12 +545,7 @@ impl SpotifyClient {
             Ok(items) => items,
             Err(_) => return Ok(None),
         };
-        for artist in search_results(&items).artists {
-            if file_name_key(&artist.name) == wanted {
-                return Ok(Some(artist));
-            }
-        }
-        Ok(None)
+        Ok(pick_artist_by_name(search_results(&items).artists, &wanted))
     }
 
     /// The top results of the web player's search-as-you-type box.
@@ -1518,6 +1513,15 @@ pub struct SearchResults {
     pub playlists: Vec<PlaylistRef>,
 }
 
+/// The first search artist whose name matches `wanted` (a [`file_name_key`]),
+/// or `None`. An exact-match-only rule: a near match (a tribute band) is never
+/// returned, so a wrong artist's profile can't be attached to the request.
+fn pick_artist_by_name(artists: Vec<ArtistRef>, wanted: &str) -> Option<ArtistRef> {
+    artists
+        .into_iter()
+        .find(|artist| file_name_key(&artist.name) == wanted)
+}
+
 /// Sort search-suggestion items into artists/albums/playlists, in order.
 pub fn search_results(items: &[Value]) -> SearchResults {
     let mut out = SearchResults::default();
@@ -1730,6 +1734,452 @@ mod tests {
         assert_eq!(parse_spotify_url(""), None);
     }
 
+    // ---- `tests/test_spotify_url.py` (mirror) ----
+
+    /// Mirrors `tests/test_spotify_url.py`: the pure parser's every case —
+    /// valid URLs, the localized `/intl-xx/` segment, no scheme, `http`, the
+    /// `spotify:` URI form, the malformed URI, and what is not a Spotify link.
+    #[test]
+    fn parse_spotify_url_covers_the_python_suite() {
+        let pair = |kind: &str, id: &str| Some((kind.to_string(), id.to_string()));
+        // ── valid URLs (track, album, playlist) ──
+        assert_eq!(
+            parse_spotify_url("https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT"),
+            pair("track", "4cOdK2wGLETKBW3PvgPWqT")
+        );
+        assert_eq!(
+            parse_spotify_url("https://open.spotify.com/album/1DFixLWuPkv3KT3TnV35m3"),
+            pair("album", "1DFixLWuPkv3KT3TnV35m3")
+        );
+        assert_eq!(
+            parse_spotify_url("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M"),
+            pair("playlist", "37i9dQZF1DXcBWIGoYBM5M")
+        );
+        // ── localized `/intl-xx/` segment ──
+        assert_eq!(
+            parse_spotify_url("https://open.spotify.com/intl-pt/track/4cOdK2wGLETKBW3PvgPWqT"),
+            pair("track", "4cOdK2wGLETKBW3PvgPWqT")
+        );
+        assert_eq!(
+            parse_spotify_url("https://open.spotify.com/intl-es/album/1DFixLWuPkv3KT3TnV35m3"),
+            pair("album", "1DFixLWuPkv3KT3TnV35m3")
+        );
+        // ── no scheme, and an `http` scheme ──
+        assert_eq!(
+            parse_spotify_url("open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT"),
+            pair("track", "4cOdK2wGLETKBW3PvgPWqT")
+        );
+        assert_eq!(
+            parse_spotify_url("http://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT"),
+            pair("track", "4cOdK2wGLETKBW3PvgPWqT")
+        );
+        // ── the `spotify:` URI form ──
+        assert_eq!(
+            parse_spotify_url("spotify:track:4cOdK2wGLETKBW3PvgPWqT"),
+            pair("track", "4cOdK2wGLETKBW3PvgPWqT")
+        );
+        assert_eq!(
+            parse_spotify_url("spotify:playlist:37i9dQZF1DXcBWIGoYBM5M"),
+            pair("playlist", "37i9dQZF1DXcBWIGoYBM5M")
+        );
+        assert_eq!(
+            parse_spotify_url("spotify:album:1DFixLWuPkv3KT3TnV35m3"),
+            pair("album", "1DFixLWuPkv3KT3TnV35m3")
+        );
+        assert_eq!(parse_spotify_url("spotify:onlyone"), None);
+        // ── nothing to parse, a non-Spotify link, random text ──
+        assert_eq!(parse_spotify_url(""), None);
+        assert_eq!(
+            parse_spotify_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+            None
+        );
+        assert_eq!(parse_spotify_url("not a url at all"), None);
+        // ── every parse is a `(type, id)` pair with an alphanumeric id ──
+        for url in [
+            "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT",
+            "https://open.spotify.com/album/1DFixLWuPkv3KT3TnV35m3",
+            "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M",
+            "spotify:track:4cOdK2wGLETKBW3PvgPWqT",
+        ] {
+            let (kind, id) = parse_spotify_url(url).expect(url);
+            assert!(!kind.is_empty(), "{url}");
+            assert!(id.chars().all(|c| c.is_ascii_alphanumeric()), "{url}");
+        }
+    }
+
+    // ---- `tests/test_spotify_embed.py` (mirror) ----
+
+    /// The alias names `tests/test_spotify_embed.py` reuses for its fixtures.
+    const AL1: &str = "AliasNorth";
+    const AL2: &str = "AliasSouth";
+    const AL3: &str = "AliasEast";
+    const AL4: &str = "AliasWest";
+    const AL5: &str = "AliasSolo";
+    const AL6: &str = "AliasGuest";
+
+    #[test]
+    fn embed_row_track_merges_wrapper_subtitle_onto_nested_track() {
+        // Mirrors `test_embed_row_track_merges_wrapper_subtitle_onto_nested_
+        // track`: a row nested under `track` copies the wrapper's sibling
+        // `subtitle` onto the inner track.
+        let subtitle = format!("{AL1},\u{a0}{AL2}");
+        let item = json!({
+            "track": {
+                "uri": "spotify:track:abc123",
+                "id": "abc123",
+                "title": "Test track title",
+            },
+            "subtitle": subtitle.clone(),
+        });
+        let merged = embed_row_track(&item).unwrap();
+        assert_eq!(merged["subtitle"], json!(subtitle));
+        assert_eq!(merged["id"], "abc123");
+    }
+
+    #[test]
+    fn embed_row_track_does_not_override_inner_subtitle() {
+        // Mirrors `test_embed_row_track_does_not_override_inner_subtitle`: an
+        // inner `subtitle` always wins over the wrapper's.
+        let item = json!({
+            "track": { "id": "x", "uri": "spotify:track:x", "subtitle": "InnerSubtitle" },
+            "subtitle": "WrapperSubtitle",
+        });
+        let merged = embed_row_track(&item).unwrap();
+        assert_eq!(merged["subtitle"], "InnerSubtitle");
+    }
+
+    #[test]
+    fn embed_row_track_flat_row_returns_the_row() {
+        // Mirrors `test_embed_row_track_flat_row_returns_same_dict`: a flat row
+        // (no nested `track`) comes back as itself.
+        let subtitle = format!("{AL1}, {AL2}");
+        let flat = json!({
+            "id": "z",
+            "uri": "spotify:track:z",
+            "subtitle": subtitle.clone(),
+        });
+        let merged = embed_row_track(&flat).unwrap();
+        assert_eq!(merged["id"], "z");
+        assert_eq!(merged["subtitle"], json!(subtitle));
+    }
+
+    #[test]
+    fn artists_from_subtitle_splits_the_way_python_does() {
+        // Mirrors `test_artists_from_subtitle_splits`: only a comma + NO-BREAK
+        // space or a full-width comma separate artists, so `Earth, Wind & Fire`
+        // with a plain comma stays one; a plain-comma artist followed by a
+        // comma+nbsp guest still splits at the nbsp.
+        let plain = "AliasCoast, Hill & Vale";
+        assert_eq!(
+            artists_from_subtitle(Some(&json!(plain))),
+            vec![plain.to_string()]
+        );
+        assert_eq!(
+            artists_from_subtitle(Some(&json!(format!("{AL1},\u{a0}{AL2}")))),
+            vec![AL1.to_string(), AL2.to_string()]
+        );
+        assert_eq!(
+            artists_from_subtitle(Some(&json!(format!("{plain},\u{a0}{AL6}")))),
+            vec![plain.to_string(), AL6.to_string()]
+        );
+        assert_eq!(
+            artists_from_subtitle(Some(&json!(format!("{AL3}\u{ff0c}{AL4}")))),
+            vec![AL3.to_string(), AL4.to_string()]
+        );
+    }
+
+    #[test]
+    fn artist_names_prefers_structured_artists() {
+        // Mirrors `test_artist_names_prefers_structured_artists`: a structured
+        // `artists` list wins over `subtitle`.
+        let entity = json!({
+            "artists": [ { "name": AL1 }, { "name": AL2 } ],
+            "subtitle": "SubtitleIgnored",
+        });
+        assert_eq!(
+            artist_names(&entity),
+            vec![AL1.to_string(), AL2.to_string()]
+        );
+    }
+
+    #[test]
+    fn artist_names_string_entries_in_artists_list() {
+        // Mirrors `test_artist_names_string_entries_in_artists_list`: string
+        // entries are trimmed.
+        let entity = json!({ "artists": [format!("  {AL5}  "), AL6.to_string()] });
+        assert_eq!(
+            artist_names(&entity),
+            vec![AL5.to_string(), AL6.to_string()]
+        );
+    }
+
+    #[test]
+    fn artist_names_falls_back_to_subtitle() {
+        // Mirrors `test_artist_names_falls_back_to_subtitle`: no `artists` list
+        // reads the joined `subtitle`.
+        let entity = json!({
+            "uri": "spotify:track:t",
+            "title": "T",
+            "subtitle": format!("{AL3},\u{a0}{AL4}"),
+        });
+        assert_eq!(
+            artist_names(&entity),
+            vec![AL3.to_string(), AL4.to_string()]
+        );
+    }
+
+    #[test]
+    fn track_dict_parses_an_iso_release_date() {
+        // Mirrors `test_track_dict_parses_iso_release_date`: the per-track
+        // embed's `releaseDate.isoString` becomes `release_date` and `year`.
+        let track = embed_row_track(&json!({
+            "track": {
+                "id": "tid",
+                "uri": "spotify:track:tid",
+                "title": "TestSong",
+                "releaseDate": { "isoString": "2024-06-15T00:00:00.000Z" },
+            },
+            "subtitle": format!("{AL1}, {AL2}"),
+        }))
+        .unwrap();
+        let song = track_dict(&track, "tid", "TestAlbum", "", "");
+        assert_eq!(song.release_date, "2024-06-15");
+        assert_eq!(song.year, "2024");
+    }
+
+    #[test]
+    fn track_dict_reads_a_year_only_release_date() {
+        // Mirrors `test_track_dict_year_only_release_date_object`: a
+        // YEAR-precision row with no `isoString` stamps the year.
+        let entity = json!({
+            "id": "tid",
+            "uri": "spotify:track:tid",
+            "title": "TestSong",
+            "releaseDate": { "year": 1994, "precision": "YEAR" },
+            "artists": [ { "name": AL1 } ],
+        });
+        let song = track_dict(&entity, "tid", "TestAlbum", "", "");
+        assert_eq!(song.release_date, "1994");
+        assert_eq!(song.year, "1994");
+    }
+
+    #[test]
+    fn track_dict_reads_track_number_from_the_embed() {
+        // Mirrors `test_track_dict_reads_track_number_from_embed`.
+        let entity = json!({
+            "id": "tid",
+            "uri": "spotify:track:tid",
+            "title": "TestSong",
+            "trackNumber": 4,
+            "album": { "name": "TestAlbum", "trackCount": 12 },
+            "artists": [ { "name": AL1 } ],
+        });
+        let song = track_dict(&entity, "tid", "", "", "");
+        assert_eq!(song.track_number, Some(4));
+        assert_eq!(song.album_track_total, Some(12));
+    }
+
+    #[test]
+    fn track_dict_uses_the_subtitle_when_artists_are_empty() {
+        // Mirrors `test_track_dict_uses_subtitle_when_artists_empty`.
+        let track = embed_row_track(&json!({
+            "track": { "id": "tid", "uri": "spotify:track:tid", "title": "TestSong" },
+            "subtitle": format!("{AL1},\u{a0}{AL2}"),
+        }))
+        .unwrap();
+        let song = track_dict(&track, "tid", "TestAlbum", "", "");
+        assert_eq!(song.artists, vec![AL1.to_string(), AL2.to_string()]);
+        assert_eq!(song.artist, format!("{AL1}, {AL2}"));
+        assert_eq!(song.album_name, "TestAlbum");
+        assert_eq!(song.name, "TestSong");
+    }
+
+    #[test]
+    fn normalize_month_precision_middle_string() {
+        // Mirrors `test_normalize_month_precision_middle_string`.
+        assert_eq!(normalize_release_date_text(Some("2024-06")), "2024-06-01");
+    }
+
+    #[test]
+    fn largest_image_sorts_by_max_width() {
+        // Mirrors `test_largest_image_sorts_by_max_width`: artist
+        // `visualIdentity.image` entries carry `maxWidth`.
+        let sources = json!([
+            { "url": "https://example.com/small.jpg", "maxWidth": 160 },
+            { "url": "https://example.com/large.jpg", "maxWidth": 640 },
+            { "url": "https://example.com/medium.jpg", "maxWidth": 320 },
+        ]);
+        assert_eq!(
+            largest_image(Some(&sources)),
+            "https://example.com/large.jpg"
+        );
+    }
+
+    #[test]
+    fn largest_image_sorts_by_width_when_present() {
+        // Mirrors `test_largest_image_sorts_by_width_when_present`.
+        let sources = json!([
+            { "url": "https://example.com/small.jpg", "width": 300 },
+            { "url": "https://example.com/large.jpg", "width": 1200 },
+        ]);
+        assert_eq!(
+            largest_image(Some(&sources)),
+            "https://example.com/large.jpg"
+        );
+    }
+
+    #[test]
+    fn track_dict_flags_a_plain_comma_subtitle_for_checking() {
+        // Mirrors `test_track_dict_flags_a_plain_comma_subtitle_for_checking`:
+        // a plain-comma subtitle is one artist, flagged for a later re-read.
+        let entity = json!({
+            "id": "tid",
+            "title": "T",
+            "subtitle": "AliasCoast, Hill & Vale",
+        });
+        let song = track_dict(&entity, "tid", "", "", "");
+        assert_eq!(song.artists, vec!["AliasCoast, Hill & Vale".to_string()]);
+        assert_eq!(song.artists_unverified, Some(true));
+    }
+
+    #[test]
+    fn track_dict_trusts_a_no_break_space_subtitle() {
+        // Mirrors `test_track_dict_trusts_a_no_break_space_subtitle`.
+        let entity = json!({
+            "id": "tid",
+            "title": "T",
+            "subtitle": format!("{AL1},\u{a0}{AL2}"),
+        });
+        let song = track_dict(&entity, "tid", "", "", "");
+        assert_eq!(song.artists, vec![AL1.to_string(), AL2.to_string()]);
+        assert_eq!(song.artists_unverified, None);
+    }
+
+    #[test]
+    fn track_dict_trusts_structured_artists() {
+        // Mirrors `test_track_dict_trusts_structured_artists`.
+        let entity = json!({
+            "id": "tid",
+            "title": "T",
+            "artists": [ { "name": "AliasCoast, Hill & Vale" } ],
+            "subtitle": "AliasCoast, Hill & Vale",
+        });
+        let song = track_dict(&entity, "tid", "", "", "");
+        assert_eq!(song.artists_unverified, None);
+    }
+
+    /// The `_graphql_item` fixture of `test_spotify_embed.py`.
+    fn graphql_track_item(album_artist: &str, album_artist_uri: &str) -> Value {
+        json!({
+            "itemV2": {
+                "__typename": "TrackResponseWrapper",
+                "data": {
+                    "uri": format!("spotify:track:{}", "e".repeat(22)),
+                    "name": "T",
+                    "artists": { "items": [ { "profile": { "name": AL1 } } ] },
+                    "albumOfTrack": {
+                        "name": "TestAlbum",
+                        "artists": {
+                            "items": [ {
+                                "profile": { "name": album_artist },
+                                "uri": album_artist_uri,
+                            } ],
+                        },
+                    },
+                },
+            },
+        })
+    }
+
+    #[test]
+    fn graphql_playlist_rows_carry_the_album_artist() {
+        // Mirrors `test_graphql_playlist_rows_carry_the_album_artist`: an
+        // ordinary album artist passes through; Spotify's own "Various
+        // Artists" id (whatever the localized name) becomes "Various Artists"
+        // plus the compilation flag.
+        let solo =
+            track_dict_from_graphql_item(&graphql_track_item(AL5, "spotify:artist:abc")).unwrap();
+        assert_eq!(solo.album_artist.as_deref(), Some(AL5));
+        assert_eq!(solo.compilation, None);
+
+        for name in ["Various Artists", "Localized Placeholder"] {
+            let row = track_dict_from_graphql_item(&graphql_track_item(
+                name,
+                "spotify:artist:0LyfQWJT6nXafLPZqxe9Of",
+            ))
+            .unwrap();
+            assert_eq!(
+                row.album_artist.as_deref(),
+                Some("Various Artists"),
+                "{name}"
+            );
+            assert_eq!(row.compilation, Some(true), "{name}");
+        }
+    }
+
+    // ---- `tests/test_spotify_cover_size.py` (mirror) ----
+
+    /// The image id and hosts of `test_spotify_cover_size.py`.
+    const COVER_IMAGE_ID: &str = "322b8ded39dc108536090089";
+    const COVER_HOSTS: [&str; 3] = [
+        "https://i.scdn.co/image/",
+        "https://image-cdn-fa.spotifycdn.com/image/",
+        "https://image-cdn-ak.spotifycdn.com/image/",
+    ];
+    const COVER_SMALL_PREFIXES: [&str; 2] = ["ab67616d00001e02", "ab67616d00004851"];
+
+    /// Mirrors `test_small_cover_on_any_spotify_host_is_pointed_at_640`: a small
+    /// cover on either host, under either small prefix, becomes the 640 px one.
+    #[test]
+    fn small_cover_on_any_spotify_host_is_pointed_at_640() {
+        for host in COVER_HOSTS {
+            for prefix in COVER_SMALL_PREFIXES {
+                let small = format!("{host}{prefix}{COVER_IMAGE_ID}");
+                let largest = format!("{host}ab67616d0000b273{COVER_IMAGE_ID}");
+                assert_eq!(largest_cover_url(&small), largest, "{small}");
+            }
+        }
+    }
+
+    /// Mirrors `test_other_images_are_left_alone`: an already-640 cover, an
+    /// artist photo, a non-Spotify host and an empty string are untouched.
+    #[test]
+    fn other_images_are_left_alone() {
+        for url in [
+            format!("https://i.scdn.co/image/ab67616d0000b273{COVER_IMAGE_ID}"),
+            "https://image-cdn-fa.spotifycdn.com/image/ab6761610000e5eb1234".to_string(),
+            "https://example.com/image/ab67616d00001e02abc".to_string(),
+            "https://yt3.googleusercontent.com/x=w1000-h1000-l90-rj".to_string(),
+            String::new(),
+        ] {
+            assert_eq!(largest_cover_url(&url), url, "{url}");
+        }
+    }
+
+    /// Mirrors `test_embed_listing_only_small_covers_still_gives_640`: an embed
+    /// that lists only the 300 px and 64 px variants still yields 640.
+    #[test]
+    fn embed_listing_only_small_covers_still_gives_640() {
+        let entity = json!({
+            "visualIdentity": {
+                "image": [
+                    {
+                        "url": format!("{}ab67616d00001e02{COVER_IMAGE_ID}", COVER_HOSTS[1]),
+                        "maxWidth": 300,
+                    },
+                    {
+                        "url": format!("{}ab67616d00004851{COVER_IMAGE_ID}", COVER_HOSTS[1]),
+                        "maxWidth": 64,
+                    },
+                ],
+            },
+        });
+        assert_eq!(
+            cover_url(&entity),
+            format!("{}ab67616d0000b273{COVER_IMAGE_ID}", COVER_HOSTS[1])
+        );
+    }
+
     #[test]
     fn cover_urls_upgrade_small_prefixes() {
         let small = "https://i.scdn.co/image/ab67616d00001e02deadbeef";
@@ -1900,6 +2350,108 @@ mod tests {
         assert_eq!(results.artists[0].id, "a1");
         assert_eq!(results.albums[0].year, "2000");
         assert_eq!(results.playlists[0].owner, "Spotify");
+    }
+
+    // ---- `tests/test_spotify_artist_search.py` (mirror) ----
+    //
+    // The suite's network half - the persisted `searchSuggestions` query and
+    // its wide result window, the token cache and its expiry, an HTTP failure
+    // or a GraphQL error payload reading as `None`, the URL-safe query string
+    // - can't be mirrored: `downtify-sources` has no HTTP seam (see
+    // `http.rs`), the same class as `test_spotify_embed`'s network half. These
+    // cover the pure exact-name-matching rule `pick_artist_by_name` applies
+    // and the blank-name guard `search_artist_by_name` checks before a request.
+
+    fn artist(id: &str, name: &str) -> ArtistRef {
+        ArtistRef {
+            id: id.to_string(),
+            name: name.to_string(),
+            image_url: String::new(),
+        }
+    }
+
+    /// Mirrors `test_finds_the_exact_name_match_and_returns_its_id`: the exact
+    /// name wins over a near match earlier in the list.
+    #[test]
+    fn finds_the_exact_name_match_and_returns_its_id() {
+        let artists = vec![
+            artist("wrong", "Linkin Park Tribute"),
+            artist("6XyY86QOPPrYVGvF9ch6wz", "Linkin Park"),
+        ];
+        let picked = pick_artist_by_name(artists, &file_name_key(" linkin park ")).unwrap();
+        assert_eq!(picked.id, "6XyY86QOPPrYVGvF9ch6wz");
+        assert_eq!(picked.name, "Linkin Park");
+    }
+
+    /// Mirrors `test_never_returns_a_near_match`: a tribute band is never
+    /// returned, so a wrong artist's profile can't be attached.
+    #[test]
+    fn never_returns_a_near_match() {
+        let artists = vec![artist("wrong", "Linkin Park Tribute")];
+        assert!(pick_artist_by_name(artists, &file_name_key("Linkin Park")).is_none());
+    }
+
+    /// Mirrors `test_non_artist_rows_with_the_same_name_are_ignored`: album
+    /// and track rows never yield an artist, so with no artist row the lookup
+    /// is `None`.
+    #[test]
+    fn non_artist_rows_with_the_same_name_are_ignored() {
+        let items = json!([
+            { "item": { "__typename": "AlbumResponseWrapper", "data": { "uri": "spotify:album:a", "name": "Linkin Park" } } },
+            { "item": { "__typename": "TrackResponseWrapper", "data": { "uri": "spotify:track:t", "name": "Linkin Park" } } },
+        ]);
+        let results = search_results(items.as_array().unwrap());
+        assert!(results.artists.is_empty());
+        assert!(pick_artist_by_name(results.artists, &file_name_key("Linkin Park")).is_none());
+    }
+
+    /// Mirrors `test_first_exact_match_wins_for_a_namesake`.
+    #[test]
+    fn first_exact_match_wins_for_a_namesake() {
+        let artists = vec![artist("first", "Nobody"), artist("second", "Nobody")];
+        let picked = pick_artist_by_name(artists, &file_name_key("Nobody")).unwrap();
+        assert_eq!(picked.id, "first");
+    }
+
+    /// Mirrors `test_blank_name_makes_no_request`: a blank name folds to an
+    /// empty key, which `search_artist_by_name` checks before any request.
+    #[test]
+    fn blank_name_makes_no_request() {
+        assert!(file_name_key("   ").is_empty());
+    }
+
+    /// Mirrors `test_a_name_the_disk_shortened_still_finds_the_artist`: the
+    /// disk dropped the `/` from `AC/DC`, and the exact row is still found.
+    #[test]
+    fn a_name_the_disk_shortened_still_finds_the_artist() {
+        let artists = vec![artist("711MCceyCBcFnzjGY4Q7Un", "AC/DC")];
+        let picked = pick_artist_by_name(artists, &file_name_key("ACDC")).unwrap();
+        assert_eq!(picked.id, "711MCceyCBcFnzjGY4Q7Un");
+    }
+
+    /// Mirrors `test_the_spotify_spelling_finds_a_shortened_row`: the other
+    /// direction - the Spotify row's `AC/DC` matches the disk's `ACDC`.
+    #[test]
+    fn the_spotify_spelling_finds_a_shortened_row() {
+        let artists = vec![artist("x", "ACDC")];
+        let picked = pick_artist_by_name(artists, &file_name_key("AC/DC")).unwrap();
+        assert_eq!(picked.id, "x");
+    }
+
+    /// Mirrors `test_a_different_artist_is_still_not_matched`.
+    #[test]
+    fn a_different_artist_is_still_not_matched() {
+        let artists = vec![artist("wrong", "AC/DC Tribute")];
+        assert!(pick_artist_by_name(artists, &file_name_key("ACDC")).is_none());
+    }
+
+    /// Mirrors `test_a_name_with_nothing_left_makes_no_request`: a name of
+    /// only stripped characters folds to an empty key (no request).
+    #[test]
+    fn a_name_with_nothing_left_makes_no_request() {
+        for name in ["???", "///", "..."] {
+            assert!(file_name_key(name).is_empty(), "{name:?} should fold empty");
+        }
     }
 
     #[test]

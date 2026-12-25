@@ -28,10 +28,6 @@
 //!   `check_podcast_watch`): this engine answers them with a clear error and the
 //!   sweep carries on, exactly as `playlists.rs` defers YouTube Music and
 //!   ListenBrainz (`RES-01`).
-//! * **The library-hit branch of `_split_new_tracks`** (a new track the library
-//!   already holds is recorded as `OUTCOME_LINKED` instead of downloaded) — it
-//!   needs the track index and a library snapshot keyed by file, which
-//!   `AppState` carries no handle to yet; every new track is downloaded instead.
 //! * **`_without_hidden`** — the `playlist_hidden` store is not ported, so no
 //!   song is skipped for being hidden.
 //! * **`spotify_throttle` / `spotify_companion`** — [`WatchEngine::spotify_held`]
@@ -46,28 +42,65 @@
 //!   capabilities, none of which this slice brings.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use chrono::{DateTime, Utc};
 use serde_json::json;
 
+use downtify_core::paths::locate_library_file;
+use downtify_core::settings::Settings;
 use downtify_db::DownloadJob;
 use downtify_download::DownloadQueue;
 use downtify_download::progress::STATUS_QUEUED;
 use downtify_download::queue::JobOutcome;
+use downtify_library::library_context::{
+    LibraryContext, library_context_from_state, list_library_entries,
+};
+use downtify_library::songs::{LibrarySongs, SongRow};
+use downtify_library::track_index::{TrackIndex, normalize_spotify_track_id};
 use downtify_monitor::monitor_loop::{EngineFuture, WatchEngine};
 use downtify_monitor::retry_backoff::{Backoff, Failure};
 use downtify_monitor::watch::{KIND_PLAYLIST, MonitoredPlaylist};
 use downtify_monitor::watch_history::FailedSong;
 use downtify_monitor::{
-    MonitorStore, OUTCOME_DOWNLOADED, WatchFailure, WatchUpdate, budget_spent, checked_now,
-    fetch_playlist_named, note_failure, note_ok, start_budget,
+    MonitorStore, OUTCOME_DOWNLOADED, OUTCOME_LINKED, WatchFailure, WatchUpdate, budget_spent,
+    checked_now, fetch_playlist_named, note_failure, note_ok, start_budget,
 };
 use downtify_sources::song::Song;
 
 use crate::downloads_service::JobRegistry;
 use crate::state::AppState;
 use crate::ws::Hub;
+
+/// The watches being checked right now, so a manual check and the sweep never
+/// run the same watch at once and the artist pages can show a spinner
+/// (`monitor/core.py:_checks_running`, deriving `check_running`).
+static CHECKS_RUNNING: LazyLock<Mutex<HashSet<i64>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// Whether watch *playlist_id* is being checked right now (`check_running`).
+pub fn check_running(playlist_id: i64) -> bool {
+    CHECKS_RUNNING
+        .lock()
+        .map(|set| set.contains(&playlist_id))
+        .unwrap_or(false)
+}
+
+/// Claim watch *playlist_id* for a check; `false` when one already holds it
+/// (`_checks_running` guarded by membership, as `_check_watch_online` does).
+fn begin_check(playlist_id: i64) -> bool {
+    match CHECKS_RUNNING.lock() {
+        Ok(mut set) => set.insert(playlist_id),
+        Err(_) => false,
+    }
+}
+
+/// Release watch *playlist_id* once its check is done (`_checks_running.discard`).
+fn end_check(playlist_id: i64) {
+    if let Ok(mut set) = CHECKS_RUNNING.lock() {
+        set.remove(&playlist_id);
+    }
+}
 
 /// The live monitor engine: everything a watch check needs.
 #[derive(Clone)]
@@ -77,6 +110,9 @@ pub struct MonitorEngine {
     queue: Arc<DownloadQueue>,
     hub: Hub,
     backoff: Arc<Backoff>,
+    settings: Arc<Settings>,
+    track_index: TrackIndex,
+    download_dir: PathBuf,
 }
 
 impl MonitorEngine {
@@ -88,7 +124,24 @@ impl MonitorEngine {
             queue: Arc::clone(&state.queue),
             hub: state.hub.clone(),
             backoff: Arc::clone(&state.backoff),
+            settings: Arc::clone(&state.settings),
+            track_index: state.track_index.clone(),
+            download_dir: state.paths.download_dir.clone(),
         }
+    }
+
+    /// Check *watch* now, whatever the sweep's schedule says — an initial or an
+    /// immediate check the routes start, and the sweep's own turn
+    /// (`_check_watch_online`). One check per watch at a time: a second call
+    /// answers `Ok(0)` at once rather than checking the watch twice.
+    pub async fn check_now(&self, watch: MonitoredPlaylist) -> Result<usize, String> {
+        if !begin_check(watch.id) {
+            return Ok(0);
+        }
+        let id = watch.id;
+        let outcome = self.check_watch_owned(watch).await;
+        end_check(id);
+        outcome
     }
 
     /// Run *watch*'s check, dispatching on its kind. It takes the watch by
@@ -141,13 +194,17 @@ impl MonitorEngine {
             self.hub.send_all(&crate::ws::playlists_changed_frame());
         }
 
-        // 3. Keep the songs the watch does not hold yet.
+        // 3. Keep the songs the watch does not hold yet. With *Overwrite
+        //    existing files* off, a new track the library already holds is
+        //    linked to the watch instead of downloaded (`_split_new_tracks`).
         let known = self
             .store
             .get_track_filenames(watch.id)
             .await
             .map_err(|error| error.to_string())?;
-        let new_tracks = new_tracks(&tracks, &known);
+        let new_tracks = self
+            .split_new_tracks(watch, &tracks, &known, initial)
+            .await?;
 
         // 4. Drop the failing ones still waiting for their next try.
         let failures = self
@@ -258,6 +315,163 @@ impl MonitorEngine {
             Err(error) => Err(error.to_string()),
         }
     }
+
+    /// The tracks of *tracks* the watch does not already hold, linking a new
+    /// track the library already holds instead of downloading it
+    /// (`monitor/core.py:_split_new_tracks`).
+    ///
+    /// With *Overwrite existing files* off, a new track the library already
+    /// holds is recorded for the watch as [`OUTCOME_LINKED`] (`_library_file_for`)
+    /// by its Spotify id in the track index, else as the same song under another
+    /// id (`_same_song_in_library`). Any remaining track is returned to download.
+    async fn split_new_tracks(
+        &self,
+        watch: &MonitoredPlaylist,
+        tracks: &[Song],
+        known: &HashMap<String, Option<String>>,
+        initial: bool,
+    ) -> Result<Vec<Song>, String> {
+        let link_existing = !self.settings.flag("overwrite_existing_files", true);
+        let ctx = self.library_context();
+        let mut new_tracks: Vec<Song> = Vec::new();
+        let mut linked = 0usize;
+        // The library by song, read once per check and only when needed.
+        let mut songs: Option<LibrarySongs> = None;
+        for track in tracks {
+            if track.song_id.trim().is_empty() || known.contains_key(&track.song_id) {
+                continue;
+            }
+            let mut existing = if link_existing {
+                library_file_for(&self.track_index, &ctx, track).await?
+            } else {
+                None
+            };
+            if existing.is_none() && link_existing {
+                if songs.is_none() {
+                    songs = Some(self.library_songs(&ctx).await);
+                }
+                if let Some(songs) = &songs {
+                    existing = same_song_in_library(&self.track_index, &ctx, track, songs).await?;
+                }
+            }
+            let Some(existing) = existing else {
+                new_tracks.push(track.clone());
+                continue;
+            };
+            self.store
+                .mark_downloaded(
+                    watch.id,
+                    &track.song_id,
+                    Some(&existing),
+                    Some(OUTCOME_LINKED),
+                    "",
+                    initial,
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            linked += 1;
+        }
+        if linked > 0 {
+            tracing::info!(
+                watch = %watch.name,
+                count = linked,
+                "linked tracks already in the library"
+            );
+        }
+        Ok(new_tracks)
+    }
+
+    /// The library context a check links against: the download, slskd and extra
+    /// roots and the track index (`monitor/core.py:_locate`).
+    fn library_context(&self) -> LibraryContext {
+        let settings = self.settings.all();
+        library_context_from_state(
+            self.download_dir.clone(),
+            &settings,
+            Some(self.track_index.clone()),
+            None,
+            HashSet::new(),
+            HashSet::new(),
+        )
+    }
+
+    /// The library's files by song, read off the listing
+    /// (`monitor/core.py:_library_songs`).
+    async fn library_songs(&self, ctx: &LibraryContext) -> LibrarySongs {
+        let rows: Vec<SongRow> = list_library_entries(ctx, true, None)
+            .await
+            .into_iter()
+            .map(|entry| SongRow {
+                file: entry.file,
+                artist: entry.artist,
+                title: entry.title,
+                duration: entry.duration,
+                isrc: entry.isrc,
+            })
+            .collect();
+        LibrarySongs::from_rows(&rows)
+    }
+}
+
+/// Resolve a stored library key to an on-disk file (`monitor/core.py:_locate`).
+fn locate_in(ctx: &LibraryContext, stored: &str) -> Option<PathBuf> {
+    locate_library_file(
+        stored,
+        &ctx.download_dir,
+        ctx.slskd_dir.as_deref(),
+        &ctx.extra_dirs,
+    )
+}
+
+/// The library file already holding *track* per the track index, or `None` —
+/// forgetting an entry whose file is gone everywhere
+/// (`monitor/core.py:_library_file_for`). The configured external folders count
+/// (an `ext/…` entry is found there, not forgotten as missing).
+async fn library_file_for(
+    track_index: &TrackIndex,
+    ctx: &LibraryContext,
+    track: &Song,
+) -> Result<Option<String>, String> {
+    let Some(tid) = normalize_spotify_track_id(track) else {
+        return Ok(None);
+    };
+    let stored = track_index
+        .lookup(&tid)
+        .await
+        .map_err(|error| error.to_string())?;
+    let Some(stored) = stored else {
+        return Ok(None);
+    };
+    if locate_in(ctx, &stored).is_some() {
+        return Ok(Some(stored));
+    }
+    let _ = track_index.forget(&tid).await;
+    Ok(None)
+}
+
+/// The library file holding *track* under another id: the same song key and
+/// length, else the same ISRC (`monitor/core.py:_same_song_in_library`). The
+/// file is then indexed under *track*'s Spotify id too, so the next sweep (and
+/// the playlist catalog) finds it straight away.
+async fn same_song_in_library(
+    track_index: &TrackIndex,
+    ctx: &LibraryContext,
+    track: &Song,
+    songs: &LibrarySongs,
+) -> Result<Option<String>, String> {
+    let artists: Vec<String> = if track.artists.is_empty() {
+        vec![track.artist.clone()]
+    } else {
+        track.artists.clone()
+    };
+    let Some(found) = songs.find(&artists, &track.name, track.duration as f64, "") else {
+        return Ok(None);
+    };
+    let Some(full) = locate_in(ctx, &found) else {
+        return Ok(None);
+    };
+    let _ = track_index.register_song(track, &found, Some(&full)).await;
+    Ok(Some(found))
 }
 
 impl WatchEngine for MonitorEngine {
@@ -281,19 +495,10 @@ impl WatchEngine for MonitorEngine {
     fn check(&self, watch: &MonitoredPlaylist) -> EngineFuture<'_> {
         // The future borrows `self` only: the watch is taken by value so the
         // returned future lives as long as the engine, as the trait requires.
+        // `check_now` guards against a manual check already running.
         let watch = watch.clone();
-        Box::pin(self.check_watch_owned(watch))
+        Box::pin(self.check_now(watch))
     }
-}
-
-/// The tracks of *tracks* the watch does not already hold: a track with no id is
-/// dropped, one the watch recorded is skipped (`_split_new_tracks`).
-fn new_tracks(tracks: &[Song], known: &HashMap<String, Option<String>>) -> Vec<Song> {
-    tracks
-        .iter()
-        .filter(|track| !track.song_id.is_empty() && !known.contains_key(&track.song_id))
-        .cloned()
-        .collect()
 }
 
 /// The tracks of *tracks* that are not waiting for their next try
@@ -311,6 +516,8 @@ fn without_waiting(tracks: Vec<Song>, waiting: &HashMap<String, DateTime<Utc>>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use downtify_db::backend::DatabaseSettings;
+    use downtify_db::pool::Db;
 
     fn song(id: &str) -> Song {
         serde_json::from_value(json!({
@@ -330,29 +537,120 @@ mod tests {
         .unwrap()
     }
 
-    fn known(pairs: &[(&str, Option<&str>)]) -> HashMap<String, Option<String>> {
-        pairs
-            .iter()
-            .map(|(id, file)| (id.to_string(), file.map(str::to_string)))
-            .collect()
+    fn spotify_song(id: &str, name: &str, artist: &str) -> Song {
+        Song {
+            song_id: id.to_string(),
+            name: name.to_string(),
+            artists: vec![artist.to_string()],
+            artist: artist.to_string(),
+            duration: 200,
+            ..Song::default()
+        }
     }
 
-    #[test]
-    fn a_track_the_watch_already_holds_is_not_new() {
-        let tracks = vec![song("a"), song("b"), song("c")];
-        let found = new_tracks(&tracks, &known(&[("b", Some("Artist - Song b.mp3"))]));
+    /// A fresh track index and a temp library directory to resolve against.
+    async fn temp_index(tag: &str) -> (TrackIndex, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "downtify-monitor-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::new(DatabaseSettings::resolve(dir.clone(), |_| None).unwrap());
+        let index = TrackIndex::new(db);
+        index.ensure_schema().await.unwrap();
+        (index, dir)
+    }
+
+    #[tokio::test]
+    async fn an_index_hit_on_an_existing_file_is_linked() {
+        let (index, dir) = temp_index("linked").await;
+        let file = dir.join("Coldplay").join("Fix You.mp3");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"x").unwrap();
+        let ctx = LibraryContext::new(&dir);
+        let id = "4uLU6hMCjMI75M1A2tKUQC";
+        index
+            .register(id, "Coldplay/Fix You.mp3", None)
+            .await
+            .unwrap();
+        let track = spotify_song(id, "Fix You", "Coldplay");
         assert_eq!(
-            found.iter().map(|t| t.song_id.as_str()).collect::<Vec<_>>(),
-            ["a", "c"]
+            library_file_for(&index, &ctx, &track)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("Coldplay/Fix You.mp3")
         );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn a_track_without_an_id_is_left_out() {
-        let tracks = vec![song("a"), song("")];
-        let found = new_tracks(&tracks, &HashMap::new());
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].song_id, "a");
+    #[tokio::test]
+    async fn an_index_hit_whose_file_is_gone_is_forgotten() {
+        let (index, dir) = temp_index("forgotten").await;
+        let ctx = LibraryContext::new(&dir);
+        let id = "4uLU6hMCjMI75M1A2tKUQC";
+        index.register(id, "Coldplay/Gone.mp3", None).await.unwrap();
+        let track = spotify_song(id, "Gone", "Coldplay");
+        assert!(
+            library_file_for(&index, &ctx, &track)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // The dead entry was dropped from the index.
+        assert!(index.lookup(id).await.unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_same_song_under_another_id_is_linked_and_indexed() {
+        let (index, dir) = temp_index("same-song").await;
+        let file = dir.join("Coldplay").join("Fix You.mp3");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"x").unwrap();
+        let ctx = LibraryContext::new(&dir);
+        let songs = LibrarySongs::from_rows(&[SongRow {
+            file: "Coldplay/Fix You.mp3".into(),
+            artist: "Coldplay".into(),
+            title: "Fix You".into(),
+            duration: 200.0,
+            isrc: String::new(),
+        }]);
+        let id = "4uLU6hMCjMI75M1A2tKUQC";
+        let track = spotify_song(id, "Fix You (Remastered)", "Coldplay");
+        let found = same_song_in_library(&index, &ctx, &track, &songs)
+            .await
+            .unwrap();
+        assert_eq!(found.as_deref(), Some("Coldplay/Fix You.mp3"));
+        // Indexed under the new id, so the next sweep finds it by id.
+        assert_eq!(
+            index.lookup(id).await.unwrap().as_deref(),
+            Some("Coldplay/Fix You.mp3")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_same_song_whose_file_is_gone_is_not_linked() {
+        let (index, dir) = temp_index("same-gone").await;
+        let ctx = LibraryContext::new(&dir);
+        let songs = LibrarySongs::from_rows(&[SongRow {
+            file: "Coldplay/Gone.mp3".into(),
+            artist: "Coldplay".into(),
+            title: "Fix You".into(),
+            duration: 200.0,
+            isrc: String::new(),
+        }]);
+        let track = spotify_song("4uLU6hMCjMI75M1A2tKUQC", "Fix You", "Coldplay");
+        assert!(
+            same_song_in_library(&index, &ctx, &track, &songs)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

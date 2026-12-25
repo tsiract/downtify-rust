@@ -15,6 +15,7 @@
 use downtify_db::{AnyRow, Backend, Conn, Db, Result as DbResult, StoreGroup, Value};
 
 use crate::artist_release_store::ArtistReleaseStore;
+use crate::download_policy::DownloadPolicy;
 use crate::watch::{ALL_RELEASE_TYPES, KIND_PLAYLIST, MonitoredPlaylist};
 use crate::watch_history::WatchHistoryStore;
 
@@ -78,6 +79,7 @@ pub struct MonitorStore {
     db: Db,
     history: WatchHistoryStore,
     releases: ArtistReleaseStore,
+    policy: DownloadPolicy,
 }
 
 /// The fields [`MonitorStore::update_playlist`] may change, each `None` when
@@ -120,6 +122,7 @@ impl MonitorStore {
         MonitorStore {
             history: WatchHistoryStore::new(db.clone()),
             releases: ArtistReleaseStore::new(db.clone()),
+            policy: DownloadPolicy::new(db.clone()),
             db,
         }
     }
@@ -139,6 +142,12 @@ impl MonitorStore {
         &self.releases
     }
 
+    /// The automatic-download exclusions and their cumulative budgets
+    /// (`CAP-11`, `API-28`).
+    pub fn download_policy(&self) -> &DownloadPolicy {
+        &self.policy
+    }
+
     /// Create the tables when they are missing.
     ///
     /// On the server backend the schema comes from the migrations, so only the
@@ -148,7 +157,8 @@ impl MonitorStore {
             self.conn().await?.execute_script(SQLITE_SCHEMA).await?;
         }
         self.history.ensure_schema().await?;
-        self.releases.ensure_schema().await
+        self.releases.ensure_schema().await?;
+        self.policy.ensure_schema().await
     }
 
     /// Add a watch and return it.

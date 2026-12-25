@@ -181,6 +181,23 @@ mod tests {
         assert!(parse_playlist_url("").is_none());
     }
 
+    /// Mirrors `tests/test_youtube_music_sources.py::test_parse_playlist_url_covers_both_services`.
+    #[test]
+    fn a_youtube_music_playlist_url_carries_its_id_and_a_handle_is_not_one() {
+        // The suite's URL carries a share `si=` param.
+        assert_eq!(
+            parse_playlist_url(
+                "https://music.youtube.com/playlist?list=PLx6XKQDAhfWZ4vxtvdmpkDKUnR2omdAdr&si=icIkqaRdB2014lcl"
+            ),
+            Some((
+                SOURCE_YOUTUBE_MUSIC,
+                "PLx6XKQDAhfWZ4vxtvdmpkDKUnR2omdAdr".to_string(),
+            )),
+        );
+        // A YouTube Music artist handle is not a playlist.
+        assert!(parse_playlist_url("https://music.youtube.com/@x").is_none());
+    }
+
     #[test]
     fn a_deezer_key_is_unwrapped_for_the_read() {
         assert_eq!(deezer_id("deezer:playlist:908622995"), "908622995");

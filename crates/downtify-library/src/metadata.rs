@@ -381,4 +381,57 @@ mod tests {
         assert_eq!(entry.size, 0);
         assert!(!entry.has_cover);
     }
+
+    // ---- `tests/test_explicit.py` (mirror) ----
+
+    fn tag_with(key: ItemKey, value: &str) -> Tag {
+        use lofty::tag::{ItemValue, TagItem, TagType};
+        let mut tag = Tag::new(TagType::Id3v2);
+        tag.insert_unchecked(TagItem::new(key, ItemValue::Text(value.to_string())));
+        tag
+    }
+
+    #[test]
+    fn only_explicit_values_count_when_read_back() {
+        // Mirrors `test_only_explicit_values_count`: `1` and the older `4`
+        // mark the file; `2` is "clean" and `0` says nothing.
+        let advisory = |value: &str| {
+            read_explicit(&tag_with(ItemKey::Unknown(ADVISORY_TAG.to_string()), value))
+        };
+        assert!(advisory("1"));
+        assert!(advisory("4"));
+        assert!(!advisory("2"));
+        assert!(!advisory("0"));
+        // A different key leaves the file unmarked.
+        assert!(!read_explicit(&tag_with(
+            ItemKey::Unknown("SOMETHING ELSE".to_string()),
+            "1"
+        )));
+    }
+
+    #[test]
+    fn the_advisory_is_read_from_the_itunes_key_and_the_mp4_atom() {
+        // `read_explicit` reads the iTunes advisory text (the ID3
+        // `TXXX:ITUNESADVISORY` frame, loftily `ParentalAdvisory`) and the MP4
+        // `rtng` atom alike.
+        assert!(read_explicit(&tag_with(ItemKey::ParentalAdvisory, "1")));
+        assert!(read_explicit(&tag_with(
+            ItemKey::Unknown(MP4_ADVISORY_ATOM.to_string()),
+            "1"
+        )));
+        assert!(!read_explicit(&tag_with(ItemKey::ParentalAdvisory, "2")));
+    }
+
+    #[test]
+    fn a_missing_or_unreadable_file_is_not_explicit() {
+        // Mirrors `test_a_missing_or_unreadable_file_is_not_explicit`.
+        assert!(!read_audio_metadata(Path::new("/no/such/file.mp3")).explicit);
+
+        let broken =
+            std::env::temp_dir().join(format!("downtify-broken-{}.flac", std::process::id()));
+        std::fs::write(&broken, b"not audio").expect("write the broken file");
+        let explicit = read_audio_metadata(&broken).explicit;
+        let _ = std::fs::remove_file(&broken);
+        assert!(!explicit);
+    }
 }

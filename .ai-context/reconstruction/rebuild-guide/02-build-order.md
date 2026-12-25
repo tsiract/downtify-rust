@@ -212,6 +212,77 @@ limited to 20 per 300 s; `getOpenSubsonicExtensions` is the only public method.
 Evidence: `.ai-context/reconstruction/api-contracts/15-subsonic.md:97-155`,
 `.ai-context/reconstruction/known-deviations.md:21-32`.
 
+**Status (2026-12-25).** **Built — the client-parity gaps below are now closed
+except `RG-SUB-08`.** The
+bridge exists: `crates/downtify-server/src/subsonic/` (`index`/`params`/`protocol`/
+`service`/`views`, ~2.7k lines) plus `crates/downtify-server/src/routes/subsonic.rs`
+(~2.5k lines), mounted at `crates/downtify-server/src/lib.rs:407`
+(`.merge(routes::subsonic::router())`). It answers `/rest/<method>`, carries the
+`API-31` method set, bridges the share family onto the app's public-playlist
+sharing (`RG-SUB-03`), and stubs only the podcast/radio/video families to empty
+objects (per the contract). The `RG-SUB-*` rows below record the client-parity
+work; the only Subsonic-adjacent code *outside* the bridge is the app-password
+creation endpoint (`POST /api/auth/subsonic`) in
+`crates/downtify-server/src/routes/auth.rs`.
+
+**Client-driven gaps (a real client needs more than the original).** The contract
+above (`API-31`, `api-contracts/15-subsonic.md`) records what the **original Python
+server** implemented. A first-party Subsonic/OpenSubsonic client — **Substreamer**
+(React Native; cloned for reference at `~/Projects/substreamer`) — exercises the
+surface more fully, so the rebuild MUST also close these gaps. Each row is a TODO
+for `RG-STEP-09`; the `RG-SUB-*` ids are the tracking handles.
+
+| ID | Gap | What the client does | Evidence |
+| --- | --- | --- | --- |
+| `RG-SUB-01` | `updatePlaylist` ignores `public` / `comment` | The playlist Public/Private toggle calls `updatePlaylist({ name, comment, public })`; the `API-31-33` contract documents only add / remove / rename, so the flag is a no-op and a shared playlist never becomes visible to other users. A `public=true` set here MUST update the **same authoritative visibility** the native web surface reads (`DEV-16`). | `substreamer/src/services/subsonicService.ts:874-886`; `substreamer/src/screens/playlist-detail.tsx:368-375` |
+| `RG-SUB-02` | `getPlaylists` shows only the caller's (all, for an admin) | Public playlists owned by other users are never listed, so "make public" has no observable effect for peers. Align with the web-app sharing surface (`API-09`) — note the **native web surface also fails to show a public playlist to another ordinary user** (`DEV-16`), so the fix is one authoritative visibility store shared by both surfaces. | `15-subsonic.md` `API-31-30`; `subsonicService.ts:816-822`; `known-deviations.md` `DEV-16` |
+| `RG-SUB-03` | Share family stubbed to empty | The spec stubs `getShares` to `{}` and has no `createShare` / `updateShare` / `deleteShare`; the client's Shares screen and Create/Edit-share sheets rely on real Subsonic `share` objects — bridge them to the app's own sharing store. | `15-subsonic.md` `API-31-51` / `Q-3`; `subsonicService.ts:1266-1335`; `serverCapabilityService.ts` (`shares`) |
+| `RG-SUB-04` | OpenSubsonic extensions incomplete | The spec advertises only `apiKeyAuthentication`, `formPost`, `songLyrics`. The client also uses `playQueueByIndex` (`getPlayQueueByIndex` / `savePlayQueueByIndex`), `playbackReport` (`reportPlayback`) and `transcodeOffset` (`getTranscodeDecision` / `getTranscodeStream`) for cross-device resume. Implement + advertise them. | `substreamer/modules/subsonic-api/src/index.ts:327-430` |
+| `RG-SUB-05` | `getUser` roles drive the client's admin/share UI | The client reads `user.adminRole` / `user.shareRole` and gates Scan and Share on them; ensure both are emitted (and that the UI degrades when absent). | `subsonicService.ts:985-996`; `serverCapabilityService.ts` (`canUserScan`, `canUserShare`) |
+| `RG-SUB-06` | `getLyricsBySongId` unreachable for `type="downtify"` | The client's `structuredLyrics` capability keys off server type / API version, not the extension list; `downtify` is unknown and the 1.16.x classic set omits it, so the client falls back to classic `getLyrics`. Guarantee a populated classic `getLyrics`, and consider surfacing structured lyrics so synced lyrics are used. | `serverCapabilityService.ts:26-30,42-61`; `subsonicService.ts:540-594` |
+| `RG-SUB-07` | `changePassword` answers `NOT_AUTHORIZED` | The contract keeps account management in the web app (`API-31-47`); confirm the client's account screen degrades gracefully (it does today — the call just returns false). | `15-subsonic.md` `API-31-47`; `subsonicService.ts:939-948` |
+| `RG-SUB-08` | Podcasts / internet-radio / video bridges | The spec stubs `getPodcasts` / `getNewestPodcasts` / `getInternetRadioStations` / `getVideos` to empty objects though the web app has podcasts (`API-12`) and music videos. The client SDK supports all three (and gates radio on `internetRadioCrud`). Lower priority: the client surfaces none of them in its UI today. | `15-subsonic.md` `API-31-19`,`API-31-51`; `serverCapabilityService.ts` (`internetRadioCrud`) |
+| `RG-SUB-09` | `createPlaylist` collides on a **global** name | Playlist names are keyed globally (`DEV-15`), so a user cannot create a playlist whose name another user already holds; the failed call answers **HTTP 200 + in-body failed status** (`DEV-02`), which the client reads as **success** and then shows nothing. | `15-subsonic.md` `API-31-32`; `known-deviations.md` `DEV-15`/`DEV-02`; `subsonicService.ts` (`createPlaylist` / `updatePlaylistDetails`) |
+| `RG-SUB-10` | Playlist listings omit `owner`, so a sharee can delete | The client gates edit/delete on the playlist's `owner`; a **missing** `owner` is treated as "mine", so a playlist shared via Downtify shows a **delete** action to the sharee. Emit `owner` on every playlist **and** enforce `deletePlaylist`/`updatePlaylist` owner-only server-side. A non-owner's `deletePlaylist` is downgraded to a **leave** (drop from that caller's `shared_with_me` only) and recorded as an attributable activity entry so the owner sees **which** user left (`DEV-17` refinement; `SEC-AUTH-10d`, `SEC-12f`). | `known-deviations.md` `DEV-17`; `15-subsonic.md` `API-31-30`/`API-31-34`; `substreamer/src/screens/playlist-detail.tsx:266-270` |
+| `RG-SUB-11` | A public playlist's leave is written back as an enumerated `shared` list | Removing a `public` playlist on the caller's side must **not** change the playlist's visibility or enumerate its members; it is a per-user opt-out (`followed:false` / *Show public playlists*), never a non-owner `PUT /visibility`. A `public` playlist MUST stay visible to users added **later**. | `known-deviations.md` `DEV-18`; `13-mobile-api.md` `API-20-13`/`API-20-14`; `07-playlists.md` `API-09-13` |
+
+**Client-gap status (2026-12-25).** **Closed:** `RG-SUB-01` (`updatePlaylist`
+honours `public`, writing the authoritative visibility through
+`playlists::set_public`), `RG-SUB-02` (`getPlaylists`/`getPlaylist` read the one
+shared listing, so a peer sees another's public playlist), `RG-SUB-03` (a
+Subsonic **share** is a Downtify **public playlist** — `createShare`/`deleteShare`
+flip the authoritative visibility, `getShares` lists the caller's public ones,
+`updateShare` acknowledges, and the share `url` is the app's playlist page),
+`RG-SUB-04` (`getPlayQueueByIndex`/`savePlayQueueByIndex` implemented and
+advertised; `reportPlayback` acknowledged; `transcodeOffset` left
+acknowledged-only), `RG-SUB-05` (`getUser` emits `adminRole` and `shareRole`),
+`RG-SUB-06` (classic `getLyrics` is populated), `RG-SUB-07` (`changePassword`
+answers `NOT_AUTHORIZED`), `RG-SUB-09` (per-owner create refusal), and
+`RG-SUB-10`/`RG-SUB-11` (a non-owner's `deletePlaylist` is a self-scoped
+**leave** that never rewrites visibility). **Open:** `RG-SUB-08` (podcast /
+internet radio / video bridges — lower priority; the client surfaces none of
+them). Evidence (rebuild): `crates/downtify-server/src/routes/subsonic.rs`,
+`crates/downtify-server/src/routes/playlists.rs` (`set_public`, `leave_named`).
+
+**Observed workaround (maintainer report, 2026-12-24 — unverified).** Turning a
+playlist into an **album** makes it appear in a client's **Recently Added**
+(`getAlbumList2 type=newest`) — the maintainer leans on this to surface playlists
+in Substreamer while `RG-SUB-01`/`RG-SUB-02` are open. This is an **emergent
+semantics mismatch** (playlists masquerading as albums), not intended contract;
+`RG-STEP-09` must decide the playlist↔album projection explicitly. See
+`api-contracts/15-subsonic.md` → "Observed client workaround" and `Q-5`.
+
+**Not gaps (dependencies of `RG-STEP-09`).** The following are already in the
+`API-31` contract and only need building, not extending: `ping`, `getLicense`,
+`getOpenSubsonicExtensions`, `tokenInfo`, `getScanStatus` / `startScan`,
+`getMusicFolders` / `getIndexes` / `getMusicDirectory`, `getArtists` / `getArtist`
+/ `getAlbum` / `getSong`, `getGenres`, `getArtistInfo2` / `getAlbumInfo2`,
+`getSimilarSongs2`, `getTopSongs`, `getAlbumList2`, `getRandomSongs`,
+`getSongsByGenre`, `getNowPlaying`, `getStarred2`, `search` / `search2` /
+`search3`, `createPlaylist`, `stream`, `download`, `getCoverArt`, `getLyrics`,
+`getLyricsBySongId`, `star` / `unstar`, `setRating`, `scrobble`, `getUser` /
+`getUsers`, `getPlayQueue` / `savePlayQueue`.
+
 ---
 
 ### `RG-STEP-10` — Observability, operations, integrations
@@ -254,10 +325,14 @@ and the Rust module, with no hand-edited literal drifting from the JSON. Evidenc
 `.ai-context/reconstruction/target-architecture/08-frontend-target-and-migration-path.md`
 (`TA-813`).
 
-**Status (2026-12-24).** **Open — Rust side.** The frontend half is complete
-(`TA-813`; `DEV-14` resolved on the Vue side). This step is the Rust work the
-maintainers asked to be recorded as `RG-STEP-{NN}`; it MUST NOT be started by
-editing `.rs` files from the frontend task — it is a discrete server task.
+**Status (2026-12-25).** **Done.** The frontend half was completed earlier
+(`TA-813`; `DEV-14` resolved on the Vue side). The Rust half now builds every API
+route through `routes::api_path`, which prefixes the generated
+`config::server::API_PREFIX`, and tests pin the generated
+`HEALTH_PATH` / `VERSION_PATH` / `CHECK_UPDATE_PATH` / `WS_PATH` to it;
+`GET /api/health` reports `config::app::VERSION`. Follow-up: the request-time
+rule tables (`library_only.rs`, `etag.rs`, `core::scopes`) still match literal
+`/api/…` and would need to be made runtime-built if the prefix moved.
 
 ## Compatibility & deviations
 
@@ -272,13 +347,19 @@ editing `.rs` files from the frontend task — it is a discrete server task.
   `RG-STEP-11` requires the Rust server to read the generated constants, so a
   single edit to `config/downtify.config.json` moves the API prefix, the WS path
   and the version on the backend and (via the hydrated TS module, `TA-813`) on the
-  frontend together. The frontend half is done; the Rust half is `RG-STEP-11`
-  (**open**). Evidence:
+  frontend together. Both halves are done: the frontend hydrates the generated
+  TS module and the Rust server builds its routes through
+  `routes::api_path` off the generated constants. Evidence:
   `.ai-context/reconstruction/target-architecture/08-frontend-target-and-migration-path.md`
   (`TA-813`), `frontend/src/config.ts:31-44`.
 - **The monitor never gives up.** `RG-STEP-08`'s backoff is a deliberate
   never-permanently-fail policy; a rebuild MUST NOT add a give-up cap. Evidence:
   `.ai-context/reconstruction/failure-behavior.md:101-106`.
+- **Progress lives in `.checkpoint.md`.** The acting session MUST keep the
+  remaining work — the open `RG-STEP-*`, the `RG-SUB-01`…`RG-SUB-11` gaps, the
+  `UP-*` guards, and the `RG-VER-16` Python-parity ledger — up to date in the
+  git-ignored `.checkpoint.md` at the repo root. Evidence:
+  `rebuild-guide/06-python-test-parity.md`, `rebuild-guide/04-verification-and-acceptance.md` `RG-VER-16`.
 - **The external tools stay external.** yt-dlp/ffmpeg/Deno remain subprocesses
   under the rebuild (PROPOSED decision, not observed); their version pinning and
   self-repair path MUST be reproduced. Evidence:
