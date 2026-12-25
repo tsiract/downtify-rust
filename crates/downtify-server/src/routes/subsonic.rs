@@ -464,11 +464,19 @@ async fn dispatch_json(call: &Call<'_>, name: &str) -> Result<Value, SubsonicErr
             ))
         }
 
-        // Music videos.
+        // Music videos. Downtify saves a music video beside its song
+        // (`downtify/downloads/music_video.py`) but never exposes one through
+        // Subsonic, so the legacy build answers an empty list
+        // (`downtify/web/routes/subsonic.py:671`, `getVideos`). Mirror that.
         "getVideos" => Ok(json!({"videos": {}})),
         // Bookmarks.
         "getBookmarks" => Ok(json!({"bookmarks": {}})),
-        // What Downtify does not have through Subsonic.
+        // What Downtify does not have through Subsonic. These are empty on
+        // purpose in the legacy build too (`downtify/web/routes/subsonic.py:1773`
+        // `getPodcasts`, `:1778` `getNewestPodcasts`, `:1783`
+        // `getInternetRadioStations`), because the podcast and internet-radio
+        // features are never bridged to Subsonic. The empty answer is the
+        // reference behavior, not an unfinished stub.
         "getPodcasts" => Ok(json!({"podcasts": {}})),
         "getNewestPodcasts" => Ok(json!({"newestPodcasts": {}})),
         "getInternetRadioStations" => Ok(json!({"internetRadioStations": {}})),
@@ -2082,7 +2090,11 @@ async fn save_play_queue_by_index(call: &Call<'_>) -> Result<Value, SubsonicErro
 
 // ── Users ─────────────────────────────────────────────────────────────────
 
-/// A Subsonic user view (`_user`).
+/// A Subsonic user view (`_user`). The `false` roles are the values the legacy
+/// build reports (`downtify/web/routes/subsonic.py:1672` `podcastRole`, `:1676`
+/// `videoConversionRole`, plus `commentRole`/`jukeboxRole`/`shareRole`):
+/// Downtify has no Subsonic podcast, music-video, comment, jukebox or share
+/// surface, so they are parity values rather than unfinished stubs.
 fn user_view(user: &PublicUser) -> Value {
     let admin = user.role == ROLE_ADMIN;
     json!({
