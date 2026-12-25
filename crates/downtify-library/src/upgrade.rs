@@ -15,20 +15,26 @@
 //!
 //! This module holds the parts that need no I/O — the category table, the
 //! options a request is clamped into, what counts as a finding and the scan
-//! summary — so they can be reasoned about and tested on their own. The queue
-//! itself lives in `downtify-db` (`library_upgrade`); the file work and the
-//! run loop follow in the runner slice.
+//! summary — plus the safe file replacement every write goes through: work on
+//! a copy beside the original, verify it, and only then move it into place.
+//! The queue itself lives in `downtify-db` (`library_upgrade`); the per-track
+//! work and the run loop follow in the runner slice.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use serde_json::{Map, Value as Json, json};
 
+use lofty::file::AudioFile;
+
+use downtify_core::paths::locate_library_file;
 use downtify_db::JobInput;
 use downtify_tagging::cover::{ARTWORK_SOURCES, PREFERENCE_HIGHEST};
 
 use crate::catalog::Entry;
-use crate::library_context::UPGRADE_STAGING_MARKER;
+use crate::library_context::{LibraryContext, UPGRADE_STAGING_MARKER};
 
 // ── Categories ────────────────────────────────────────────────────────
 /// Replace a cover smaller than the target with the largest one a source has.
@@ -378,6 +384,122 @@ pub fn staging_path(path: &Path) -> PathBuf {
     }
 }
 
+/// How far a rewritten file's duration may drift from the original before it
+/// is rejected. Tag writes don't touch audio, so this only catches a
+/// truncated or corrupted copy.
+pub const DURATION_TOLERANCE_SECONDS: f64 = 2.0;
+
+/// The length of the audio in `path`, in seconds, or `0.0` when it can't be
+/// read (Python `_audio_length`: a file the tag reader can't open reports no
+/// length).
+pub fn audio_length(path: &Path) -> f64 {
+    match lofty::read_from_path(path) {
+        Ok(tagged) => tagged.properties().duration().as_secs_f64(),
+        Err(_) => 0.0,
+    }
+}
+
+/// A rewritten file must still be readable audio of the same length
+/// (Python `_verify_replacement`): a missing or empty copy, or one whose
+/// length has drifted past [`DURATION_TOLERANCE_SECONDS`], is rejected.
+pub fn verify_replacement(staged: &Path, expected_seconds: f64) -> bool {
+    match std::fs::metadata(staged) {
+        Ok(meta) if meta.len() > 0 => {}
+        _ => return false,
+    }
+    let length = audio_length(staged);
+    if length <= 0.0 {
+        return false;
+    }
+    if expected_seconds <= 0.0 {
+        return true;
+    }
+    (length - expected_seconds).abs() <= DURATION_TOLERANCE_SECONDS
+}
+
+/// The working copy an upgrade writes into: where it came from, the
+/// timestamps to restore on commit, and the original's length to check the
+/// copy against (Python `_Staged`).
+#[derive(Debug, Clone)]
+pub struct Staged {
+    /// The library file being upgraded.
+    pub original: PathBuf,
+    /// The working copy beside it (see [`staging_path`]).
+    pub staged: PathBuf,
+    /// The original's modification time, restored on commit.
+    pub modified: Option<SystemTime>,
+    /// The original's access time, restored on commit.
+    pub accessed: Option<SystemTime>,
+    /// The original's audio length, in seconds, to verify the copy against.
+    pub duration: f64,
+}
+
+/// Copy `path` beside itself to work on (Python `_stage`): the original stays
+/// untouched until [`commit`] verifies the copy and moves it into place.
+pub fn stage(path: &Path) -> io::Result<Staged> {
+    let staged = staging_path(path);
+    std::fs::copy(path, &staged)?;
+    let meta = std::fs::metadata(path)?;
+    Ok(Staged {
+        original: path.to_path_buf(),
+        staged,
+        modified: meta.modified().ok(),
+        accessed: meta.accessed().ok(),
+        duration: audio_length(path),
+    })
+}
+
+/// Swap the working copy in, or throw it away if it doesn't verify
+/// (Python `_commit`). The original's timestamp is kept: the Library sorts
+/// "recently added" by it, and an upgrade is not a new download.
+pub fn commit(staged: &Staged) -> bool {
+    if !verify_replacement(&staged.staged, staged.duration) {
+        tracing::warn!(
+            file = %staged.original.display(),
+            "library upgrade: staged copy failed verification"
+        );
+        discard(staged);
+        return false;
+    }
+    if std::fs::rename(&staged.staged, &staged.original).is_err() {
+        discard(staged);
+        return false;
+    }
+    restore_times(&staged.original, staged.accessed, staged.modified);
+    true
+}
+
+/// Throw the working copy away, leaving the original untouched
+/// (Python `_discard`).
+pub fn discard(staged: &Staged) {
+    let _ = std::fs::remove_file(&staged.staged);
+}
+
+/// Put the original timestamps back after the swap; a failure to do so is
+/// ignored, as the file itself is already correct.
+fn restore_times(path: &Path, accessed: Option<SystemTime>, modified: Option<SystemTime>) {
+    let mut times = std::fs::FileTimes::new();
+    if let Some(accessed) = accessed {
+        times = times.set_accessed(accessed);
+    }
+    if let Some(modified) = modified {
+        times = times.set_modified(modified);
+    }
+    if let Ok(file) = std::fs::File::options().write(true).open(path) {
+        let _ = file.set_times(times);
+    }
+}
+
+/// Resolve a stored path to the file on disk (Python `resolve_track`).
+pub fn resolve_track(stored_path: &str, ctx: &LibraryContext) -> Option<PathBuf> {
+    locate_library_file(
+        stored_path,
+        &ctx.download_dir,
+        ctx.slskd_dir.as_deref(),
+        &ctx.extra_dirs,
+    )
+}
+
 // ── Small helpers ─────────────────────────────────────────────────────
 /// `payload.get(key)` folded to an int, clamped to `[low, high]` (Python's
 /// `_int`: a missing, non-numeric or null value falls back to `default`).
@@ -633,5 +755,153 @@ mod tests {
             staged.file_name().unwrap().to_string_lossy().to_string(),
             format!("a{UPGRADE_STAGING_MARKER}.mp3")
         );
+    }
+
+    // ── Safe file replacement ──────────────────────────────────────────
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "downtify-upgrade-{tag}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            TempDir(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A PCM WAV of `seconds` of silence the tag reader can measure.
+    fn write_wav(path: &Path, seconds: f64) {
+        let sample_rate: u32 = 44_100;
+        let channels: u16 = 2;
+        let bits: u16 = 16;
+        let byte_rate = sample_rate * u32::from(channels) * u32::from(bits) / 8;
+        let block_align = channels * bits / 8;
+        let data_len = (byte_rate as f64 * seconds).round() as u32;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+        bytes.extend_from_slice(b"WAVE");
+        bytes.extend_from_slice(b"fmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&channels.to_le_bytes());
+        bytes.extend_from_slice(&sample_rate.to_le_bytes());
+        bytes.extend_from_slice(&byte_rate.to_le_bytes());
+        bytes.extend_from_slice(&block_align.to_le_bytes());
+        bytes.extend_from_slice(&bits.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_len.to_le_bytes());
+        bytes.resize(bytes.len() + data_len as usize, 0);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, &bytes).unwrap();
+    }
+
+    fn set_mtime(path: &Path, stamp: SystemTime) {
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(stamp))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_missing_or_empty_copy_is_rejected() {
+        let temp = TempDir::new("verify");
+        let missing = temp.0.join("missing.wav");
+        assert_eq!(audio_length(&missing), 0.0);
+        assert!(!verify_replacement(&missing, 0.0));
+
+        let empty = temp.0.join("empty.wav");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(!verify_replacement(&empty, 0.0));
+    }
+
+    #[test]
+    fn a_copy_of_the_same_length_is_accepted_within_tolerance() {
+        let temp = TempDir::new("tolerance");
+        let track = temp.0.join("a.wav");
+        write_wav(&track, 3.0);
+        let length = audio_length(&track);
+        assert!(length > 0.0, "the tag reader measures the file");
+        // No expected length: any readable audio passes.
+        assert!(verify_replacement(&track, 0.0));
+        // Within the tolerance passes; a truncated copy does not.
+        assert!(verify_replacement(&track, length + 1.0));
+        assert!(!verify_replacement(&track, length + 5.0));
+    }
+
+    #[test]
+    fn staging_copies_the_file_and_commit_keeps_the_timestamp() {
+        let temp = TempDir::new("commit");
+        let track = temp.0.join("a.wav");
+        write_wav(&track, 3.0);
+        // A stable timestamp the Library's "recently added" order depends on.
+        let stamp = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        set_mtime(&track, stamp);
+
+        let staged = stage(&track).unwrap();
+        assert_eq!(staged.staged, staging_path(&track));
+        assert!(staged.staged.is_file());
+        assert!((staged.duration - 3.0).abs() < 0.1);
+
+        // The tag writer rewrites the working copy; commit swaps it in.
+        write_wav(&staged.staged, 3.0);
+        assert!(commit(&staged));
+        assert!(!staged.staged.exists());
+        assert!(track.is_file());
+        assert_eq!(
+            std::fs::metadata(&track).unwrap().modified().unwrap(),
+            stamp
+        );
+    }
+
+    #[test]
+    fn a_truncated_copy_is_thrown_away_and_the_original_kept() {
+        let temp = TempDir::new("truncate");
+        let track = temp.0.join("a.wav");
+        write_wav(&track, 3.0);
+        let original = std::fs::read(&track).unwrap();
+
+        let staged = stage(&track).unwrap();
+        // The tag writer blew up and left the copy empty.
+        std::fs::write(&staged.staged, b"").unwrap();
+
+        assert!(!commit(&staged));
+        assert!(!staged.staged.exists());
+        assert_eq!(std::fs::read(&track).unwrap(), original);
+    }
+
+    #[test]
+    fn discard_removes_the_working_copy() {
+        let temp = TempDir::new("discard");
+        let track = temp.0.join("a.wav");
+        write_wav(&track, 1.0);
+
+        let staged = stage(&track).unwrap();
+        assert!(staged.staged.is_file());
+        discard(&staged);
+        assert!(!staged.staged.exists());
+        assert!(track.is_file());
+    }
+
+    #[test]
+    fn resolve_track_finds_a_stored_path() {
+        let temp = TempDir::new("resolve");
+        let track = temp.0.join("Artist/Album/a.wav");
+        write_wav(&track, 1.0);
+        let ctx = LibraryContext::new(temp.0.clone());
+        assert_eq!(
+            resolve_track("Artist/Album/a.wav", &ctx),
+            Some(std::fs::canonicalize(&track).unwrap())
+        );
+        assert_eq!(resolve_track("Artist/Album/gone.wav", &ctx), None);
     }
 }
