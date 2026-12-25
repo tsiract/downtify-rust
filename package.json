@@ -13,6 +13,8 @@
     "typecheck": "npm --prefix frontend run typecheck",
     "lint:rust": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings",
     "test:rust": "cargo test --workspace",
+    "dev:build": "bash scripts/dev.sh build",
+    "dev:test": "bash scripts/dev.sh test --workspace",
     "test:web": "npm --prefix frontend run test",
     "build:web": "npm --prefix frontend run build",
     "check": "bash scripts/check.sh",
