@@ -15,8 +15,10 @@
 //! whether a candidate is worth embedding. Ports
 //! `downtify/tagging/cover_sources.py`.
 
+use std::future::Future;
 use std::path::Path;
-use std::sync::LazyLock;
+use std::pin::Pin;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use regex::Regex;
@@ -30,6 +32,7 @@ use downtify_sources::ytmusic_search::InnerTubeSearch;
 use downtify_sources::{deezer, itunes, matching, spotify};
 
 use crate::cover_art;
+use crate::cover_variants;
 use crate::image_size;
 
 /// How long a single cover fetch may take before it's abandoned.
@@ -149,6 +152,50 @@ async fn fetch(http: &reqwest::Client, url: &str) -> Option<Vec<u8>> {
     } else {
         Some(data.to_vec())
     }
+}
+
+/// Fetches one URL's bytes (`None`/empty on any failure). A seam so a
+/// download's size order is checked without the network — Python's suite
+/// monkeypatches the same `_fetch_cover`.
+pub type ByteFetcher =
+    Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = Option<Vec<u8>>> + Send>> + Send + Sync>;
+
+/// The picture at `url` at the biggest size its service lists
+/// (`downloader._download_cover`).
+///
+/// The page often lists a smaller size than the service keeps, so the bigger
+/// variants [`larger_variants`](crate::cover_variants::larger_variants) gives
+/// are asked first (each one must read as an image), then Spotify's largest
+/// address when it differs from `url`, else `url` itself.
+pub async fn download_cover(client: &HttpClient, url: &str) -> Option<Vec<u8>> {
+    let http = client.raw().clone();
+    let bytes: ByteFetcher = Arc::new(move |url| {
+        let http = http.clone();
+        Box::pin(async move { fetch(&http, &url).await })
+    });
+    download_cover_via(url, &bytes).await
+}
+
+/// `download_cover`'s size order, with the byte fetch supplied (the seam
+/// `a_download_tries_the_bigger_size_first` swaps).
+async fn download_cover_via(url: &str, bytes: &ByteFetcher) -> Option<Vec<u8>> {
+    if url.is_empty() {
+        return None;
+    }
+    for bigger in cover_variants::larger_variants(url) {
+        if let Some(data) = bytes(bigger).await
+            && image_size::image_short_side(&data) != 0
+        {
+            return Some(data);
+        }
+    }
+    let largest = spotify::largest_cover_url(url);
+    if largest != url
+        && let Some(data) = bytes(largest).await
+    {
+        return Some(data);
+    }
+    bytes(url.to_string()).await
 }
 
 /// Fetch `url` and measure it, or `None` when it can't be read as an image.
@@ -482,6 +529,65 @@ mod tests {
             "https://x/cover=w1400-h1400-l90-rj"
         );
         assert_eq!(resize_thumbnail("", 1400), "");
+    }
+
+    /// A Spotify mix cover, at the size the page lists (`MADE`).
+    const MADE: &str = "https://pickasso.spotifycdn.com/image/ab67c0de0000{size}\
+                        /dt/v1/img/topic/chill/06HL4z0CvFAxyc27GXpf02/en";
+    /// An editorial playlist cover (`EDITORIAL`).
+    const EDITORIAL: &str = "https://image-cdn-fa.spotifycdn.com/image/ab67706f00000003{h}";
+
+    /// The URLs a download asked for, in order (Python's `asked`).
+    type Asked = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+    #[tokio::test]
+    async fn a_download_tries_the_bigger_size_first() {
+        // Mirrors `test_a_download_tries_the_bigger_size_first`
+        // (`tests/test_cover_upgrade.py`): the mix's page lists `deef`, but the
+        // download asks for `bada` — its biggest size — and stops there.
+        let asked: Asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let big = png(1280, 1280);
+        let bytes: ByteFetcher = {
+            let asked = asked.clone();
+            let big = big.clone();
+            std::sync::Arc::new(move |url: String| {
+                asked.lock().unwrap().push(url.clone());
+                let data = if url.contains("bada") {
+                    big.clone()
+                } else {
+                    png(320, 320)
+                };
+                Box::pin(async move { Some(data) })
+            })
+        };
+        let url = MADE.replace("{size}", "deef");
+        assert_eq!(download_cover_via(&url, &bytes).await, Some(big));
+        assert_eq!(*asked.lock().unwrap(), vec![MADE.replace("{size}", "bada")]);
+    }
+
+    #[tokio::test]
+    async fn a_download_falls_back_when_the_bigger_size_is_missing() {
+        // Mirrors `test_a_download_falls_back_when_the_bigger_size_is_missing`:
+        // the bigger size 404s, so the listed address is asked last and kept.
+        let asked: Asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let bytes: ByteFetcher = {
+            let asked = asked.clone();
+            std::sync::Arc::new(move |url: String| {
+                asked.lock().unwrap().push(url.clone());
+                let data = if url.contains("00000004") {
+                    None
+                } else {
+                    Some(png(640, 640))
+                };
+                Box::pin(async move { data })
+            })
+        };
+        let url = EDITORIAL.replace("{h}", "abc");
+        let data = download_cover_via(&url, &bytes)
+            .await
+            .expect("the listed size is kept");
+        assert_eq!(image_size::image_short_side(&data), 640);
+        assert_eq!(asked.lock().unwrap().last().unwrap(), &url);
     }
 
     /// A candidate with just a source and a measured size, as the Python

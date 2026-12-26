@@ -134,6 +134,13 @@ pub async fn serve(cli_port: Option<u16>, cli_host: Option<String>) -> anyhow::R
         tracing::warn!(error = %err, "could not prune the download log");
     }
 
+    // The cover check records where it saved a picture before the maintenance
+    // line comes up (`web/app.py:977 cover_upgrade.configure(...)`) and its
+    // kind is registered so the coordinator can give it a turn after a restart
+    // (`jobs.register(...)` at module import in Python).
+    downtify_tagging::cover_upgrade::configure(&state.paths.database_dir);
+    routes::covers::configure(&state);
+
     // Bring the maintenance line and the Focus switch back up before anything
     // can download: a Focus left on holds downloads again, and the coordinator
     // re-queues what a restart interrupted (`web/app.py:412`, `:784`).
@@ -565,6 +572,10 @@ pub fn build_router(state: AppState) -> Router {
         // the configured roots only, so it carries no `library_only` guard;
         // every route re-checks the admin role itself.
         .merge(routes::trash::router())
+        // The cover check (`API-33`) answers from the library listing and the
+        // monitor store only, so it carries no `library_only` guard; every
+        // route re-checks the admin role itself.
+        .merge(routes::covers::router())
         .merge(routes::files::router())
         .merge(routes::stream::router())
         // The Subsonic bridge answers at `/rest/<method>`, the one prefix the

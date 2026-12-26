@@ -140,7 +140,7 @@ pub async fn watch_cover_url(watch: &MonitoredPlaylist) -> String {
 
 /// The largest playlist cover art available on `source`, looked up live
 /// (`fetch_playlist_cover_url`). `''` when the service has none or is unknown.
-async fn fetch_playlist_cover_url(source: &str, playlist_id: &str) -> String {
+pub async fn fetch_playlist_cover_url(source: &str, playlist_id: &str) -> String {
     match source {
         // ListenBrainz playlists have no picture of their own.
         SOURCE_LISTENBRAINZ => String::new(),

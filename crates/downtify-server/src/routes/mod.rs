@@ -9,6 +9,7 @@
 pub mod accounts;
 pub mod acoustid;
 pub mod auth;
+pub mod covers;
 pub mod diagnostics;
 pub mod download_policy;
 pub mod downloads;

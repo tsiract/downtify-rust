@@ -14,8 +14,8 @@
 //!   (`RES-05`, `INT-06`);
 //! * [`cover_variants`] — the bigger copies of a playlist picture its
 //!   service doesn't list (`RES-05`);
-//! * [`cover_upgrade`] — the "replace vs keep" rule for a saved playlist or
-//!   album picture (`RES-05`);
+//! * [`cover_upgrade`] — the saved-pictures records and the "replace vs keep"
+//!   rule for a saved playlist picture (`RES-05`);
 //! * [`metadata_edit`] — the checked field list of a manual Edit (`RES-03`);
 //! * [`identity`] — the recording identity, ISRC (`RES-06`, `INT-07`);
 //! * [`replaygain`] / [`loudness`] — the EBU R128 measurement and the

@@ -90,7 +90,9 @@ pub use watch::{
     RECONCILE_LOOP_INTERVAL, SOURCE_DEEZER, SOURCE_LISTENBRAINZ, SOURCE_MUSICBRAINZ,
     SOURCE_SPOTIFY, SOURCE_YOUTUBE_MUSIC, WATCH_CHECK_BUDGET_SECONDS,
 };
-pub use watch_cover::{cover_file_path, saved_watch_cover, watch_cover_url};
+pub use watch_cover::{
+    cover_file_path, fetch_playlist_cover_url, saved_watch_cover, watch_cover_url,
+};
 pub use watch_history::{
     EventFilter, Holding, OUTCOME_DOWNLOADED, OUTCOME_LINKED, OUTCOME_UNKNOWN, WatchEvent,
     WatchFailure, WatchHistoryStore,

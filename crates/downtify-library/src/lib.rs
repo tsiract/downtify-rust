@@ -11,6 +11,7 @@ pub mod acoustid;
 pub mod album_covers;
 pub mod cache_keys;
 pub mod catalog;
+pub mod cover_check;
 pub mod csv_import;
 pub mod error;
 pub mod external;
