@@ -281,20 +281,34 @@ async fn get_queue_state(
     Ok(Json(value))
 }
 
-/// `POST /api/queue/pause` — start no new download until resumed.
+/// `POST /api/queue/pause` — start no new download until resumed. Focus stays
+/// on, and downloads stay paused after it (`queue.py:pause_queue`).
 async fn pause_queue(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+    // An admin is deciding by hand: no feature lifts this pause later.
+    crate::downloads_service::admin_took_over(&state);
+    // Focus keeps downloads paused once it ends.
+    crate::maintenance::focus::focus().keep_paused_after();
+    // Python also pauses a running Library upgrade here; there is no Rust
+    // upgrade runner yet (`routes/settings.rs`).
     state.queue.pause().await.map_err(internal)?;
-    let status = state.queue.status();
-    state.hub.send_all(&crate::ws::queue_state_frame(&status));
-    Ok(Json(status_value(&status)))
+    crate::announce_queue_state(&state);
+    Ok(Json(status_value(&state.queue.status())))
 }
 
-/// `POST /api/queue/resume` — carry on with the waiting jobs.
+/// `POST /api/queue/resume` — carry on with the waiting jobs. Focus holds them
+/// too, so this also turns it off (`queue.py:resume_queue`).
 async fn resume_queue(State(state): State<AppState>) -> ApiResult<Json<Value>> {
-    state.queue.resume().await.map_err(internal)?;
-    let status = state.queue.status();
-    state.hub.send_all(&crate::ws::queue_state_frame(&status));
-    Ok(Json(status_value(&status)))
+    crate::downloads_service::admin_took_over(&state);
+    let focus = crate::maintenance::focus::focus();
+    // At once: a pause pressed while this waits for Focus must win.
+    focus.resume_downloads(&state);
+    focus
+        .turn_off(&state, &state.stores.queue, "downloads_resumed")
+        .await;
+    // `queue_pause_changed`: save the switch as it is now and tell everyone.
+    crate::downloads_service::save_pause(&state, &state.stores.queue).await;
+    crate::announce_queue_state(&state);
+    Ok(Json(status_value(&state.queue.status())))
 }
 
 #[cfg(test)]
