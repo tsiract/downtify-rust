@@ -24,8 +24,11 @@
 //! follow in the runner slice.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use serde_json::{Map, Value as Json, json};
@@ -33,7 +36,7 @@ use serde_json::{Map, Value as Json, json};
 use lofty::file::AudioFile;
 
 use downtify_core::paths::locate_library_file;
-use downtify_db::store::JOB_SKIPPED;
+use downtify_db::store::{JOB_DONE, JOB_FAILED, JOB_SKIPPED};
 use downtify_db::{JobInput, UpgradeCheck, check_is_fresh};
 use downtify_sources::http::HttpClient;
 use downtify_sources::song::Song;
@@ -45,6 +48,7 @@ use downtify_tagging::lyrics::{
 };
 use downtify_tagging::tags::{TagFields, embed_metadata};
 
+use crate::cache_keys::file_content_key;
 use crate::catalog::Entry;
 use crate::library_context::{LibraryContext, UPGRADE_STAGING_MARKER};
 use crate::music_video::KIND_LYRIC;
@@ -1269,6 +1273,458 @@ fn json_scalar(value: &Json) -> String {
     }
 }
 
+// ── The per-track driver ──────────────────────────────────────────────
+/// A boxed future an injected dependency hands back: the driver is async, and
+/// the work it doesn't own itself runs elsewhere.
+pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+
+/// The progress callback an upgrade run reports through (`matching`,
+/// `artwork`, `writing`, …); a no-op when the caller gave none.
+pub type StageCallback = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// The Spotify track id stored for a path, or empty (Python `spotify_id_for`).
+pub type SpotifyIdFor = Arc<dyn Fn(&str) -> String + Send + Sync>;
+
+/// The Spotify track lookup [`song_for_track`] uses.
+pub type SongLookup = Arc<dyn Fn(&str, bool) -> Option<Song> + Send + Sync>;
+
+/// The ISRC lookup (Python `isrc.lookup`).
+pub type IsrcLookup = Arc<dyn Fn(Song) -> BoxFuture<Option<String>> + Send + Sync>;
+
+/// Let a file's owners, likes and the rest follow its moved content key
+/// (Python `rekey_owners`).
+pub type RekeyOwners = Arc<dyn Fn(&str, &str, &str) + Send + Sync>;
+
+/// What an injected branch is asked to work on (Python passes the same pieces
+/// as loose arguments). Owned, so a handler can hold a `'static` future.
+#[derive(Clone)]
+pub struct BranchRequest {
+    /// The library path the run is keyed by.
+    pub stored_path: String,
+    /// The file on disk.
+    pub full: PathBuf,
+    /// The song the file describes (its own tags, or the refreshed ones).
+    pub song: Song,
+    /// The run writes nothing and marks nothing checked (a look-up step).
+    pub lookup_only: bool,
+    /// Progress callback; a no-op when the caller gave none.
+    pub stage: StageCallback,
+}
+
+/// A branch the driver dispatches to but doesn't implement here — the
+/// ReplayGain, AcoustID and two music-video steps. Each port's own machinery
+/// lives in its module and is wired in through [`UpgradeDeps`]; a branch left
+/// `None` reports itself unavailable (skipped, not marked checked), exactly as
+/// the original does when the piece it needs isn't configured.
+pub type Branch = Arc<dyn Fn(BranchRequest) -> BoxFuture<UpgradeOutcome> + Send + Sync>;
+
+/// Everything the per-track driver reads from outside itself (Python
+/// `UpgradeDeps`). The pieces that live in other modules — or that aren't
+/// ported yet — come in as boxed closures or branches, so the driver can be
+/// written and tested on its own.
+pub struct UpgradeDeps {
+    /// The shared HTTP client the pickers use.
+    pub client: HttpClient,
+    /// Where the library lives and how to read its metadata.
+    pub context: LibraryContext,
+    /// The lyrics sidecar placement.
+    pub settings: LrcSettings,
+    /// `lyrics_synced_only`.
+    pub synced_only: bool,
+    /// The lyrics providers, in order.
+    pub providers: Vec<String>,
+    /// The lyrics cache, when available.
+    pub lyrics_cache: Option<Arc<dyn LyricsCache>>,
+    /// The Spotify track id stored for a path, or empty (Python
+    /// `spotify_id_for`).
+    pub spotify_id_for: Option<SpotifyIdFor>,
+    /// The Spotify track lookup [`song_for_track`] uses.
+    pub lookup: Option<SongLookup>,
+    /// The ISRC lookup (Python `isrc.lookup`).
+    pub isrc_lookup: Option<IsrcLookup>,
+    /// Called after a write changes a file's content key, so its owners, likes
+    /// and the rest follow it (Python `rekey_owners`).
+    pub rekey_owners: Option<RekeyOwners>,
+    /// The AcoustID step (Python `_by_sound`), when wired.
+    pub by_sound: Option<Branch>,
+    /// The ReplayGain step (Python `_add_replaygain`), when wired.
+    pub add_replaygain: Option<Branch>,
+    /// The music-video look-up step (Python `_look_up_video`), when wired.
+    pub look_up_video: Option<Branch>,
+    /// The music-video save step (Python `_save_video`), when wired.
+    pub save_video: Option<Branch>,
+}
+
+impl UpgradeDeps {
+    /// The deps the driver always needs, with every optional collaborator
+    /// unset (the branches then report themselves unavailable).
+    pub fn new(client: HttpClient, context: LibraryContext, settings: LrcSettings) -> Self {
+        UpgradeDeps {
+            client,
+            context,
+            settings,
+            synced_only: false,
+            providers: Vec::new(),
+            lyrics_cache: None,
+            spotify_id_for: None,
+            lookup: None,
+            isrc_lookup: None,
+            rekey_owners: None,
+            by_sound: None,
+            add_replaygain: None,
+            look_up_video: None,
+            save_video: None,
+        }
+    }
+}
+
+/// The file on disk plus its library entry, or `None` when the file is gone
+/// or there is no metadata cache (Python `_library_entry`).
+async fn library_entry(stored_path: &str, ctx: &LibraryContext) -> Option<(PathBuf, Entry)> {
+    let full = resolve_track(stored_path, ctx)?;
+    let cache = ctx.metadata_cache.as_ref()?;
+    let items = [(stored_path.to_string(), full.clone())];
+    let entries = cache.get_entries_batch(&items).await.ok()?;
+    let entry = entries.into_iter().next()?;
+    Some((full, entry))
+}
+
+/// Rewrite `full` with `write` (its error text, or `None`) and let the library
+/// follow the file (Python `_apply_tag`).
+#[allow(clippy::too_many_arguments)]
+async fn apply_tag(
+    deps: &UpgradeDeps,
+    ctx: &LibraryContext,
+    stored_path: &str,
+    full: &Path,
+    category: &str,
+    detail: &str,
+    write: impl FnOnce() -> Option<String>,
+    stage: &dyn Fn(&str),
+) -> UpgradeOutcome {
+    stage("writing");
+    let old_key = file_content_key(full).unwrap_or_default();
+    match write() {
+        Some(error) if error == READ_ONLY_DETAIL => {
+            return UpgradeOutcome {
+                status: JOB_SKIPPED.to_string(),
+                detail: error,
+                checked: false,
+                ..UpgradeOutcome::default()
+            };
+        }
+        Some(error) => {
+            return UpgradeOutcome {
+                status: JOB_FAILED.to_string(),
+                detail: error,
+                ..UpgradeOutcome::default()
+            };
+        }
+        None => {}
+    }
+    rekey_after_write(deps, full, stored_path, &old_key);
+    if let Some(cache) = &ctx.metadata_cache {
+        let _ = cache.refresh(stored_path, full).await;
+    }
+    UpgradeOutcome {
+        status: JOB_DONE.to_string(),
+        detail: detail.to_string(),
+        changed: vec![category.to_string()],
+        ..UpgradeOutcome::default()
+    }
+}
+
+/// Let a file's owners, likes and the rest follow its moved content key: a tag
+/// changes the file's size, so its content key moves (Python's rekey step
+/// after any write). `old_key` empty skips it, as does no `rekey_owners`.
+fn rekey_after_write(deps: &UpgradeDeps, full: &Path, stored_path: &str, old_key: &str) {
+    if old_key.is_empty() {
+        return;
+    }
+    let Some(rekey) = &deps.rekey_owners else {
+        return;
+    };
+    let new_key = file_content_key(full).unwrap_or_default();
+    if !new_key.is_empty() {
+        rekey(old_key, &new_key, stored_path);
+    }
+}
+
+/// The ISRC run for one track: confident or nothing (Python `_add_isrc`).
+///
+/// The same rules as for a new download (`isrc.lookup`: same first artist and
+/// title, length within 3 s, every match agreeing). An unmatched file is left
+/// exactly as it is. `lookup_only` writes nothing and doesn't mark the track
+/// as checked, so the real run looks it up again.
+async fn add_isrc(
+    deps: &UpgradeDeps,
+    ctx: &LibraryContext,
+    stored_path: &str,
+    full: &Path,
+    song: &Song,
+    lookup_only: bool,
+    stage: &dyn Fn(&str),
+) -> UpgradeOutcome {
+    if !isrc::read(full).is_empty() {
+        return UpgradeOutcome {
+            status: JOB_SKIPPED.to_string(),
+            detail: "Already has an ISRC".to_string(),
+            ..UpgradeOutcome::default()
+        };
+    }
+    stage("isrc");
+    let code = match &deps.isrc_lookup {
+        Some(lookup) => lookup(song.clone()).await.unwrap_or_default(),
+        None => String::new(),
+    };
+    if lookup_only {
+        return if code.is_empty() {
+            UpgradeOutcome {
+                status: JOB_SKIPPED.to_string(),
+                detail: "No ISRC found for sure; would be left as it is".to_string(),
+                checked: false,
+                ..UpgradeOutcome::default()
+            }
+        } else {
+            UpgradeOutcome {
+                status: JOB_DONE.to_string(),
+                detail: format!("Would add ISRC {code}"),
+                checked: false,
+                ..UpgradeOutcome::default()
+            }
+        };
+    }
+    if code.is_empty() {
+        return UpgradeOutcome {
+            status: JOB_SKIPPED.to_string(),
+            detail: "No ISRC found for sure; left as it is".to_string(),
+            ..UpgradeOutcome::default()
+        };
+    }
+    apply_tag(
+        deps,
+        ctx,
+        stored_path,
+        full,
+        CATEGORY_ISRC,
+        &format!("ISRC {code}"),
+        || write_isrc(full, &code),
+        stage,
+    )
+    .await
+}
+
+/// Hand one track to an injected branch, or — when the branch isn't wired —
+/// report it unavailable, skipped and not marked checked.
+async fn run_branch(
+    branch: &Option<Branch>,
+    stored_path: &str,
+    full: &Path,
+    song: Song,
+    lookup_only: bool,
+    stage: &StageCallback,
+    unavailable: &str,
+) -> UpgradeOutcome {
+    let Some(branch) = branch else {
+        return UpgradeOutcome {
+            status: JOB_SKIPPED.to_string(),
+            detail: unavailable.to_string(),
+            checked: false,
+            ..UpgradeOutcome::default()
+        };
+    };
+    branch(BranchRequest {
+        stored_path: stored_path.to_string(),
+        full: full.to_path_buf(),
+        song,
+        lookup_only,
+        stage: stage.clone(),
+    })
+    .await
+}
+
+/// Apply the requested categories to one library track (Python
+/// `upgrade_track`).
+///
+/// The run is keyed by `stored_path`; `on_stage` names what the track is doing
+/// as it goes (`matching`, `artwork`, `writing`, …), so the UI can say so.
+pub async fn upgrade_track(
+    stored_path: &str,
+    deps: &UpgradeDeps,
+    options: &UpgradeOptions,
+    on_stage: Option<StageCallback>,
+) -> UpgradeOutcome {
+    let stage: StageCallback = on_stage.unwrap_or_else(|| Arc::new(|_| {}));
+    let has = |name: &str| options.categories.iter().any(|category| category == name);
+
+    let ctx = &deps.context;
+    let Some((full, entry)) = library_entry(stored_path, ctx).await else {
+        return UpgradeOutcome {
+            status: JOB_SKIPPED.to_string(),
+            detail: "File is no longer in the library".to_string(),
+            ..UpgradeOutcome::default()
+        };
+    };
+    if read_only_filesystem(&full) {
+        return UpgradeOutcome {
+            status: JOB_SKIPPED.to_string(),
+            detail: READ_ONLY_DETAIL.to_string(),
+            checked: false,
+            ..UpgradeOutcome::default()
+        };
+    }
+    if has(CATEGORY_REPLAYGAIN) {
+        // Only the sound matters: no song to match.
+        return run_branch(
+            &deps.add_replaygain,
+            stored_path,
+            &full,
+            song_from_tags(&entry),
+            false,
+            &stage,
+            "ReplayGain is not available",
+        )
+        .await;
+    }
+    if has(CATEGORY_VIDEO) {
+        return run_branch(
+            &deps.save_video,
+            stored_path,
+            &full,
+            song_from_tags(&entry),
+            false,
+            &stage,
+            "Music videos are not available",
+        )
+        .await;
+    }
+    if has(CATEGORY_VIDEO_LOOKUP) {
+        // By the file's own tags, like a new download's video.
+        return run_branch(
+            &deps.look_up_video,
+            stored_path,
+            &full,
+            song_from_tags(&entry),
+            false,
+            &stage,
+            "Music videos are not available",
+        )
+        .await;
+    }
+
+    let spotify_id = deps
+        .spotify_id_for
+        .as_ref()
+        .map(|spotify_id_for| spotify_id_for(stored_path))
+        .unwrap_or_default();
+    stage("matching");
+    let refresh_metadata = has(CATEGORY_METADATA);
+    let lookup = |id: &str, want_album: bool| {
+        deps.lookup
+            .as_ref()
+            .and_then(|lookup| lookup(id, want_album))
+    };
+    let song = song_for_track(&entry, &spotify_id, refresh_metadata, lookup);
+    if has(CATEGORY_ACOUSTID) {
+        return run_branch(
+            &deps.by_sound,
+            stored_path,
+            &full,
+            song,
+            has(ACOUSTID_LOOKUP_ONLY),
+            &stage,
+            "AcoustID is not available",
+        )
+        .await;
+    }
+    if has(CATEGORY_ISRC) {
+        return add_isrc(
+            deps,
+            ctx,
+            stored_path,
+            &full,
+            &song,
+            has(ISRC_LOOKUP_ONLY),
+            stage.as_ref(),
+        )
+        .await;
+    }
+
+    stage("artwork");
+    let artwork = pick_artwork(&deps.client, &song, &full, &entry, options).await;
+    stage("lyrics");
+    let new_lyrics = pick_lyrics(
+        &deps.client,
+        &song,
+        &full,
+        options,
+        &deps.settings,
+        deps.synced_only,
+        &deps.providers,
+        deps.lyrics_cache.as_deref(),
+    )
+    .await;
+
+    let mut changed: Vec<String> = Vec::new();
+    if artwork.data.is_some() {
+        changed.push(CATEGORY_ARTWORK.to_string());
+    }
+    if has(CATEGORY_METADATA) && !spotify_id.is_empty() && !metadata_gaps(&entry).is_empty() {
+        changed.push(CATEGORY_METADATA.to_string());
+    }
+    if changed.is_empty() && new_lyrics.is_none() {
+        return UpgradeOutcome {
+            status: JOB_SKIPPED.to_string(),
+            detail: "Already up to date".to_string(),
+            artwork_px: artwork.px,
+            artwork_source: artwork.source.clone(),
+            ..UpgradeOutcome::default()
+        };
+    }
+
+    stage("writing");
+    let old_key = file_content_key(&full).unwrap_or_default();
+    let error = write_upgrade(
+        &full,
+        &song,
+        &artwork,
+        new_lyrics.as_ref(),
+        !changed.is_empty(),
+        deps.synced_only,
+        &deps.settings,
+    );
+    if let Some(error) = error {
+        if error == READ_ONLY_DETAIL {
+            return UpgradeOutcome {
+                status: JOB_SKIPPED.to_string(),
+                detail: error,
+                checked: false,
+                ..UpgradeOutcome::default()
+            };
+        }
+        return UpgradeOutcome {
+            status: JOB_FAILED.to_string(),
+            detail: error,
+            ..UpgradeOutcome::default()
+        };
+    }
+    rekey_after_write(deps, &full, stored_path, &old_key);
+    if new_lyrics.is_some() {
+        changed.push(CATEGORY_LYRICS.to_string());
+    }
+    if let Some(cache) = &ctx.metadata_cache {
+        let _ = cache.refresh(stored_path, &full).await;
+    }
+    UpgradeOutcome {
+        status: JOB_DONE.to_string(),
+        detail: outcome_detail(&changed, &artwork),
+        changed,
+        artwork_px: artwork.px,
+        artwork_source: artwork.source,
+        ..UpgradeOutcome::default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2266,5 +2722,117 @@ mod tests {
                 .starts_with("Could not stage a copy"),
             "{error:?}"
         );
+    }
+
+    // ── The per-track driver ───────────────────────────────────────────
+    /// Upgrade deps over a temp library, every optional collaborator unset.
+    fn driver_deps(dir: &Path) -> UpgradeDeps {
+        UpgradeDeps::new(
+            HttpClient::new(),
+            LibraryContext::new(dir.to_path_buf()),
+            lrc_beside(dir),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_track_that_is_gone_is_skipped() {
+        let temp = TempDir::new("driver-gone");
+        let deps = driver_deps(&temp.0);
+        let options = UpgradeOptions::default();
+
+        let outcome = upgrade_track("Artist/Album/gone.wav", &deps, &options, None).await;
+
+        assert_eq!(outcome.status, JOB_SKIPPED);
+        assert_eq!(outcome.detail, "File is no longer in the library");
+    }
+
+    #[tokio::test]
+    async fn an_unwired_branch_reports_itself_unavailable() {
+        let stage: StageCallback = Arc::new(|_| {});
+        let outcome = run_branch(
+            &None,
+            "x.wav",
+            Path::new("/tmp/x.wav"),
+            Song::default(),
+            false,
+            &stage,
+            "AcoustID is not available",
+        )
+        .await;
+
+        assert_eq!(outcome.status, JOB_SKIPPED);
+        assert_eq!(outcome.detail, "AcoustID is not available");
+        assert!(!outcome.checked);
+    }
+
+    #[tokio::test]
+    async fn a_wired_branch_works_the_track_it_was_handed() {
+        let branch: Branch = Arc::new(|request| {
+            Box::pin(async move {
+                assert_eq!(request.stored_path, "Artist/Album/a.wav");
+                UpgradeOutcome {
+                    status: JOB_DONE.to_string(),
+                    detail: "Found, not downloaded".to_string(),
+                    ..UpgradeOutcome::default()
+                }
+            })
+        });
+        let stage: StageCallback = Arc::new(|_| {});
+        let outcome = run_branch(
+            &Some(branch),
+            "Artist/Album/a.wav",
+            Path::new("/tmp/a.wav"),
+            Song::default(),
+            false,
+            &stage,
+            "unused",
+        )
+        .await;
+
+        assert_eq!(outcome.status, JOB_DONE);
+        assert_eq!(outcome.detail, "Found, not downloaded");
+    }
+
+    #[test]
+    fn a_write_that_moves_the_content_key_rekeys_owners() {
+        let temp = TempDir::new("driver-rekey");
+        let track = temp.0.join("a.wav");
+        write_wav(&track, 1.0);
+        let seen: Arc<std::sync::Mutex<Vec<(String, String, String)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = seen.clone();
+        let mut deps = driver_deps(&temp.0);
+        deps.rekey_owners = Some(Arc::new(move |old, new, stored| {
+            captured
+                .lock()
+                .unwrap()
+                .push((old.to_string(), new.to_string(), stored.to_string()));
+        }));
+
+        let old_key = file_content_key(&track).unwrap();
+        rekey_after_write(&deps, &track, "Artist/a.wav", &old_key);
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0, old_key);
+        assert_eq!(seen[0].1, old_key);
+        assert_eq!(seen[0].2, "Artist/a.wav");
+    }
+
+    #[test]
+    fn a_write_without_a_key_or_hook_does_not_rekey() {
+        let temp = TempDir::new("driver-norekey");
+        let track = temp.0.join("a.wav");
+        write_wav(&track, 1.0);
+        let mut deps = driver_deps(&temp.0);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = calls.clone();
+        deps.rekey_owners = Some(Arc::new(move |_, _, _| {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+
+        // No remembered old key: nothing to follow.
+        rekey_after_write(&deps, &track, "a.wav", "");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }
