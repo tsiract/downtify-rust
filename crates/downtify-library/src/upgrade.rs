@@ -14,11 +14,14 @@
 //! ISRC), `replaygain` (a ReplayGain track gain) and the two music-video steps.
 //!
 //! This module holds the parts that need no I/O — the category table, the
-//! options a request is clamped into, what counts as a finding and the scan
-//! summary — plus the safe file replacement every write goes through: work on
-//! a copy beside the original, verify it, and only then move it into place.
-//! The queue itself lives in `downtify-db` (`library_upgrade`); the per-track
-//! work and the run loop follow in the runner slice.
+//! options a request is clamped into, what counts as a finding, the song a
+//! track describes and the scan summary — plus the safe file replacement
+//! every write goes through (work on a copy beside the original, verify it,
+//! and only then move it into place) and the two pickers that choose the
+//! new cover ([`pick_artwork`]) and the new lyrics ([`pick_lyrics`]) — the
+//! only work here that talks to the network. The queue itself lives in
+//! `downtify-db` (`library_upgrade`); the per-track work and the run loop
+//! follow in the runner slice.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -31,9 +34,12 @@ use lofty::file::AudioFile;
 
 use downtify_core::paths::locate_library_file;
 use downtify_db::{JobInput, UpgradeCheck, check_is_fresh};
+use downtify_sources::http::HttpClient;
 use downtify_sources::song::Song;
-use downtify_tagging::cover::{ARTWORK_SOURCES, PREFERENCE_HIGHEST};
-use downtify_tagging::lyrics::{LrcSettings, has_synced_lyrics, read_track_lyrics};
+use downtify_tagging::cover::{ARTWORK_SOURCES, PREFERENCE_HIGHEST, best_cover, current_cover};
+use downtify_tagging::lyrics::{
+    LrcSettings, Lyrics, LyricsCache, fetch as fetch_lyrics, has_synced_lyrics, read_track_lyrics,
+};
 
 use crate::catalog::Entry;
 use crate::library_context::{LibraryContext, UPGRADE_STAGING_MARKER};
@@ -503,6 +509,105 @@ pub fn song_for_track(
     // tag of its own needs it.
     let remote = lookup(spotify_id, song.album_name.is_empty()).unwrap_or_default();
     merge_remote(song, &remote)
+}
+
+// ── Picking what to write ─────────────────────────────────────────────
+/// The cover an upgrade decided on, and where it came from
+/// (Python `_Artwork`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Artwork {
+    /// The image bytes, when a bigger cover was found.
+    pub data: Option<Vec<u8>>,
+    /// The cover's short side in pixels (`0` when unknown).
+    pub px: i64,
+    /// Which source produced it (`""` when the file's own cover stands).
+    pub source: String,
+}
+
+/// A bigger cover than the file has, or the file's own size
+/// (Python `_pick_artwork`).
+///
+/// Nothing is fetched unless the artwork category was asked for and the
+/// file's cover is below the target; then each source is asked for at least
+/// the size being upgraded to. When nothing beats what the file carries, its
+/// own size comes back with no bytes and no source.
+pub async fn pick_artwork(
+    client: &HttpClient,
+    song: &Song,
+    full: &Path,
+    entry: &Entry,
+    options: &UpgradeOptions,
+) -> Artwork {
+    let have = entry.cover_px;
+    if !options
+        .categories
+        .iter()
+        .any(|name| name == CATEGORY_ARTWORK)
+    {
+        return Artwork {
+            px: have,
+            ..Artwork::default()
+        };
+    }
+    if have >= options.artwork_min_px {
+        return Artwork {
+            px: have,
+            ..Artwork::default()
+        };
+    }
+    let current = current_cover(full);
+    // Asked for at least the size being upgraded to.
+    let px = options
+        .artwork_min_px
+        .max(downtify_sources::providers::cover_resolution());
+    match best_cover(client, song, current.as_ref(), &options.artwork_source, px).await {
+        None => Artwork {
+            px: have,
+            ..Artwork::default()
+        },
+        Some(found) => Artwork {
+            data: Some(found.data),
+            px: i64::from(found.width),
+            source: found.source,
+        },
+    }
+}
+
+/// Lyrics for a track that has none, or `None` to leave it be
+/// (Python `_pick_lyrics`).
+///
+/// Only fetched when the lyrics category was asked for and the file has no
+/// lyrics yet (any, or — with `synced_only` — time-synced ones). `cache`,
+/// when given, skips providers that recently came back empty.
+#[allow(clippy::too_many_arguments)]
+pub async fn pick_lyrics(
+    client: &HttpClient,
+    song: &Song,
+    full: &Path,
+    options: &UpgradeOptions,
+    settings: &LrcSettings,
+    synced_only: bool,
+    providers: &[String],
+    cache: Option<&dyn LyricsCache>,
+) -> Option<Lyrics> {
+    if !options
+        .categories
+        .iter()
+        .any(|name| name == CATEGORY_LYRICS)
+    {
+        return None;
+    }
+    if has_lyrics(full, settings, synced_only) {
+        return None;
+    }
+    if providers.is_empty() {
+        return None;
+    }
+    let found = fetch_lyrics(client.raw(), song, providers, synced_only, cache).await?;
+    if !found.usable(synced_only) {
+        return None;
+    }
+    Some(found)
 }
 
 /// How many tracks (and bytes) each category accounts for.
@@ -1391,5 +1496,141 @@ mod tests {
             Some(std::fs::canonicalize(&track).unwrap())
         );
         assert_eq!(resolve_track("Artist/Album/gone.wav", &ctx), None);
+    }
+
+    // ── Picking what to write ──────────────────────────────────────────
+    /// The artwork category on its own, at the given target size.
+    fn artwork_only(min_px: i64) -> UpgradeOptions {
+        UpgradeOptions {
+            categories: vec![CATEGORY_ARTWORK.to_string()],
+            artwork_min_px: min_px,
+            ..UpgradeOptions::default()
+        }
+    }
+
+    /// The lyrics category on its own.
+    fn lyrics_only() -> UpgradeOptions {
+        UpgradeOptions {
+            categories: vec![CATEGORY_LYRICS.to_string()],
+            ..UpgradeOptions::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_right_sized_cover_is_left_alone() {
+        // The `have >= artwork_min_px` short-circuit of
+        // `test_artwork_upgrade_is_skipped_when_no_source_has_anything_bigger`
+        // (`tests/test_library_upgrade.py`): a cover already at the target is
+        // never fetched for.
+        let temp = TempDir::new("pick-artwork-big");
+        let track = temp.0.join("a.wav");
+        write_wav(&track, 1.0);
+        let mut source = entry();
+        source.cover_px = 1200;
+
+        let picked = pick_artwork(
+            &HttpClient::new(),
+            &song_from_tags(&source),
+            &track,
+            &source,
+            &artwork_only(600),
+        )
+        .await;
+        assert_eq!(picked.px, 1200);
+        assert!(picked.data.is_none());
+        assert!(picked.source.is_empty());
+    }
+
+    #[tokio::test]
+    async fn artwork_is_not_fetched_when_the_category_was_not_asked_for() {
+        let temp = TempDir::new("pick-artwork-off");
+        let track = temp.0.join("a.wav");
+        write_wav(&track, 1.0);
+        let mut source = entry();
+        source.cover_px = 300;
+        let options = UpgradeOptions {
+            categories: vec![CATEGORY_LYRICS.to_string()],
+            artwork_min_px: 600,
+            ..UpgradeOptions::default()
+        };
+
+        let picked = pick_artwork(
+            &HttpClient::new(),
+            &song_from_tags(&source),
+            &track,
+            &source,
+            &options,
+        )
+        .await;
+        assert_eq!(picked.px, 300);
+        assert!(picked.data.is_none());
+        assert!(picked.source.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_track_that_already_has_lyrics_is_not_asked_about_again() {
+        // Mirrors `test_a_track_that_has_lyrics_is_not_asked_about_again`
+        // (`tests/test_library_upgrade.py`): with a sidecar present no
+        // provider is asked.
+        let temp = TempDir::new("pick-lyrics-have");
+        let track = temp.0.join("a.wav");
+        write_wav(&track, 1.0);
+        std::fs::write(temp.0.join("a.lrc"), "[00:01.00] line").unwrap();
+        let settings = lrc_beside(&temp.0);
+
+        let found = pick_lyrics(
+            &HttpClient::new(),
+            &song_from_tags(&entry()),
+            &track,
+            &lyrics_only(),
+            &settings,
+            false,
+            &["lrclib".to_string()],
+            None,
+        )
+        .await;
+        assert!(found.is_none());
+    }
+
+    #[tokio::test]
+    async fn lyrics_are_not_fetched_when_the_category_was_not_asked_for() {
+        let temp = TempDir::new("pick-lyrics-off");
+        let track = temp.0.join("a.wav");
+        write_wav(&track, 1.0);
+        let settings = lrc_beside(&temp.0);
+
+        let found = pick_lyrics(
+            &HttpClient::new(),
+            &song_from_tags(&entry()),
+            &track,
+            &artwork_only(600), // lyrics not among the categories
+            &settings,
+            false,
+            &["lrclib".to_string()],
+            None,
+        )
+        .await;
+        assert!(found.is_none());
+    }
+
+    #[tokio::test]
+    async fn lyrics_are_not_fetched_without_a_provider() {
+        let temp = TempDir::new("pick-lyrics-no-provider");
+        let track = temp.0.join("a.wav");
+        write_wav(&track, 1.0);
+        let settings = lrc_beside(&temp.0);
+
+        let found = pick_lyrics(
+            &HttpClient::new(),
+            &song_from_tags(&entry()),
+            &track,
+            &lyrics_only(),
+            &settings,
+            false,
+            &[],
+            None,
+        )
+        .await;
+        assert!(found.is_none());
     }
 }
