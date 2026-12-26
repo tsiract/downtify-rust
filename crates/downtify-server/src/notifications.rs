@@ -1530,6 +1530,19 @@ impl Dispatcher {
         tasks
     }
 
+    /// `maintenance_tasks`: every source's tasks, for the maintenance
+    /// coordinator (`web/routes/notifications.py:maintenance_tasks`).
+    ///
+    /// Python folds a source that raises into `failed_kinds`
+    /// (`_SOURCE_KINDS = {'low_bitrate_replace': 'low_bitrate'}`); a Rust source
+    /// returns its tasks and cannot raise, so that set is always empty here.
+    pub fn maintenance_tasks(&self) -> TaskList {
+        TaskList {
+            tasks: self.read_tasks(),
+            failed_kinds: BTreeSet::new(),
+        }
+    }
+
     /// `task_changes`: `(task, phase)` for what changed since last reading.
     fn task_changes(&self, tasks: Vec<Task>) -> Vec<(Task, &'static str)> {
         let mut inner = self.inner.lock().unwrap();
@@ -1859,6 +1872,12 @@ pub fn set_dispatcher(value: Arc<Dispatcher>) -> bool {
 /// `emit` (see [`Dispatcher::emit`]).
 pub fn emit(event: &str, title: &str, text: &str) {
     dispatcher().emit(event, title, text);
+}
+
+/// `maintenance_tasks` (see [`Dispatcher::maintenance_tasks`]); the coordinator's
+/// task source.
+pub fn maintenance_tasks() -> TaskList {
+    dispatcher().maintenance_tasks()
 }
 
 /// `task_finished` (see [`Dispatcher::task_finished`]).

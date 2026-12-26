@@ -6,6 +6,7 @@
 //! start gate, the focus switch and the memory guard follow it.
 
 pub mod coordinator;
+pub mod focus;
 pub mod gate;
 pub mod jobs;
 pub mod memory_guard;

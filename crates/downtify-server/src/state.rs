@@ -21,6 +21,7 @@ use downtify_monitor::{ArtistCatalogue, MonitorStore, ReconcileLog};
 use downtify_sources::cookie_refresh;
 use downtify_sources::cookies::CookiesStore;
 use downtify_sources::http::HttpClient;
+use downtify_sources::slskd_outage::OutageWatch;
 
 use crate::downloader::DownloadRunner;
 use crate::downloads_service::JobRegistry;
@@ -91,6 +92,11 @@ pub struct AppState {
     /// Watches the free space and pauses the queue before the disk is full
     /// (`FAIL-104`, `OPS-06`).
     pub disk: Arc<DiskWatch>,
+    /// The slskd-outage pause owner (`FAIL-109`): the watch that trips after a
+    /// run of failed searches and holds the queue, read by the pause owners
+    /// ([`crate::downloads_service::paused_by_feature`]) and let go when an
+    /// admin takes over.
+    pub slskd_outage: Arc<OutageWatch>,
     /// The playlist monitor's watches and download records (`RG-STEP-08`).
     pub monitor: Arc<MonitorStore>,
     /// What each artist watch has released, from its last check.
@@ -228,6 +234,9 @@ impl AppState {
             vec![paths.download_dir.clone(), paths.database_dir.clone()],
             Arc::clone(&settings),
         ));
+        // The slskd-outage pause owner: the watch the sources' search failures
+        // feed, so the queue can be held while slskd is unreachable.
+        let slskd_outage = Arc::new(OutageWatch::new());
         // Music videos: the preview cache, the poster cache and the saver. The
         // saver gets its own yt-dlp transport (the queue took the first one).
         let video_posters = Arc::new(VideoPosters::new(data_dir.join("video_posters")));
@@ -270,6 +279,7 @@ impl AppState {
             progress,
             downloads,
             disk,
+            slskd_outage,
             monitor,
             catalogue: Arc::new(ArtistCatalogue::new(db.clone())),
             reconcile_log: Arc::new(ReconcileLog::new()),

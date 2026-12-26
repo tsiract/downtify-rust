@@ -19,13 +19,25 @@
 //! missing: the `saved_failed` marker (the failed list is read straight from
 //! the queue store) and the per-job `sources` list (the downloader's
 //! `source_attempts` is not ported yet).
+//!
+//! It also owns the pieces Focus mode needs from `services/downloads.py`: the
+//! [`FailureLog`] that logs a repeated failure once, [`save_pause`] for the
+//! queue's pause switch, and the pause-owner reads [`paused_by_feature`] /
+//! [`admin_took_over`] (the disk guard's and the slskd outage guard's holds).
+//! Python keeps a `_pause_owners` registry of callables; here the two fixed
+//! owners are read directly, since nothing else registers one.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
 
+use downtify_db::store::QueueStore;
 use downtify_download::progress::{ProgressEvent, STATUS_DOWNLOADING, STATUS_QUEUED};
 use serde_json::{Value, json};
+
+use crate::state::AppState;
 
 /// The job finished (or was skipped).
 pub const STATUS_DONE: &str = "done";
@@ -260,6 +272,142 @@ impl JobRegistry {
         inner.order.retain(|key| key != song_id);
         true
     }
+}
+
+// ── The queue pause switch, its savers and the pause owners ──────────────
+
+/// The saved queue rows Focus reads and writes (`state.pending_downloads`).
+///
+/// Boxed futures keep it object-safe without an `async-trait` crate; the tests
+/// inject a double whose writes can be made to fail, exactly as the Python
+/// tests swap `state.pending_downloads` for a `Store`.
+pub trait FocusStore: Send + Sync {
+    fn state_value<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<String>, String>> + Send + 'a>>;
+
+    fn set_state_value<'a>(
+        &'a self,
+        key: &'a str,
+        value: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+
+    fn paused(&self) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + '_>>;
+
+    fn set_paused(
+        &self,
+        value: bool,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>>;
+}
+
+impl FocusStore for QueueStore {
+    fn state_value<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<String>, String>> + Send + 'a>> {
+        Box::pin(async move {
+            QueueStore::state_value(self, key)
+                .await
+                .map_err(|err| err.to_string())
+        })
+    }
+
+    fn set_state_value<'a>(
+        &'a self,
+        key: &'a str,
+        value: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            QueueStore::set_state_value(self, key, value)
+                .await
+                .map_err(|err| err.to_string())
+        })
+    }
+
+    fn paused(&self) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + '_>> {
+        Box::pin(async move {
+            QueueStore::paused(self)
+                .await
+                .map_err(|err| err.to_string())
+        })
+    }
+
+    fn set_paused(
+        &self,
+        value: bool,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+        Box::pin(async move {
+            QueueStore::set_paused(self, value)
+                .await
+                .map_err(|err| err.to_string())
+        })
+    }
+}
+
+/// Logs a repeated failure once, then quietly (`FailureLog`).
+pub struct FailureLog {
+    message: String,
+    failing: bool,
+}
+
+impl FailureLog {
+    /// Build with the message to log (`FailureLog.__init__`).
+    pub fn new(message: &str) -> Self {
+        FailureLog {
+            message: message.to_string(),
+            failing: false,
+        }
+    }
+
+    /// Note a failure: the first at ERROR, the repeats at DEBUG (`failed`).
+    pub fn failed(&mut self, detail: &str) {
+        if self.failing {
+            tracing::debug!("{}, still: {}", self.message, detail);
+        } else {
+            tracing::error!("{}: {}", self.message, detail);
+            self.failing = true;
+        }
+    }
+
+    /// Note that it worked: the next failure logs at ERROR again (`worked`).
+    pub fn worked(&mut self) {
+        self.failing = false;
+    }
+}
+
+/// The log for the queue-pause save (`_pause_save_log`).
+static PAUSE_SAVE_LOG: LazyLock<Mutex<FailureLog>> =
+    LazyLock::new(|| Mutex::new(FailureLog::new("Could not save the queue pause")));
+
+/// Save the queue's pause switch (`save_pause`); whether it saved.
+///
+/// Python guards the write with a thread lock and runs it off the loop; the
+/// store is a serialized handle here, so neither is needed.
+pub async fn save_pause(state: &AppState, store: &dyn FocusStore) -> bool {
+    match store.set_paused(state.queue_pause.paused()).await {
+        Ok(()) => {
+            PAUSE_SAVE_LOG.lock().expect("pause save log").worked();
+            true
+        }
+        Err(err) => {
+            PAUSE_SAVE_LOG.lock().expect("pause save log").failed(&err);
+            false
+        }
+    }
+}
+
+/// Whether a feature (the disk guard or the slskd outage guard) is holding the
+/// queue, so a pause is not the user's (`paused_by_feature`).
+pub fn paused_by_feature(state: &AppState) -> bool {
+    state.disk.guard().holding() || state.slskd_outage.paused_by_outage()
+}
+
+/// Let go of every feature's hold, because an admin is deciding by hand
+/// (`admin_took_over`).
+pub fn admin_took_over(state: &AppState) {
+    state.disk.guard().admin_took_over();
+    state.slskd_outage.admin_took_over();
 }
 
 /// A fresh row in the shape the queue page reads (`register_job`).
