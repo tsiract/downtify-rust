@@ -14,6 +14,7 @@ pub mod catalog;
 pub mod csv_import;
 pub mod error;
 pub mod external;
+pub mod isrc_lookup;
 pub mod library_context;
 pub mod library_only;
 pub mod matcher;

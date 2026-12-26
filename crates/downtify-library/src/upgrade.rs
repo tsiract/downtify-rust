@@ -1356,9 +1356,12 @@ pub struct UpgradeDeps {
 }
 
 impl UpgradeDeps {
-    /// The deps the driver always needs, with every optional collaborator
-    /// unset (the branches then report themselves unavailable).
+    /// The deps the driver always needs. The ISRC lookup is wired to the ported
+    /// [`crate::isrc_lookup`] over this deps' own client (the original always
+    /// has it); every other optional collaborator is left unset, so its branch
+    /// reports itself unavailable.
     pub fn new(client: HttpClient, context: LibraryContext, settings: LrcSettings) -> Self {
+        let isrc_client = client.clone();
         UpgradeDeps {
             client,
             context,
@@ -1368,7 +1371,10 @@ impl UpgradeDeps {
             lyrics_cache: None,
             spotify_id_for: None,
             lookup: None,
-            isrc_lookup: None,
+            isrc_lookup: Some(Arc::new(move |song| {
+                let client = isrc_client.clone();
+                Box::pin(async move { crate::isrc_lookup::lookup(&client, &song).await })
+            })),
             rekey_owners: None,
             by_sound: None,
             add_replaygain: None,
@@ -2725,7 +2731,8 @@ mod tests {
     }
 
     // ── The per-track driver ───────────────────────────────────────────
-    /// Upgrade deps over a temp library, every optional collaborator unset.
+    /// Upgrade deps over a temp library: the ISRC lookup wired, every other
+    /// optional collaborator (the branches) unset.
     fn driver_deps(dir: &Path) -> UpgradeDeps {
         UpgradeDeps::new(
             HttpClient::new(),
@@ -2834,5 +2841,74 @@ mod tests {
         // No remembered old key: nothing to follow.
         rekey_after_write(&deps, &track, "a.wav", "");
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    // ── The ISRC branch over its wired lookup ──────────────────────────
+    #[test]
+    fn the_driver_wires_the_isrc_lookup_by_default() {
+        let temp = TempDir::new("isrc-wired");
+        let deps = driver_deps(&temp.0);
+        assert!(deps.isrc_lookup.is_some());
+    }
+
+    /// Deps whose ISRC lookup answers with a fixed code (or nothing), so the
+    /// ISRC branch can be driven without a network.
+    fn isrc_deps(dir: &Path, code: Option<&str>) -> UpgradeDeps {
+        let mut deps = driver_deps(dir);
+        let found = code.map(str::to_string);
+        deps.isrc_lookup = Some(Arc::new(move |_song| {
+            let found = found.clone();
+            Box::pin(async move { found })
+        }));
+        deps
+    }
+
+    #[tokio::test]
+    async fn a_lookup_only_isrc_run_lists_the_code_without_writing_it() {
+        let temp = TempDir::new("isrc-lookup-only");
+        let track = temp.0.join("a.wav");
+        write_wav(&track, 1.0);
+        let deps = isrc_deps(&temp.0, Some("USCM51600061"));
+
+        let outcome = add_isrc(
+            &deps,
+            &deps.context,
+            "Artist/a.wav",
+            &track,
+            &Song::default(),
+            true,
+            &|_: &str| {},
+        )
+        .await;
+
+        assert_eq!(outcome.status, JOB_DONE);
+        assert_eq!(outcome.detail, "Would add ISRC USCM51600061");
+        // A look-up step marks nothing checked, so the real run looks again.
+        assert!(!outcome.checked);
+        assert_eq!(isrc::read(&track), "");
+    }
+
+    #[tokio::test]
+    async fn an_isrc_run_without_a_lookup_leaves_the_file() {
+        let temp = TempDir::new("isrc-no-lookup");
+        let track = temp.0.join("a.wav");
+        write_wav(&track, 1.0);
+        let mut deps = driver_deps(&temp.0);
+        deps.isrc_lookup = None;
+
+        let outcome = add_isrc(
+            &deps,
+            &deps.context,
+            "Artist/a.wav",
+            &track,
+            &Song::default(),
+            false,
+            &|_: &str| {},
+        )
+        .await;
+
+        assert_eq!(outcome.status, JOB_SKIPPED);
+        assert_eq!(outcome.detail, "No ISRC found for sure; left as it is");
+        assert_eq!(isrc::read(&track), "");
     }
 }

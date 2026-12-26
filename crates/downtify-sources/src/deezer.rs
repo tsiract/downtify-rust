@@ -1675,6 +1675,28 @@ pub async fn finder_search(client: &HttpClient, query: &str, limit: usize) -> Re
     }))
 }
 
+/// The raw `/search` track rows for *query*, empty when Deezer doesn't answer
+/// (`isrc.find_on_deezer`'s search step, `deezer._get_json(_SEARCH_URL, ...)`).
+///
+/// The ISRC lookup treats a missing catalogue as "no code", so an unreachable
+/// Deezer reads the same as an empty result.
+pub async fn search_track_rows(client: &HttpClient, query: &str, limit: usize) -> Vec<Value> {
+    let size = limit.to_string();
+    match get_json(client, FINDER_SEARCH_URL, &[("q", query), ("limit", &size)]).await {
+        Ok(data) => array(data.get("data")),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// A track's own `isrc` field (`/track/{id}`), unnormalized, empty when Deezer
+/// doesn't answer or the track carries none (`_track_isrc`).
+pub async fn track_isrc(client: &HttpClient, track_id: &str) -> String {
+    match get_json(client, &format!("{BASE_URL}/track/{track_id}"), &[]).await {
+        Ok(row) => str_opt(row.get("isrc")),
+        Err(_) => String::new(),
+    }
+}
+
 /// How many pages of a name search `finder_artist_songs` reads at most, 100
 /// rows each.
 pub const ARTIST_SONGS_MAX_PAGES: usize = 3;
