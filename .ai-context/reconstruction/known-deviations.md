@@ -776,6 +776,27 @@ ported:
 route modules land; preserve the page shape, the six routes, the gate, the
 `422`/`404`/`409` answers and the `startable` set.
 
+## DEV-33 — The backup engine's directory fsync is Unix-only
+
+**Observed (upstream):** `downtify/core/backup.py`'s `write_backup` commits a new
+backup with a write→fsync→read-back→rename dance and then calls `_fsync_dir`
+(`os.open(folder, os.O_RDONLY)` + `os.fsync`) so the `rename` itself survives a
+crash. `_NAME` is `IsoFormat('seconds')` (`downtify-backup-YYYYmmdd-HHMMSS.json.gz`)
+and the gzip container is written with `GzipFile(filename=name, mtime=0)`. A
+second backup inside the same second recurses with `now + timedelta(seconds=1)`.
+
+**Deviation (reconstruction):** `crates/downtify-core/src/backup.rs` keeps the
+whole dance (the `.partial` temp, the read-back compare, the `rename`, the same-
+second `+1` bump, the failure path that removes the partial and deletes nothing)
+and the gzip `filename`/`mtime(0)` pairing (`GzBuilder::new().filename(name)
+.mtime(0)`); but the directory fsync is gated `#[cfg(unix)]` (a `File::open
+(folder).sync_all()`), so on a non-Unix target it is a no-op. This repository
+ships for the Docker/Linux target, where the behaviour is identical.
+
+**Rebuild rule:** keep the directory fsync on Unix; treat its absence elsewhere
+as benign (the read-back compare already proves the file was written before the
+rename).
+
 ## Doc-vs-code items that were checked and found consistent
 
 Recorded so the rebuild team does not chase them:

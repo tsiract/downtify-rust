@@ -16,6 +16,8 @@ sha1.workspace = true
 dotenvy.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
+# The settings/watches/songs backups are gzip-compressed JSON files.
+flate2.workspace = true
 # Export diagnostics stamps its report with UTC text and reads disk free space.
 chrono.workspace = true
 libc.workspace = true

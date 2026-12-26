@@ -535,6 +535,7 @@ version = "3.16.1"
 dependencies = [
  "chrono",
  "dotenvy",
+ "flate2",
  "libc",
  "mime_guess",
  "regex",

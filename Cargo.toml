@@ -70,6 +70,8 @@ tokio-stream = "0.1"
 futures-util = "0.3"
 # STORED-only ZIP writing (audio never compresses): no codec features needed.
 zip = { version = "9", default-features = false }
+# gzip for the settings/watches/songs backups (`downtify/core/backup.py`).
+flate2 = "1"
 # Audio tag reading for /tracks, /cover and /lyrics.
 lofty = "0.22"
 
