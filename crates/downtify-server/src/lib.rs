@@ -64,7 +64,6 @@ use downtify_monitor::{
     Emit, MONITOR_LOOP_INTERVAL, RECONCILE_LOOP_INTERVAL, ReconcileRoots, monitor_loop,
     reconcile_loop,
 };
-use serde_json::Value;
 use tower_http::compression::CompressionLayer;
 use tower_http::compression::predicate::SizeAbove;
 use tower_http::cors::{Any, CorsLayer};
@@ -150,7 +149,7 @@ pub async fn serve(cli_port: Option<u16>, cli_host: Option<String>) -> anyhow::R
     // Bring the maintenance line and the Focus switch back up before anything
     // can download: a Focus left on holds downloads again, and the coordinator
     // re-queues what a restart interrupted (`web/app.py:412`, `:784`).
-    configure_maintenance(&state);
+    routes::maintenance::configure(&state);
     maintenance::focus::focus()
         .restore(&state, &state.stores.queue)
         .await;
@@ -160,7 +159,7 @@ pub async fn serve(cli_port: Option<u16>, cli_host: Option<String>) -> anyhow::R
     spawn_monitor_watch(&state);
     spawn_reconcile_watch(state.clone());
     spawn_trash_watch(state.clone());
-    spawn_maintenance_watch(state.clone());
+    routes::maintenance::spawn_loop(state.clone());
     routes::navidrome_ratings::spawn_schedule_loop(state.clone());
     let app = build_router(state);
 
@@ -358,85 +357,6 @@ fn spawn_trash_watch(state: AppState) {
     });
 }
 
-/// Seconds between two looks of the maintenance line
-/// (`web/routes/maintenance.py:LOOP_SECONDS`).
-const MAINTENANCE_LOOP_SECONDS: u64 = 3;
-
-/// Build the maintenance coordinator, the memory guard and the Focus switch,
-/// and load what a previous Downtify saved
-/// (`web/routes/maintenance.py:configure`).
-///
-/// The maintenance route module is not ported yet, so this wiring lives here.
-/// The notification sink is the process-wide [`notifications::emit`], which
-/// does nothing until an admin turns a channel on.
-fn configure_maintenance(state: &AppState) {
-    use maintenance::coordinator::{self, Coordinator};
-    use maintenance::memory_guard::{self, MemoryGuard, stats};
-
-    let settings = state.settings.clone();
-    let sources: coordinator::Sources = Arc::new(crate::notifications::maintenance_tasks);
-    let coord = Coordinator::new(sources, Arc::new(move || Value::Object(settings.all())))
-        .with_sustain_seconds(downtify_core::memory::SUSTAIN_SECONDS);
-    coord.configure(Some(&state.paths.database_dir.join(coordinator::FILE_NAME)));
-    coordinator::set_coordinator(Some(Arc::new(coord)));
-
-    stats().configure(&state.paths.database_dir.join(memory_guard::FILE_NAME));
-    memory_guard::set_guard(Some(Arc::new(MemoryGuard::new(
-        stats(),
-        Box::new(crate::notifications::emit),
-    ))));
-
-    // The Focus switch exists from now on (it is created lazily otherwise).
-    maintenance::focus::set_focus(Some(Arc::new(maintenance::focus::Focus::new())));
-}
-
-/// Let the coordinator look every few seconds, hand the memory level to the
-/// queue and let Focus count what ended
-/// (`web/routes/maintenance.py:maintenance_loop`). Each step is caught on its
-/// own, so one failure never stops the loop.
-fn spawn_maintenance_watch(state: AppState) {
-    use maintenance::coordinator;
-
-    tokio::spawn(async move {
-        maintenance::gate::set_loop(Some(tokio::runtime::Handle::current()));
-        let mut ticker = tokio::time::interval(Duration::from_secs(MAINTENANCE_LOOP_SECONDS));
-        loop {
-            ticker.tick().await;
-            let Some(coord) = coordinator::coordinator() else {
-                continue;
-            };
-            // Reading the sources and the memory is slow: off the async
-            // workers, as Python's `asyncio.to_thread(coord.tick)` is.
-            let ticked = Arc::clone(&coord);
-            if let Err(err) = tokio::task::spawn_blocking(move || ticked.tick()).await {
-                tracing::warn!(error = %err, "maintenance: tick failed");
-            }
-            let (guard_coord, guard_state) = (Arc::clone(&coord), state.clone());
-            if let Err(err) = tokio::spawn(async move {
-                maintenance::memory_guard::memory_guard_tick(&guard_coord, &guard_state).await;
-            })
-            .await
-            {
-                tracing::warn!(error = %err, "memory guard: tick failed");
-            }
-            let (focus_coord, focus_state, store) = (
-                Arc::clone(&coord),
-                state.clone(),
-                state.stores.queue.clone(),
-            );
-            if let Err(err) = tokio::spawn(async move {
-                maintenance::focus::focus()
-                    .tick(&focus_state, &store, &*focus_coord)
-                    .await;
-            })
-            .await
-            {
-                tracing::warn!(error = %err, "focus: tick failed");
-            }
-        }
-    });
-}
-
 /// Tell every open page the queue's state (`_broadcast_queue_state`).
 fn announce_queue_state(state: &AppState) {
     state
@@ -592,6 +512,12 @@ pub fn build_router(state: AppState) -> Router {
         // (the run re-checks the switch itself); every route re-checks the
         // admin role itself.
         .merge(routes::navidrome_ratings::router())
+        // The Maintenance page (`API-08`) answers from the coordinator, the
+        // memory guard and the library listing only, so it carries no
+        // `library_only` guard; the rule table already classifies
+        // `/api/maintenance*` as admin-only and every handler re-checks the
+        // role itself.
+        .merge(routes::maintenance::router())
         .merge(routes::files::router())
         .merge(routes::stream::router())
         // The Subsonic bridge answers at `/rest/<method>`, the one prefix the

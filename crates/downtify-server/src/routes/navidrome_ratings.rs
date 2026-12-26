@@ -709,7 +709,7 @@ async fn ratings_status(
 
 /// What `start_run` refuses, answered at request time: a run is going,
 /// Navidrome is not set up, library-only mode (`refuse_now`).
-fn refuse_now(state: &AppState) -> ApiResult<()> {
+pub(crate) fn refuse_now(state: &AppState) -> ApiResult<()> {
     if job_is_running() {
         return Err(busy_code());
     }

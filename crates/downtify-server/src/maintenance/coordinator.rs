@@ -135,7 +135,7 @@ fn matches(kind: &JobSpec, task: &Task) -> bool {
 }
 
 /// `_matching_kind`: the heavy kind a task belongs to, if any.
-fn matching_kind(task: &Task) -> Option<JobSpec> {
+pub(crate) fn matching_kind(task: &Task) -> Option<JobSpec> {
     jobs::specs_view()
         .into_iter()
         .map(|(_name, spec)| spec)

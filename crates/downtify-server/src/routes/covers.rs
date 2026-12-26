@@ -268,7 +268,7 @@ fn starter(state: &AppState, look_only: bool) -> Result<Value, StartError> {
 }
 
 /// `refuse_if_running`: a `409` while a check runs.
-fn refuse_if_running() -> ApiResult<()> {
+pub(crate) fn refuse_if_running() -> ApiResult<()> {
     if cover_check::check().active() {
         return Err(ApiError::Conflict {
             detail: "A cover check is already running".to_string(),

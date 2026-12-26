@@ -16,6 +16,7 @@ pub mod downloads;
 pub mod files;
 pub mod library;
 pub mod likes;
+pub mod maintenance;
 pub mod monitor;
 pub mod music_video;
 pub mod navidrome_ratings;

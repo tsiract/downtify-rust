@@ -737,6 +737,45 @@ refusals, the `409`-library-only refusal raised by the run itself, the same
 implementation detail; preserve the routes, the refusals, the resume/`last_run`
 state file shape and the `202`-while-waiting behaviour.
 
+## DEV-32 — The Maintenance page's section counts and per-kind refusals
+
+**Observed (upstream):** `downtify/web/routes/maintenance.py`'s `_view` fills a
+`sections` map whose headers show a count. `_library_upgrade_count` reads the
+upgrade runner (`state.upgrade_runner`), `_youtube_upgrade_count` the YouTube
+upgrade store, `_low_bitrate_count` the low-bitrate route's last report, and
+`_doctor_count` the Doctor route's last result; each answer is `None` ("not
+scanned yet" / "not known") when its store is empty, and `_safe_count` maps a
+raised error to `None`. The `ai-helper` section reads the Doctor's AI helper
+(whether it is on, whether it waits, whether the Doctor is busy, its staleness).
+`POST /start/{kind}` refuses a kind whose own job is already running
+(`doctor_*` consults the Doctor job, `loudness` the loudness scan,
+`artist_art_sharpen` the sharpen job, `ratings` its own run, `cover_upgrade`
+its own check).
+
+**Deviation (reconstruction):** `crates/downtify-server/src/routes/maintenance.rs`
+keeps the page, every route, the `202`-while-waiting gate, the `503 Starting up`
+`_require`, the `422` body validation and the `can_start` set; but the Rust
+`AppState` has **no `upgrade_runner`, no `youtube_upgrade` store, no
+`low_bitrate` route and no `doctor` route** yet, and the Doctor AI helper is not
+ported:
+
+- `library_upgrade_count` / `youtube_upgrade_count` / `low_bitrate_count` /
+  `doctor_count` each answer `None`, so the four section headers show `null` —
+  exactly what Python answers when its store is empty;
+- the `ai-helper` section answers `{"running": false, "waiting": 0,
+  "doctor_busy": false, "stale": []}` (off);
+- the per-kind refusals for `doctor_*`, `loudness` and `artist_art_sharpen` are
+  no-ops (there is no running job to refuse on). The kinds still take their
+  turn through the coordinator, and a kind whose job is not registered refuses
+  with its `CannotRebuild` message. `ratings` and `cover_upgrade` reuse the
+  already-ported `navidrome_ratings::refuse_now` and `covers::refuse_if_running`
+  and behave as Python does.
+
+**Rebuild rule:** treat the four counts, the `ai-helper` section and the
+`doctor_*`/`loudness`/`artist_art_sharpen` refusals as deferred until their own
+route modules land; preserve the page shape, the six routes, the gate, the
+`422`/`404`/`409` answers and the `startable` set.
+
 ## Doc-vs-code items that were checked and found consistent
 
 Recorded so the rebuild team does not chase them:
