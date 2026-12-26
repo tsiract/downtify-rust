@@ -26,12 +26,14 @@ pub mod integration_check;
 pub mod library;
 pub mod library_only;
 pub mod logging;
+pub mod maintenance;
 pub mod media;
 pub mod monitor_engine;
 pub mod music_video_save;
 pub mod navidrome;
 pub mod navidrome_ratings;
 pub mod net;
+pub mod notifications;
 pub mod now_playing;
 pub mod pairing;
 pub mod playback_sync;
@@ -73,7 +75,7 @@ use crate::monitor_engine::MonitorEngine;
 /// router and serve until interrupted.
 pub async fn serve(cli_port: Option<u16>, cli_host: Option<String>) -> anyhow::Result<()> {
     let config = ServerConfig::resolve(cli_port, cli_host);
-    logging::init(&config.log_level);
+    logging::init(&config.log_level, &config.paths.database_dir);
     config.paths.ensure_created()?;
     config.publish_port();
 
@@ -460,6 +462,11 @@ pub fn build_router(state: AppState) -> Router {
         // on `/test`, so they carry no `library_only` guard. Every route
         // re-checks the admin role itself.
         .merge(routes::acoustid::router())
+        // Export diagnostics reads the settings, the log file and disk usage
+        // only, so it carries no `library_only` guard; the rule table already
+        // classifies `/api/diagnostics` as admin-only, and the handler
+        // re-checks the role itself.
+        .merge(routes::diagnostics::router())
         // The storage-quota routes (`API-18`) answer from the quotas store and
         // the library listing only, so they carry no `library_only` guard; the
         // rule table already classifies `/api/users/storage*` as admin-only

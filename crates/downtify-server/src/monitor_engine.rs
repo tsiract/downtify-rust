@@ -43,7 +43,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde_json::json;
@@ -52,6 +54,7 @@ use downtify_core::paths::locate_library_file;
 use downtify_core::settings::Settings;
 use downtify_db::DownloadJob;
 use downtify_download::DownloadQueue;
+use downtify_download::pause::{MemoryLevel, QueuePause};
 use downtify_download::progress::STATUS_QUEUED;
 use downtify_download::queue::JobOutcome;
 use downtify_library::library_context::{
@@ -102,12 +105,50 @@ fn end_check(playlist_id: i64) {
     }
 }
 
+/// Watch checks past their turn and working, not those still lined up
+/// (`monitor/core.py:_checks_active`, read by the memory guard).
+static CHECKS_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+/// How often a check held back by the memory guard looks again
+/// (`_MEMORY_CHECK_POLL`), the production value.
+pub const MEMORY_CHECK_POLL: f64 = 2.0;
+
+/// Watch checks working right now, for the memory figures (`checks_active`).
+pub fn checks_active() -> usize {
+    CHECKS_ACTIVE.load(Ordering::SeqCst)
+}
+
+/// While memory is high (the guard's `careful`), one check at a time instead of
+/// `CHECKS_AT_ONCE` (`_memory_check_room`).
+///
+/// The caller holds the returned [`MemoryCheckRoom`] for the length of the
+/// check; dropping it frees the place. The poll interval is a parameter so the
+/// tests need not wait the production two seconds.
+pub async fn memory_check_room(pause: &QueuePause, poll_seconds: f64) -> MemoryCheckRoom {
+    while pause.memory_level() != MemoryLevel::Normal && checks_active() >= 1 {
+        tokio::time::sleep(Duration::from_secs_f64(poll_seconds)).await;
+    }
+    CHECKS_ACTIVE.fetch_add(1, Ordering::SeqCst);
+    MemoryCheckRoom
+}
+
+/// A place taken by [`memory_check_room`], freed on drop (`_memory_check_room`'s
+/// `finally: _checks_active -= 1`).
+pub struct MemoryCheckRoom;
+
+impl Drop for MemoryCheckRoom {
+    fn drop(&mut self) {
+        CHECKS_ACTIVE.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// The live monitor engine: everything a watch check needs.
 #[derive(Clone)]
 pub struct MonitorEngine {
     store: Arc<MonitorStore>,
     downloads: Arc<JobRegistry>,
     queue: Arc<DownloadQueue>,
+    pause: Arc<QueuePause>,
     hub: Hub,
     backoff: Arc<Backoff>,
     settings: Arc<Settings>,
@@ -122,6 +163,7 @@ impl MonitorEngine {
             store: Arc::clone(&state.monitor),
             downloads: Arc::clone(&state.downloads),
             queue: Arc::clone(&state.queue),
+            pause: Arc::clone(&state.queue_pause),
             hub: state.hub.clone(),
             backoff: Arc::clone(&state.backoff),
             settings: Arc::clone(&state.settings),
@@ -133,13 +175,17 @@ impl MonitorEngine {
     /// Check *watch* now, whatever the sweep's schedule says — an initial or an
     /// immediate check the routes start, and the sweep's own turn
     /// (`_check_watch_online`). One check per watch at a time: a second call
-    /// answers `Ok(0)` at once rather than checking the watch twice.
+    /// answers `Ok(0)` at once rather than checking the watch twice. While
+    /// memory is high the check waits for its turn, so at most one runs at once
+    /// (`_memory_check_room`).
     pub async fn check_now(&self, watch: MonitoredPlaylist) -> Result<usize, String> {
         if !begin_check(watch.id) {
             return Ok(0);
         }
         let id = watch.id;
+        let room = memory_check_room(&self.pause, MEMORY_CHECK_POLL).await;
         let outcome = self.check_watch_owned(watch).await;
+        drop(room);
         end_check(id);
         outcome
     }

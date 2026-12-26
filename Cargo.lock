@@ -533,7 +533,9 @@ dependencies = [
 name = "downtify-core"
 version = "3.16.1"
 dependencies = [
+ "chrono",
  "dotenvy",
+ "libc",
  "mime_guess",
  "regex",
  "serde_json",

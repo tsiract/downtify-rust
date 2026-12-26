@@ -610,6 +610,60 @@ its keys keep **insertion order** (`days`, `library`, `by_provider`, `working`,
 `serde_json`'s `preserve_order` and build the map in the Python order, but keep
 the current values.
 
+## DEV-28 — Export diagnostics: unported facts stand in for the Python values
+
+**Observed (upstream):** `downtify/core/diagnostics.py::collect_system` fills
+its `## System` section from the running Python process — the pinned `yt-dlp`
+version, `platform.platform()`/`platform.machine()`, the cgroup/`memory.py`
+reading, and the Python runtime version. The route
+(`downtify/web/routes/diagnostics.py`) also threads in
+`maintenance_routes.song_count()` (songs in the library) and the notification
+dispatcher's config (`notifications_routes.dispatcher.cfg`) as the report's
+`## Notifications` section.
+
+**Deviation (reconstruction):** `crates/downtify-core/src/diagnostics.rs` and
+`crates/downtify-server/src/routes/diagnostics.rs` port the report exactly, but
+four facts cannot be read yet and stand in for the Python value:
+1. `yt-dlp`, `Python` and `Memory` are `'unknown'` — the pinned yt-dlp version,
+   a Python runtime and the cgroup memory reader are not ported.
+2. `System` and `Architecture` report `std::env::consts::OS` / `::ARCH` (the OS
+   and CPU the binary was built for) instead of `platform.platform()` /
+   `platform.machine()`.
+3. `Songs in library` is `'unknown'`: the maintenance counter
+   (`maintenance.py::song_count`, which returns `None` before its first count)
+   has no Rust port, so `None` is passed — the same value Python shows early on.
+4. `## Notifications` is an empty `{}`: the notification dispatcher that owned
+   it is not ported.
+
+Everything else matches: `Downtify`, `ffmpeg` (`ffmpeg -version` first line),
+`In Docker`, the two disk figures (`statvfs`), `Running for` (the process start
+marker), the features list, the settings/notifications scrubbing, the
+environment allow-list, the log tail across the rotated file, and the three
+secret-removal passes.
+
+**Rebuild rule:** fill each `'unknown'` (and the empty notifications map) when
+its source lands — the yt-dlp pin, the memory reader (since ported, in
+`downtify-core` `memory`; the report does not read it yet), the song counter and
+the notifications dispatcher — leaving the report's shape untouched.
+
+## DEV-29 — `memory.trim()` has no Python garbage collector
+
+**Observed (upstream):** `downtify/maintenance/memory.py::trim` frees memory
+back to the OS in two steps: `gc.collect()` (run Python's cyclic garbage
+collector) and then `ctypes.CDLL('libc.so.6').malloc_trim(0)` (ask glibc to
+return free arena memory), swallowing an `OSError`/`AttributeError` off glibc.
+
+**Deviation (reconstruction):** `crates/downtify-core/src/memory.rs::trim`
+keeps only the second step, and only where it exists: it declares `malloc_trim`
+and calls it under `#[cfg(all(target_env = "gnu", target_os = "linux"))]`, so it
+is a no-op on musl and on macOS. Rust has no cyclic GC and no `gc.collect()`
+equivalent, so the first step has nothing to do here. The visible contract —
+"free what can be freed, never raise" — is unchanged; on a glibc/Linux host the
+behaviour matches the Python original.
+
+**Rebuild rule:** none required. If a future allocator exposes an explicit
+collect, call it before `malloc_trim`; keep `trim` infallible.
+
 ## Doc-vs-code items that were checked and found consistent
 
 Recorded so the rebuild team does not chase them:
