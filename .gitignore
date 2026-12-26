@@ -34,3 +34,4 @@ Thumbs.db
 # Local data volumes (dev)
 /docker/data
 /docker/downloads
+/.dev/
