@@ -698,6 +698,45 @@ exact `.5`.
 implementation detail; preserve the routes, the guard header, the refusal
 messages and the pending-profile semantics.
 
+## DEV-31 — The star-rating route's state file and shutdown cancellation
+
+**Observed (upstream):** `downtify/web/routes/navidrome_ratings.py` keeps its
+`navidrome_ratings.json` in `_data_dir()` — `Path(state.settings_path).parent`
+when the state carries one, else `/data`. The walk runs as an `asyncio` task
+named `navidrome-ratings`; a `POST /cancel` sets the job's `cancel` flag and the
+worker reports `stopped`, while a process shutdown raises `asyncio.CancelledError`
+inside the task and the route records the run as `interrupted` (so the next run
+resumes). `_navidrome_message(exc)` returns the failure text with the `httpx`
+exception's class name appended (`Could not reach Navidrome (ConnectError)`).
+
+**Deviation (reconstruction):** `crates/downtify-server/src/routes/navidrome_ratings.rs`
+keeps every observable behaviour (the same three routes, the same
+`409 ratings_busy` / `400 navidrome_not_configured` / `403 admin_required`
+refusals, the `409`-library-only refusal raised by the run itself, the same
+`202`-while-waiting gate, the same `SAVE_EVERY=25` resume save):
+
+- the state file is `<data>/navidrome_ratings.json` under
+  `state.paths.database_dir`, because the Rust `AppState` has no `settings_path`
+  field (the same substitution `DEV-30` records for the radio settings file);
+- `_navidrome_message`'s `(ConnectError)` suffix is dropped: the Subsonic client
+  folds transport and unreadable failures into single messages
+  (`navidrome::UNREACHABLE_NAVIDROME` / `navidrome::UNREADABLE_NAVIDROME`, or
+  `HTTP <n>`), so the text is the message alone (truncated to 160 chars, as
+  Python does);
+- Python's `ValueError` (an unreadable Subsonic body) is folded into a
+  `SubsonicError` by the client, so it fails the job as `navidrome_failed` the
+  same way (`ratings_failed` is left for an unexpected panic);
+- Rust has no `asyncio.CancelledError`. `shutdown_signal()` calls
+  `routes::navidrome_ratings::cancel_on_shutdown()`, which flips the running
+  job's `cancel` flag (best effort) so the worker stops promptly and the finished
+  run is marked `interrupted`; the process may still exit before the worker
+  notices, in which case the run is left `stopped` and the saved resume point
+  still carries the next run forward.
+
+**Rebuild rule:** treat the state-file path and the shutdown mechanics as
+implementation detail; preserve the routes, the refusals, the resume/`last_run`
+state file shape and the `202`-while-waiting behaviour.
+
 ## Doc-vs-code items that were checked and found consistent
 
 Recorded so the rebuild team does not chase them:

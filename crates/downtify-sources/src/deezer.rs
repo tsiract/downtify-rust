@@ -425,7 +425,7 @@ fn has_real_picture(row: &Value) -> bool {
 
 /// Of the rows whose name is *name* - the same name on disk, so `AC/DC`
 /// matches `ACDC` - the one with the most fans, or `None`.
-fn most_popular_exact_match(rows: &[Value], name: &str) -> Option<Value> {
+pub fn most_popular_exact_match(rows: &[Value], name: &str) -> Option<Value> {
     let wanted = file_name_key(name);
     if wanted.is_empty() {
         return None;

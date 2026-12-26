@@ -563,14 +563,14 @@ fn navidrome_failure(failure: &SubsonicFailure) -> Json {
 }
 
 /// `md5(text)` as lowercase hex.
-fn md5_hex(text: &str) -> String {
+pub(crate) fn md5_hex(text: &str) -> String {
     use md5::{Digest, Md5};
     let digest = Md5::digest(text.as_bytes());
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// A random URL-safe salt (Python `secrets.token_urlsafe(8)[:12]`).
-fn random_salt() -> String {
+pub(crate) fn random_salt() -> String {
     use rand::Rng;
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut rng = rand::thread_rng();
@@ -808,7 +808,7 @@ pub async fn check_navidrome<P: Prober>(cfg: &Json, probe: &P) -> Json {
 
 /// Percent-encode a query string the way `urlencode` does (plus-encoding is not
 /// needed for these parameter values).
-fn encode_query(params: &[(String, String)]) -> String {
+pub(crate) fn encode_query(params: &[(String, String)]) -> String {
     use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
     params
         .iter()

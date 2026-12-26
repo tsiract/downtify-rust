@@ -141,6 +141,12 @@ pub async fn serve(cli_port: Option<u16>, cli_host: Option<String>) -> anyhow::R
     downtify_tagging::cover_upgrade::configure(&state.paths.database_dir);
     routes::covers::configure(&state);
 
+    // The star-rating run registers its `ratings` job kind so the coordinator
+    // can give it a turn after a restart, and its hourly schedule loop comes up
+    // with the other watchers below (`web/app.py` task
+    // `navidrome-ratings-schedule`).
+    routes::navidrome_ratings::configure(&state);
+
     // Bring the maintenance line and the Focus switch back up before anything
     // can download: a Focus left on holds downloads again, and the coordinator
     // re-queues what a restart interrupted (`web/app.py:412`, `:784`).
@@ -155,6 +161,7 @@ pub async fn serve(cli_port: Option<u16>, cli_host: Option<String>) -> anyhow::R
     spawn_reconcile_watch(state.clone());
     spawn_trash_watch(state.clone());
     spawn_maintenance_watch(state.clone());
+    routes::navidrome_ratings::spawn_schedule_loop(state.clone());
     let app = build_router(state);
 
     let listener = tokio::net::TcpListener::bind(config.bind_addr()).await?;
@@ -176,6 +183,10 @@ pub async fn serve(cli_port: Option<u16>, cli_host: Option<String>) -> anyhow::R
 async fn shutdown_signal() {
     if tokio::signal::ctrl_c().await.is_ok() {
         tracing::info!("shutdown signal received");
+        // Give an in-flight star-rating run the best-effort cancellation the
+        // Python route gets from `asyncio.CancelledError`: flip its cancel flag
+        // so the worker records the run as `interrupted` instead of `done`.
+        routes::navidrome_ratings::cancel_on_shutdown();
     }
 }
 
@@ -576,6 +587,11 @@ pub fn build_router(state: AppState) -> Router {
         // monitor store only, so it carries no `library_only` guard; every
         // route re-checks the admin role itself.
         .merge(routes::covers::router())
+        // The star-rating run (`API-36`) answers from the Navidrome and Deezer
+        // clients and the job state only, so it carries no `library_only` guard
+        // (the run re-checks the switch itself); every route re-checks the
+        // admin role itself.
+        .merge(routes::navidrome_ratings::router())
         .merge(routes::files::router())
         .merge(routes::stream::router())
         // The Subsonic bridge answers at `/rest/<method>`, the one prefix the

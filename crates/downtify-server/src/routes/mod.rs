@@ -18,6 +18,7 @@ pub mod library;
 pub mod likes;
 pub mod monitor;
 pub mod music_video;
+pub mod navidrome_ratings;
 pub mod playlists;
 pub mod queue;
 pub mod radio;
