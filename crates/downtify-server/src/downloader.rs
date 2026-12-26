@@ -503,21 +503,7 @@ fn acquire_request(
 
 /// The [`tags::TagFields`] for a song, with the fetched cover attached.
 fn tag_fields(song: &Song, cover: Option<Vec<u8>>) -> tags::TagFields {
-    let (track_number, album_track_total) = naming::album_track_index(song);
-    tags::TagFields {
-        title: song.name.clone(),
-        artists: song.artists.clone(),
-        album_artist: naming::album_artist_for_tags(song),
-        album: song.album_name.clone(),
-        recording_date: naming::recording_date(song),
-        genre: song.genre.clone().unwrap_or_default(),
-        release_type: naming::release_type_for_tags(song),
-        explicit: song.explicit,
-        compilation: song.compilation.unwrap_or(false),
-        track_number,
-        album_track_total,
-        cover,
-    }
+    tags::TagFields::from_song(song, cover)
 }
 
 /// The video id the song already carries: an explicit `youtube_id`, or, for a

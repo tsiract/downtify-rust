@@ -33,16 +33,21 @@ use serde_json::{Map, Value as Json, json};
 use lofty::file::AudioFile;
 
 use downtify_core::paths::locate_library_file;
+use downtify_db::store::JOB_SKIPPED;
 use downtify_db::{JobInput, UpgradeCheck, check_is_fresh};
 use downtify_sources::http::HttpClient;
 use downtify_sources::song::Song;
 use downtify_tagging::cover::{ARTWORK_SOURCES, PREFERENCE_HIGHEST, best_cover, current_cover};
+use downtify_tagging::isrc;
 use downtify_tagging::lyrics::{
-    LrcSettings, Lyrics, LyricsCache, fetch as fetch_lyrics, has_synced_lyrics, read_track_lyrics,
+    LrcSettings, Lyrics, LyricsCache, fetch as fetch_lyrics, has_synced_lyrics, lrc_path_for,
+    read_track_lyrics, write_to_file,
 };
+use downtify_tagging::tags::{TagFields, embed_metadata};
 
 use crate::catalog::Entry;
 use crate::library_context::{LibraryContext, UPGRADE_STAGING_MARKER};
+use crate::music_video::KIND_LYRIC;
 
 // ── Categories ────────────────────────────────────────────────────────
 /// Replace a cover smaller than the target with the largest one a source has.
@@ -831,6 +836,379 @@ pub fn resolve_track(stored_path: &str, ctx: &LibraryContext) -> Option<PathBuf>
         ctx.slskd_dir.as_deref(),
         &ctx.extra_dirs,
     )
+}
+
+// ── Applying one track ────────────────────────────────────────────────
+/// The detail an upgrade reports when the file's filesystem is read-only
+/// (Python `_READ_ONLY_DETAIL`).
+pub const READ_ONLY_DETAIL: &str = "Read-only filesystem; original file left unchanged";
+
+/// The result of working one track (Python `UpgradeOutcome`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpgradeOutcome {
+    /// One of the `JOB_*` statuses.
+    pub status: String,
+    /// A short human description of what happened.
+    pub detail: String,
+    /// The categories the write changed.
+    pub changed: Vec<String>,
+    /// The cover's short side after the pass, in pixels.
+    pub artwork_px: i64,
+    /// Which source the new cover came from (`""` when none).
+    pub artwork_source: String,
+    /// Whether the categories looked at may be marked as checked. `false` only
+    /// when nothing was looked at (a skip before any remote work).
+    pub checked: bool,
+    /// A failure that says something is wrong beyond this one track (the
+    /// search is down, yt-dlp can't download): enough of them in a row pause
+    /// the run.
+    pub strike: bool,
+    /// YouTube Music was asked for this track: the run waits before the next.
+    pub asked: bool,
+}
+
+impl Default for UpgradeOutcome {
+    fn default() -> Self {
+        // The original's dataclass defaults: a skip, nothing changed, and the
+        // categories considered checked.
+        UpgradeOutcome {
+            status: JOB_SKIPPED.to_string(),
+            detail: String::new(),
+            changed: Vec::new(),
+            artwork_px: 0,
+            artwork_source: String::new(),
+            checked: true,
+            strike: false,
+            asked: false,
+        }
+    }
+}
+
+/// Raised while a track is worked on: stop the run here, keep this track
+/// queued, and show the message as the reason. For what no later track would
+/// get past either (YouTube's bot check, a full disk) — Python `PauseUpgrade`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PauseUpgrade {
+    /// Shown as the run's pause reason.
+    pub reason: String,
+}
+
+impl PauseUpgrade {
+    /// A pause that carries `reason` as its message.
+    pub fn new(reason: impl Into<String>) -> Self {
+        PauseUpgrade {
+            reason: reason.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for PauseUpgrade {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+impl std::error::Error for PauseUpgrade {}
+
+/// Inspect mount flags, including when the process runs as root
+/// (Python `_read_only_filesystem`).
+///
+/// Windows has no `statvfs`; staging still reports any write failure — and the
+/// original returns `False` there too. Permission bits are deliberately not
+/// used, so an unexpected access error is not turned into a skip.
+#[cfg(unix)]
+pub fn read_only_filesystem(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+
+    let read_only = libc::ST_RDONLY as libc::c_ulong;
+    for target in [Some(path), path.parent()] {
+        let Some(target) = target else { continue };
+        let Ok(cpath) = std::ffi::CString::new(target.as_os_str().as_bytes()) else {
+            continue;
+        };
+        let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(cpath.as_ptr(), &mut stats) } == 0
+            && stats.f_flag & read_only != 0
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Windows has no `statvfs`; the original returns `False` there too.
+#[cfg(not(unix))]
+pub fn read_only_filesystem(_path: &Path) -> bool {
+    false
+}
+
+/// Word a pass's changed categories for the job's detail (Python
+/// `_outcome_detail`): the artwork is named with its size and source.
+pub fn outcome_detail(changed: &[String], artwork: &Artwork) -> String {
+    changed
+        .iter()
+        .map(|name| {
+            if name == CATEGORY_ARTWORK && artwork.px != 0 {
+                format!("artwork {}px ({})", artwork.px, artwork.source)
+            } else {
+                name.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// `3:25` for a video's length, empty for an unknown one (Python
+/// `_video_length`).
+fn video_length(seconds: i64) -> String {
+    if seconds > 0 {
+        format!("{}:{:02}", seconds / 60, seconds % 60)
+    } else {
+        String::new()
+    }
+}
+
+/// `Found, not downloaded: "Title" by Artist (3:25, official)`: what a lookup
+/// says of a song, worded so nobody takes the run for one that saved
+/// something. A lyric video is named as one (Python `_found_note`).
+pub fn found_note(find: &Json) -> String {
+    let title = find.get("video_title").map(json_scalar).unwrap_or_default();
+    let mut text = format!("Found, not downloaded: \"{title}\"");
+    let artist = find
+        .get("video_artist")
+        .map(json_scalar)
+        .unwrap_or_default();
+    if !artist.is_empty() {
+        text.push_str(&format!(" by {artist}"));
+    }
+    let mut notes: Vec<String> = Vec::new();
+    let length = video_length(
+        find.get("seconds")
+            .map(|value| py_int(value, 0))
+            .unwrap_or(0),
+    );
+    if !length.is_empty() {
+        notes.push(length);
+    }
+    if find.get("official").map(is_truthy).unwrap_or(false) {
+        notes.push("official".to_string());
+    }
+    if find.get("kind").and_then(Json::as_str) == Some(KIND_LYRIC) {
+        notes.push("lyric video".to_string());
+    }
+    if notes.is_empty() {
+        text
+    } else {
+        format!("{text} ({})", notes.join(", "))
+    }
+}
+
+/// Publish `source` as `destination` on the destination's filesystem, keeping
+/// `source` until the copy is verified (Python `_publish_staged_lrc`).
+///
+/// Audio and centralized lyrics may be different Docker bind mounts; a plain
+/// `rename(source, destination)` would then raise `EXDEV`. So the copy is
+/// written beside the destination and only moved once its bytes match.
+pub fn publish_staged_lrc(source: &Path, destination: &Path) -> io::Result<()> {
+    let parent = destination
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let (temporary, mut output) = create_temp_lrc(parent)?;
+    match copy_verified(source, destination, &temporary, &mut output) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = std::fs::remove_file(&temporary);
+            Err(error)
+        }
+    }
+}
+
+/// A fresh `.downtify-upgrade-lrc-*.tmp` beside the destination (Python's
+/// `NamedTemporaryFile(prefix='.downtify-upgrade-lrc-', suffix='.tmp')`).
+fn create_temp_lrc(parent: &Path) -> io::Result<(PathBuf, std::fs::File)> {
+    for attempt in 0..1000u32 {
+        let name = format!(
+            ".downtify-upgrade-lrc-{}-{}-{attempt}.tmp",
+            std::process::id(),
+            temp_marker(),
+        );
+        let path = parent.join(name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => return Ok((path, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::other("could not create a temporary lyrics file"))
+}
+
+/// A per-call marker, so two calls in the same nanosecond don't collide.
+fn temp_marker() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0)
+}
+
+/// Fill `temporary` from `source`, verify it byte-for-byte, then move it onto
+/// `destination` and drop `source` (the body of Python `_publish_staged_lrc`).
+fn copy_verified(
+    source: &Path,
+    destination: &Path,
+    temporary: &Path,
+    output: &mut std::fs::File,
+) -> io::Result<()> {
+    let mut incoming = std::fs::File::open(source)?;
+    io::copy(&mut incoming, output)?;
+    output.set_permissions(std::fs::metadata(source)?.permissions())?;
+    output.sync_all()?;
+    if std::fs::read(temporary)? != std::fs::read(source)? {
+        return Err(io::Error::other("Staged lyrics copy failed verification"));
+    }
+    std::fs::rename(temporary, destination)?;
+    std::fs::remove_file(source)
+}
+
+/// Rewrite `full` through a verified working copy (Python `_write_upgrade`):
+/// error text, or `None` when the file was replaced.
+///
+/// `artwork.data` (a new, bigger cover) is embedded, else the file's own cover
+/// is written back so a metadata-only pass never strips artwork. `write_tags`
+/// false leaves the metadata alone (an artwork- or lyrics-only upgrade).
+#[allow(clippy::too_many_arguments)]
+pub fn write_upgrade(
+    full: &Path,
+    song: &Song,
+    artwork: &Artwork,
+    new_lyrics: Option<&Lyrics>,
+    write_tags: bool,
+    embed_synced: bool,
+    settings: &LrcSettings,
+) -> Option<String> {
+    let staged = match stage(full) {
+        Ok(staged) => staged,
+        Err(error) => return Some(stage_error(&error)),
+    };
+
+    if write_tags {
+        // The existing cover is written back when nothing better was found,
+        // so a metadata-only pass never strips artwork.
+        let keep = current_cover(full);
+        let cover = artwork
+            .data
+            .clone()
+            .or_else(|| keep.map(|candidate| candidate.data));
+        let fields = TagFields::from_song(song, cover);
+        if let Err(error) = embed_metadata(&staged.staged, &fields) {
+            discard(&staged);
+            tracing::warn!(file = %full.display(), %error, "library upgrade: tagging failed");
+            return Some(truncate_error(&error.to_string()));
+        }
+    }
+    if let Some(lyrics) = new_lyrics {
+        let sidecar = staged.staged.with_extension("lrc");
+        if let Err(error) = write_to_file(
+            &staged.staged,
+            lyrics,
+            settings,
+            Some(&sidecar),
+            embed_synced,
+        ) {
+            discard(&staged);
+            tracing::warn!(file = %full.display(), %error, "library upgrade: lyrics failed");
+            return Some(truncate_error(&error.to_string()));
+        }
+    }
+
+    let staged_lrc = staged.staged.with_extension("lrc");
+    if !commit(&staged) {
+        let _ = std::fs::remove_file(&staged_lrc);
+        return Some("The rewritten file did not verify; kept the original".to_string());
+    }
+    if let Some(data) = &artwork.data {
+        // The album folder's cover.jpg follows the bigger cover.
+        let folder = full.parent().unwrap_or_else(|| Path::new("."));
+        crate::album_covers::follow_song_cover(folder, Some(data));
+    }
+    if new_lyrics.is_some() && staged_lrc.exists() {
+        let dest_lrc = lrc_path_for(full, settings, None);
+        // A publication failure leaves the audio already replaced; the
+        // original lets the error out, which the run records as a failure.
+        if let Err(error) = publish_staged_lrc(&staged_lrc, &dest_lrc) {
+            return Some(truncate_error(&error.to_string()));
+        }
+        let beside = full.with_extension("lrc");
+        if dest_lrc != beside {
+            let _ = std::fs::remove_file(beside);
+        }
+    }
+    None
+}
+
+/// Run `write` (one tag writer, true when it wrote) on a verified working copy
+/// of `full`: only that tag changes (Python `_write_staged`). Error text
+/// (`failure` when the writer didn't write) or `None`.
+pub fn write_staged(
+    full: &Path,
+    write: impl FnOnce(&Path) -> bool,
+    failure: &str,
+) -> Option<String> {
+    let staged = match stage(full) {
+        Ok(staged) => staged,
+        Err(error) => return Some(stage_error(&error)),
+    };
+    if !write(&staged.staged) {
+        discard(&staged);
+        return Some(failure.to_string());
+    }
+    if !commit(&staged) {
+        return Some("The rewritten file did not verify; kept the original".to_string());
+    }
+    None
+}
+
+/// Add `code` as `full`'s ISRC through a verified working copy (only that tag
+/// changes); error text or `None` (Python `_write_isrc`).
+pub fn write_isrc(full: &Path, code: &str) -> Option<String> {
+    write_staged(
+        full,
+        |staged| isrc::write(staged, code).unwrap_or(false),
+        "Could not write the ISRC tag",
+    )
+}
+
+/// The message a write layer returns when the working copy can't be made: a
+/// read-only mount is reported as such (a skip), anything else as a staging
+/// failure.
+fn stage_error(error: &io::Error) -> String {
+    if is_read_only_error(error) {
+        READ_ONLY_DETAIL.to_string()
+    } else {
+        format!("Could not stage a copy: {error}")
+    }
+}
+
+/// Whether a staging error is the read-only-filesystem one (Python checks
+/// `exc.errno == errno.EROFS`).
+#[cfg(unix)]
+fn is_read_only_error(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(libc::EROFS)
+}
+
+#[cfg(not(unix))]
+fn is_read_only_error(_error: &io::Error) -> bool {
+    false
+}
+
+/// `str(exc)[:200]`: the first 200 characters of an error's message.
+fn truncate_error(text: &str) -> String {
+    text.chars().take(200).collect()
 }
 
 // ── Small helpers ─────────────────────────────────────────────────────
@@ -1632,5 +2010,261 @@ mod tests {
         )
         .await;
         assert!(found.is_none());
+    }
+
+    // ── Applying one track ─────────────────────────────────────────────
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn the_outcome_defaults_to_a_skip_that_was_checked() {
+        let outcome = UpgradeOutcome::default();
+        assert_eq!(outcome.status, JOB_SKIPPED);
+        assert_eq!(outcome.detail, "");
+        assert!(outcome.changed.is_empty());
+        assert!(outcome.checked);
+        assert!(!outcome.strike);
+        assert!(!outcome.asked);
+    }
+
+    #[test]
+    fn a_writable_directory_is_not_read_only() {
+        let temp = TempDir::new("rw");
+        let track = temp.0.join("a.wav");
+        write_wav(&track, 1.0);
+        assert!(!read_only_filesystem(&track));
+        // A path with no parent still gets a straight answer.
+        assert!(!read_only_filesystem(Path::new(".")));
+    }
+
+    #[test]
+    fn the_outcome_detail_names_artwork_with_its_size_and_source() {
+        let changed = vec![CATEGORY_ARTWORK.to_string(), CATEGORY_LYRICS.to_string()];
+        let artwork = Artwork {
+            data: None,
+            px: 1200,
+            source: "deezer".to_string(),
+        };
+        assert_eq!(
+            outcome_detail(&changed, &artwork),
+            "artwork 1200px (deezer), lyrics"
+        );
+        // With no pixel size the category name stands on its own.
+        assert_eq!(
+            outcome_detail(&[CATEGORY_ARTWORK.to_string()], &Artwork::default()),
+            "artwork"
+        );
+        assert_eq!(outcome_detail(&[], &Artwork::default()), "");
+    }
+
+    #[test]
+    fn a_lookup_note_reads_as_found_but_not_downloaded() {
+        let find = json!({
+            "video_title": "Song",
+            "video_artist": "Artist",
+            "seconds": 205,
+            "official": true,
+            "kind": "lyric",
+        });
+        assert_eq!(
+            found_note(&find),
+            "Found, not downloaded: \"Song\" by Artist (3:25, official, lyric video)"
+        );
+        // Nothing worth a parenthetical: it is left off entirely.
+        let bare = json!({
+            "video_title": "Song",
+            "video_artist": "",
+            "seconds": 0,
+            "official": false,
+        });
+        assert_eq!(found_note(&bare), "Found, not downloaded: \"Song\"");
+    }
+
+    #[test]
+    fn published_lyrics_reach_the_destination_keeping_their_mode() {
+        let temp = TempDir::new("publish");
+        let source_dir = temp.0.join("audio");
+        let dest_dir = temp.0.join("lyrics/sub");
+        std::fs::create_dir_all(&source_dir).unwrap();
+        let source = source_dir.join("a.downtify-upgrade.lrc");
+        std::fs::write(&source, "[00:01.00] line").unwrap();
+        set_mode(&source, 0o640);
+        let destination = dest_dir.join("a.lrc");
+
+        publish_staged_lrc(&source, &destination).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&destination).unwrap(),
+            "[00:01.00] line"
+        );
+        assert_eq!(mode_of(&destination), 0o640);
+        assert!(!source.exists());
+        // Only the published file is left in the destination directory.
+        let names: Vec<String> = std::fs::read_dir(&dest_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["a.lrc".to_string()]);
+    }
+
+    #[test]
+    fn a_failed_publication_keeps_the_source_and_leaves_no_temporary() {
+        let temp = TempDir::new("publish-fail");
+        let source = temp.0.join("a.downtify-upgrade.lrc");
+        std::fs::write(&source, "words").unwrap();
+        // Renaming a file onto an existing directory fails.
+        let destination = temp.0.join("occupied");
+        std::fs::create_dir_all(&destination).unwrap();
+
+        assert!(publish_staged_lrc(&source, &destination).is_err());
+
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), "words");
+        assert!(destination.is_dir());
+        let temporaries = std::fs::read_dir(&temp.0)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".downtify-upgrade-lrc-")
+            })
+            .count();
+        assert_eq!(temporaries, 0);
+    }
+
+    #[test]
+    fn a_writer_that_left_a_bad_copy_is_thrown_away() {
+        let temp = TempDir::new("write-verify");
+        let track = temp.0.join("a.wav");
+        write_wav(&track, 3.0);
+        let original = std::fs::read(&track).unwrap();
+
+        let error = write_staged(
+            &track,
+            |staged| {
+                // The tag writer blew up and left an empty copy.
+                std::fs::write(staged, b"").unwrap();
+                true
+            },
+            "unused",
+        );
+        assert_eq!(
+            error.as_deref(),
+            Some("The rewritten file did not verify; kept the original")
+        );
+        assert_eq!(std::fs::read(&track).unwrap(), original);
+        assert!(!staging_path(&track).exists());
+    }
+
+    #[test]
+    fn a_writer_that_wrote_nothing_reports_its_failure() {
+        let temp = TempDir::new("write-noop");
+        let track = temp.0.join("a.wav");
+        write_wav(&track, 1.0);
+
+        let error = write_staged(&track, |_| false, "Could not write the ISRC tag");
+        assert_eq!(error.as_deref(), Some("Could not write the ISRC tag"));
+        assert!(track.is_file());
+        assert!(!staging_path(&track).exists());
+    }
+
+    #[test]
+    fn write_isrc_reports_a_code_the_writer_declines() {
+        let temp = TempDir::new("isrc");
+        let track = temp.0.join("a.wav");
+        write_wav(&track, 1.0);
+        // Not a twelve-character ISRC: the writer declines to write.
+        assert_eq!(
+            write_isrc(&track, "not an isrc").as_deref(),
+            Some("Could not write the ISRC tag")
+        );
+        assert!(!staging_path(&track).exists());
+    }
+
+    #[test]
+    fn an_upgrade_rewrites_through_a_verified_copy() {
+        let temp = TempDir::new("upgrade-none");
+        let track = temp.0.join("a.wav");
+        write_wav(&track, 3.0);
+        let settings = lrc_beside(&temp.0);
+
+        let error = write_upgrade(
+            &track,
+            &song_from_tags(&entry()),
+            &Artwork::default(),
+            None,
+            true,
+            false,
+            &settings,
+        );
+        assert_eq!(error, None);
+        assert!(track.is_file());
+        assert!(!staging_path(&track).exists());
+        assert!(!temp.0.join("a.lrc").exists());
+    }
+
+    #[test]
+    fn an_upgrade_publishes_the_lrc_beside_the_audio() {
+        let temp = TempDir::new("upgrade-lrc");
+        let track = temp.0.join("a.wav");
+        write_wav(&track, 3.0);
+        let settings = lrc_beside(&temp.0);
+        let lyrics = Lyrics {
+            plain: Some("words".to_string()),
+            synced: Some("[00:01.00] words".to_string()),
+        };
+
+        let error = write_upgrade(
+            &track,
+            &song_from_tags(&entry()),
+            &Artwork::default(),
+            Some(&lyrics),
+            false,
+            false,
+            &settings,
+        );
+        assert_eq!(error, None);
+        // `lrc_beside` keeps the sidecar next to the audio.
+        assert_eq!(
+            std::fs::read_to_string(temp.0.join("a.lrc")).unwrap(),
+            "[00:01.00] words"
+        );
+        // Neither the staged audio nor its staged sidecar is left behind.
+        assert!(!staging_path(&track).exists());
+        assert!(!staging_path(&track).with_extension("lrc").exists());
+    }
+
+    #[test]
+    fn an_upgrade_reports_a_file_it_cannot_stage() {
+        let temp = TempDir::new("upgrade-missing");
+        let missing = temp.0.join("gone.wav");
+        let settings = lrc_beside(&temp.0);
+
+        let error = write_upgrade(
+            &missing,
+            &song_from_tags(&entry()),
+            &Artwork::default(),
+            None,
+            true,
+            false,
+            &settings,
+        );
+        assert!(
+            error
+                .as_deref()
+                .unwrap_or_default()
+                .starts_with("Could not stage a copy"),
+            "{error:?}"
+        );
     }
 }

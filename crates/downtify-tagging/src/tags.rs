@@ -25,6 +25,8 @@ use lofty::tag::{ItemKey, ItemValue, Tag, TagItem, TagType};
 use crate::advisory::ADVISORY_EXPLICIT;
 use crate::error::{Result, TaggingError};
 
+use downtify_sources::song::Song;
+
 /// The metadata a downloaded file is written with. Every field is optional
 /// in the sense that a blank one is simply not written, exactly as the
 /// downloader leaves it out.
@@ -55,6 +57,30 @@ pub struct TagFields {
     pub album_track_total: Option<i64>,
     /// The cover image bytes (JPEG or PNG), embedded when present.
     pub cover: Option<Vec<u8>>,
+}
+
+impl TagFields {
+    /// The fields a song is written with, with `cover` embedded when present.
+    ///
+    /// Ports `downloader.tag_fields`: the download and the library upgrade tag
+    /// a file the same way, so both build the fields here.
+    pub fn from_song(song: &Song, cover: Option<Vec<u8>>) -> Self {
+        let (track_number, album_track_total) = crate::naming::album_track_index(song);
+        TagFields {
+            title: song.name.clone(),
+            artists: song.artists.clone(),
+            album_artist: crate::naming::album_artist_for_tags(song),
+            album: song.album_name.clone(),
+            recording_date: crate::naming::recording_date(song),
+            genre: song.genre.clone().unwrap_or_default(),
+            release_type: crate::naming::release_type_for_tags(song),
+            explicit: song.explicit,
+            compilation: song.compilation.unwrap_or(false),
+            track_number,
+            album_track_total,
+            cover,
+        }
+    }
 }
 
 /// The tag container a file's extension maps to.

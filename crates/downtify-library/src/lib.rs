@@ -8,6 +8,7 @@
 
 pub mod account_stats;
 pub mod acoustid;
+pub mod album_covers;
 pub mod cache_keys;
 pub mod catalog;
 pub mod csv_import;
