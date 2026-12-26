@@ -169,6 +169,40 @@ pub fn clean_artists(value: Option<&Value>) -> Vec<String> {
     names
 }
 
+/// Every name a song gives its artists by (`_names_of`): each of `artists`,
+/// the album artist, and the artist tag whole and split where Downtify joins
+/// several. Trimmed and lower-cased, empty names dropped.
+pub fn names_of(artists: &[String], album_artist: &str, artist: &str) -> HashSet<String> {
+    let mut names: Vec<&str> = artists.iter().map(String::as_str).collect();
+    names.push(album_artist);
+    names.push(artist);
+    for part in artist.split(';') {
+        names.push(part);
+    }
+    for part in artist.split(" / ") {
+        names.push(part);
+    }
+    for part in artist.split(", ") {
+        names.push(part);
+    }
+    names
+        .into_iter()
+        .map(|name| name.trim().to_lowercase())
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+/// Whether a song with the artist names `names` gets a music video with the
+/// artist list `only` (`music_video_artists`; `artist_wanted`): always when
+/// the list is empty, else when one of the song's artists is on it.
+pub fn artist_wanted(only: Option<&Value>, names: &HashSet<String>) -> bool {
+    let listed: HashSet<String> = clean_artists(only)
+        .into_iter()
+        .map(|name| name.to_lowercase())
+        .collect();
+    listed.is_empty() || listed.iter().any(|name| names.contains(name))
+}
+
 /// The name a video of `track`'s song is saved under (`render_name`).
 pub fn render_name(template: &str, track: &Path, song: &Song) -> String {
     let stem = track

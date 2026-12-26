@@ -23,20 +23,27 @@
 //! `downtify-db` (`library_upgrade`); the per-track work and the run loop
 //! follow in the runner slice.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
-use std::time::SystemTime;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Map, Value as Json, json};
 
 use lofty::file::AudioFile;
 
+use tracing::{debug, error, info, warn};
+
 use downtify_core::paths::locate_library_file;
-use downtify_db::store::{JOB_DONE, JOB_FAILED, JOB_SKIPPED};
+use downtify_db::store::{
+    JOB_DONE, JOB_FAILED, JOB_SKIPPED, LibraryUpgradeStore, MusicVideos, STATE_CANCELLED,
+    STATE_DONE, STATE_PAUSED, STATE_READY, STATE_RUNNING, STATE_SCANNING, UpgradeRun,
+    lyrics_outcome,
+};
 use downtify_db::{JobInput, UpgradeCheck, check_is_fresh};
 use downtify_sources::http::HttpClient;
 use downtify_sources::song::Song;
@@ -48,9 +55,11 @@ use downtify_tagging::lyrics::{
 };
 use downtify_tagging::tags::{TagFields, embed_metadata};
 
+use tokio::task::JoinHandle;
+
 use crate::cache_keys::file_content_key;
 use crate::catalog::Entry;
-use crate::library_context::{LibraryContext, UPGRADE_STAGING_MARKER};
+use crate::library_context::{LibraryContext, UPGRADE_STAGING_MARKER, list_library_entries};
 use crate::music_video::KIND_LYRIC;
 
 // ── Categories ────────────────────────────────────────────────────────
@@ -1406,7 +1415,7 @@ async fn apply_tag(
     category: &str,
     detail: &str,
     write: impl FnOnce() -> Option<String>,
-    stage: &dyn Fn(&str),
+    stage: &StageCallback,
 ) -> UpgradeOutcome {
     stage("writing");
     let old_key = file_content_key(full).unwrap_or_default();
@@ -1469,7 +1478,7 @@ async fn add_isrc(
     full: &Path,
     song: &Song,
     lookup_only: bool,
-    stage: &dyn Fn(&str),
+    stage: &StageCallback,
 ) -> UpgradeOutcome {
     if !isrc::read(full).is_empty() {
         return UpgradeOutcome {
@@ -1651,7 +1660,7 @@ pub async fn upgrade_track(
             &full,
             &song,
             has(ISRC_LOOKUP_ONLY),
-            stage.as_ref(),
+            &stage,
         )
         .await;
     }
@@ -1728,6 +1737,1130 @@ pub async fn upgrade_track(
         artwork_px: artwork.px,
         artwork_source: artwork.source,
         ..UpgradeOutcome::default()
+    }
+}
+
+// ── The run loop ──────────────────────────────────────────────────────
+/// Music video failures in a row before the run pauses itself (Python
+/// `VIDEO_MAX_STRIKES`).
+const VIDEO_MAX_STRIKES: u32 = 3;
+/// Seconds between two music video searches (Python `VIDEO_LOOKUP_GAP`).
+const VIDEO_LOOKUP_GAP: f64 = 1.0;
+/// At most one progress broadcast a second while grinding (Python
+/// `_PUBLISH_INTERVAL_SECONDS`).
+const _PUBLISH_INTERVAL_SECONDS: f64 = 1.0;
+/// The "look up only" markers, which ride along on a run's options but are no
+/// job's category (Python `_LOOKUP_ONLY`).
+const LOOKUP_ONLY: [&str; 2] = [ISRC_LOOKUP_ONLY, ACOUSTID_LOOKUP_ONLY];
+/// The two music-video categories (Python `_VIDEO_CATEGORIES`).
+const VIDEO_CATEGORIES: [&str; 2] = [CATEGORY_VIDEO_LOOKUP, CATEGORY_VIDEO];
+
+/// The per-track, per-category checks a scan reads once (Python the `checks`
+/// dict from `checks_for`).
+type CheckMap = HashMap<String, HashMap<String, UpgradeCheck>>;
+/// A music-video scan's read-once state: the songs that have a video, the
+/// songs one was found for, and the artists a lookup is limited to.
+type VideoState = (HashSet<String>, HashSet<String>, Vec<String>);
+
+/// `text` cut to at most `max` characters (Python `text[:max]`).
+fn truncate(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
+}
+
+/// Why a run couldn't be started (Python raises `RuntimeError` for each).
+#[derive(Debug, thiserror::Error)]
+pub enum RunnerError {
+    /// A run is already draining its queue.
+    #[error("A library upgrade is already running")]
+    AlreadyRunning,
+    /// Audio replacement was asked for but no Deemix replacement is wired.
+    #[error("Deemix replacement is unavailable")]
+    DeemixUnavailable,
+    /// The global download queue is paused.
+    #[error("Resume the global queue before upgrading")]
+    QueuePaused,
+    /// No finished scan is ready to run.
+    #[error("Scan the library before upgrading it")]
+    ScanFirst,
+    /// The latest run isn't paused.
+    #[error("Nothing to resume")]
+    NothingToResume,
+    /// A video run was asked for but no music-video store is wired.
+    #[error("Music videos are not available")]
+    VideosUnavailable,
+    /// A persisted read or write failed.
+    #[error(transparent)]
+    Db(#[from] downtify_db::DbError),
+}
+
+/// The settings a run reads fresh each time (Python `self.deps.settings()`).
+pub type SettingsSource = Arc<dyn Fn() -> Json + Send + Sync>;
+/// Where progress messages go (Python `self.deps.publish`); none means silent.
+pub type ProgressSink = Arc<dyn Fn(Json) + Send + Sync>;
+/// Whether the global download queue is paused (Python `queue_pause.paused`).
+pub type QueuePaused = Arc<dyn Fn() -> bool + Send + Sync>;
+/// A predicate over a library file (Python `replaygain.supported` /
+/// `replaygain.has_track_gain`).
+pub type PathPredicate = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
+
+/// A file whose audio was replaced by hand (Python `hand_replaced`): it must
+/// never be swapped for a downloaded match.
+pub trait HandReplaced: Send + Sync {
+    /// Whether `stored_path`'s audio was replaced by hand.
+    fn protected(&self, stored_path: &str) -> bool;
+    /// Remember `stored_path` as replaced by hand, from `source`.
+    fn mark(&self, stored_path: &str, source: &str);
+}
+
+/// The download sources a run checks against (Python `download_sources`):
+/// whether a file was swapped on disk since Downtify wrote it.
+pub trait DownloadSources: Send + Sync {
+    /// Whether the file at `full` differs from what the provider wrote.
+    fn replaced_on_disk(&self, stored_path: &str, full: &Path) -> bool;
+    /// Forget the provider that fetched `stored_path`.
+    fn reject_file_source(&self, stored_path: &str);
+}
+
+/// What an audio-replacement run reports when it finishes: the path whose old
+/// copy was dealt with, and whether that copy was removed.
+pub struct AudioReceipt {
+    /// The stored path of the replaced track.
+    pub old_file: String,
+    /// Whether the old copy was removed (else kept).
+    pub source_deleted: bool,
+}
+
+/// The Deemix audio-replacement seam (Python `self.deps.audio_replacement`),
+/// not ported yet.
+pub trait AudioReplacement: Send + Sync {
+    /// The replacement tally the status payload carries.
+    fn summary(&self, run_id: i64) -> Json;
+    /// Work one track's replacement, reporting progress through `on_stage`.
+    fn prepare(
+        &self,
+        stored_path: &str,
+        options: &UpgradeOptions,
+        run_id: i64,
+        on_stage: StageCallback,
+    ) -> BoxFuture<UpgradeOutcome>;
+    /// Finish the run once its queue is drained; `stopped` is set to stop
+    /// early. `Err` carries the reason the run is paused instead of finished.
+    fn finalize(
+        &self,
+        run_id: i64,
+        stopped: Arc<AtomicBool>,
+    ) -> BoxFuture<Result<Vec<AudioReceipt>, String>>;
+}
+
+/// Everything the run loop reads from outside itself (Python `RunnerDeps`).
+pub struct RunnerDeps {
+    /// The per-track driver and its context.
+    pub driver: UpgradeDeps,
+    /// The running Downtify version, which keys the check freshness.
+    pub version: String,
+    /// The saved settings, read fresh each time.
+    pub settings: SettingsSource,
+    /// Where progress messages go; `None` means silent.
+    pub publish: Option<ProgressSink>,
+    /// The Deemix replacement, when wired.
+    pub audio_replacement: Option<Arc<dyn AudioReplacement>>,
+    /// The hand-replaced protection, when wired.
+    pub hand_replaced: Option<Arc<dyn HandReplaced>>,
+    /// The download sources, when wired.
+    pub download_sources: Option<Arc<dyn DownloadSources>>,
+    /// The music-video store, when wired.
+    pub music_videos: Option<MusicVideos>,
+    /// Whether the global download queue is paused.
+    pub queue_paused: QueuePaused,
+    /// Whether a file's format can hold a ReplayGain tag (Python
+    /// `replaygain.supported`), when wired.
+    pub replaygain_supported: Option<PathPredicate>,
+    /// Whether a file already has a ReplayGain track gain (Python
+    /// `replaygain.has_track_gain`), when wired.
+    pub replaygain_has_gain: Option<PathPredicate>,
+}
+
+/// The run's progress counters and its worker handle, behind one lock. The
+/// guard is never held across an `.await`.
+struct RunnerShared {
+    scanned: i64,
+    scan_total: i64,
+    last_publish: Instant,
+    finalization_error: String,
+    scan_error: Option<(i64, String)>,
+    pause_reason: String,
+    strikes: u32,
+    cancelled: bool,
+    worker: Option<JoinHandle<()>>,
+    /// Seconds between two music video searches (Python `self.video_lookup_gap`).
+    video_lookup_gap: f64,
+}
+
+/// The scan counters a scan keeps while it walks the library (Python the
+/// `tally` dict).
+#[derive(Default)]
+struct ScanTally {
+    skipped: i64,
+    plain_only: i64,
+}
+
+/// Owns the scan and the worker that drains the queue (Python
+/// `LibraryUpgradeRunner`).
+#[derive(Clone)]
+pub struct LibraryUpgradeRunner {
+    db: LibraryUpgradeStore,
+    deps: Arc<RunnerDeps>,
+    shared: Arc<Mutex<RunnerShared>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl LibraryUpgradeRunner {
+    /// Build a runner over the upgrade store and its deps.
+    pub fn new(db: LibraryUpgradeStore, deps: RunnerDeps) -> Self {
+        LibraryUpgradeRunner {
+            db,
+            deps: Arc::new(deps),
+            shared: Arc::new(Mutex::new(RunnerShared {
+                scanned: 0,
+                scan_total: 0,
+                last_publish: Instant::now(),
+                finalization_error: String::new(),
+                scan_error: None,
+                pause_reason: String::new(),
+                strikes: 0,
+                cancelled: false,
+                worker: None,
+                video_lookup_gap: VIDEO_LOOKUP_GAP,
+            })),
+            stop: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    // ── Helpers ────────────────────────────────────────────────────────
+
+    /// Whether a worker is still running (Python `busy`).
+    pub fn busy(&self) -> bool {
+        let shared = self.shared.lock().unwrap();
+        shared
+            .worker
+            .as_ref()
+            .is_some_and(|worker| !worker.is_finished())
+    }
+
+    /// Broadcast progress, at most once a second while grinding (Python
+    /// `_publish`).
+    async fn publish(&self, extra: Option<Json>, throttle: bool) {
+        let Some(sink) = &self.deps.publish else {
+            return;
+        };
+        {
+            let mut shared = self.shared.lock().unwrap();
+            if throttle && shared.last_publish.elapsed().as_secs_f64() < _PUBLISH_INTERVAL_SECONDS {
+                return;
+            }
+            shared.last_publish = Instant::now();
+        }
+        match self.status(extra).await {
+            Ok(payload) => sink(payload),
+            Err(_) => debug!("Library upgrade: progress broadcast failed"),
+        }
+    }
+
+    /// The state a client renders: the latest run, its counts, the lyrics
+    /// tally, the scan summary and where the scan is (Python `status`).
+    pub async fn status(&self, extra: Option<Json>) -> Result<Json, RunnerError> {
+        let run = self.db.latest_run().await?;
+        let (scanned, scan_total, finalization_error, pause_reason, scan_error) = {
+            let shared = self.shared.lock().unwrap();
+            (
+                shared.scanned,
+                shared.scan_total,
+                shared.finalization_error.clone(),
+                shared.pause_reason.clone(),
+                shared.scan_error.clone(),
+            )
+        };
+        let Some(run) = run else {
+            let idle = json!({
+                "state": "idle",
+                "run": Json::Null,
+                "counts": {},
+                "scan": {},
+            });
+            return self.with_found_videos(idle).await;
+        };
+        let run_id = run.id;
+        let state = run.state.clone();
+        let summary = self.summary_for(&run);
+        let counts = self.db.counts(run_id).await?;
+        let lyrics = lyrics_outcome(&self.db, run_id).await?;
+        let mut payload = Map::new();
+        payload.insert("state".to_string(), json!(state));
+        payload.insert("run".to_string(), json!(run));
+        payload.insert("counts".to_string(), json!(counts));
+        payload.insert("lyrics".to_string(), json!(lyrics));
+        payload.insert("summary".to_string(), summary);
+        payload.insert(
+            "scan".to_string(),
+            json!({"scanned": scanned, "total": scan_total}),
+        );
+        if let Some(Json::Object(extra)) = extra {
+            for (key, value) in extra {
+                payload.insert(key, value);
+            }
+        }
+        if !finalization_error.is_empty() {
+            payload.insert("finalization_error".to_string(), json!(finalization_error));
+        }
+        if !pause_reason.is_empty() && state == STATE_PAUSED {
+            payload.insert("pause_reason".to_string(), json!(pause_reason));
+        }
+        if let Some((error_run, error_message)) = &scan_error
+            && *error_run == run_id
+        {
+            payload.insert("scan_error".to_string(), json!(error_message));
+        }
+        if let Some(replacement) = &self.deps.audio_replacement {
+            payload.insert("replacements".to_string(), replacement.summary(run_id));
+        }
+        self.with_found_videos(Json::Object(payload)).await
+    }
+
+    /// `payload` with `music_videos_found` and `music_video_artists` added,
+    /// whatever the latest run was (Python `_with_found_videos`).
+    async fn with_found_videos(&self, mut payload: Json) -> Result<Json, RunnerError> {
+        if let Some(videos) = &self.deps.music_videos {
+            let found = videos.count_finds().await?;
+            let artists = crate::music_video::clean_artists(
+                (self.deps.settings)().get("music_video_artists"),
+            )
+            .len();
+            if let Json::Object(map) = &mut payload {
+                map.insert("music_videos_found".to_string(), json!(found));
+                map.insert("music_video_artists".to_string(), json!(artists));
+            }
+        }
+        Ok(payload)
+    }
+
+    /// Per-category counts for the finished scan of the latest run (Python
+    /// `scan_summary`).
+    pub async fn scan_summary(&self) -> Result<Json, RunnerError> {
+        let run = self.db.latest_run().await?;
+        match run {
+            Some(run) => Ok(self.summary_for(&run)),
+            None => Ok(json!({"categories": {}, "category_bytes": {}, "tracks": 0})),
+        }
+    }
+
+    /// The stored summary of `run`, with its totals (Python `_summary_for`).
+    fn summary_for(&self, run: &UpgradeRun) -> Json {
+        let stored = &run.summary;
+        let section = |key: &str| {
+            stored
+                .get(key)
+                .filter(|value| is_truthy(value))
+                .cloned()
+                .unwrap_or_else(|| Json::Object(Map::new()))
+        };
+        let count = |key: &str| py_int(stored.get(key).unwrap_or(&Json::Null), 0);
+        json!({
+            "categories": section("categories"),
+            "category_bytes": section("category_bytes"),
+            "tracks": count("tracks"),
+            "recently_checked": count("recently_checked"),
+            "plain_lyrics_only": count("plain_lyrics_only"),
+            "library_tracks": run.total_tracks,
+            "library_bytes": run.total_bytes,
+        })
+    }
+
+    // ── Scanning ───────────────────────────────────────────────────────
+
+    /// Create a run and start scanning the library (Python `start_scan`).
+    pub async fn start_scan(&self, options: UpgradeOptions) -> Result<Json, RunnerError> {
+        if self.busy() {
+            return Err(RunnerError::AlreadyRunning);
+        }
+        if options.replace_audio_deemix && self.deps.audio_replacement.is_none() {
+            return Err(RunnerError::DeemixUnavailable);
+        }
+        let options_json = options.to_json();
+        let run_id = self
+            .db
+            .create_run(&default_categories(), &options_json)
+            .await?;
+        {
+            let mut shared = self.shared.lock().unwrap();
+            shared.cancelled = false;
+            self.stop.store(false, Ordering::SeqCst);
+            shared.scanned = 0;
+            shared.scan_total = 0;
+            let runner = self.clone();
+            let scan_options = options.clone();
+            shared.worker = Some(tokio::spawn(async move {
+                runner.scan(run_id, scan_options).await;
+            }));
+        }
+        self.status(None).await
+    }
+
+    /// The scan worker (Python `_scan`).
+    async fn scan(&self, run_id: i64, options: UpgradeOptions) {
+        match self.scan_body(run_id, &options).await {
+            Ok(true) => self.publish(None, false).await,
+            Ok(false) => {}
+            Err(error) => {
+                error!("Library upgrade scan failed");
+                let message = truncate(&error.to_string(), 200);
+                {
+                    let mut shared = self.shared.lock().unwrap();
+                    shared.scan_error = Some((run_id, message));
+                }
+                let _ = self.db.set_state(run_id, STATE_CANCELLED).await;
+                self.publish(None, false).await;
+            }
+        }
+    }
+
+    /// The scan proper; `Ok(true)` asks the caller to broadcast one last time,
+    /// `Ok(false)` when it already ended the run (Python `_scan`'s returns).
+    async fn scan_body(&self, run_id: i64, options: &UpgradeOptions) -> Result<bool, RunnerError> {
+        let ctx = &self.deps.driver.context;
+        let fold_extra = !options.replace_audio_deemix;
+        let mut entries = list_library_entries(ctx, fold_extra, None).await;
+        if options.replace_audio_deemix {
+            entries.retain(|entry| {
+                !(entry.file.starts_with("ext/") || entry.file.starts_with("slskd/"))
+            });
+        }
+        // Before the songs picked by hand narrow the list: a lookup tidies the
+        // found videos against the whole library.
+        let videos = self.video_state(&entries, options).await?;
+        entries = only_files(entries, &options.files);
+        {
+            let mut shared = self.shared.lock().unwrap();
+            shared.scan_total = entries.len() as i64;
+        }
+        let synced_only = (self.deps.settings)()
+            .get("lyrics_synced_only")
+            .is_some_and(is_truthy);
+        let files: Vec<String> = entries.iter().map(|entry| entry.file.clone()).collect();
+        let checks = self.db.checks_for(&files).await?;
+        let mut jobs: Vec<JobInput> = Vec::new();
+        let mut checked: Vec<(String, Vec<String>)> = Vec::new();
+        let mut total_bytes: i64 = 0;
+        let mut tally = ScanTally::default();
+
+        for (index, entry) in entries.iter().enumerate() {
+            if self.stop.load(Ordering::SeqCst) {
+                self.db.set_state(run_id, STATE_CANCELLED).await?;
+                self.publish(None, false).await;
+                return Ok(false);
+            }
+            let stored = entry.file.clone();
+            total_bytes += entry.size;
+            {
+                let mut shared = self.shared.lock().unwrap();
+                shared.scanned = (index + 1) as i64;
+            }
+            self.publish(None, true).await;
+            if options.replace_audio_deemix {
+                jobs.push(JobInput {
+                    file: stored,
+                    categories: vec!["audio".to_string()],
+                    size: entry.size,
+                    title: entry.title.clone(),
+                    artist: entry.artist.clone(),
+                });
+                continue;
+            }
+            if options.categories.iter().any(|name| name == CATEGORY_ISRC) {
+                jobs.extend(self.isrc_jobs(entry, &checks, options, &mut tally, CATEGORY_ISRC));
+                continue;
+            }
+            if options
+                .categories
+                .iter()
+                .any(|name| name == CATEGORY_ACOUSTID)
+            {
+                jobs.extend(self.isrc_jobs(entry, &checks, options, &mut tally, CATEGORY_ACOUSTID));
+                continue;
+            }
+            if options
+                .categories
+                .iter()
+                .any(|name| name == CATEGORY_REPLAYGAIN)
+            {
+                jobs.extend(self.replaygain_jobs(
+                    entry,
+                    ctx,
+                    &checks,
+                    options,
+                    &mut tally,
+                    &mut checked,
+                ));
+                continue;
+            }
+            if let Some(videos) = &videos {
+                jobs.extend(self.video_jobs(entry, &checks, options, &mut tally, videos));
+                continue;
+            }
+            let track_checks: BTreeMap<String, UpgradeCheck> = checks
+                .get(&stored)
+                .map(|marks| {
+                    marks
+                        .iter()
+                        .map(|(name, mark)| (name.clone(), mark.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let due = categories_due(
+                &track_checks,
+                &self.deps.version,
+                options.recheck_days,
+                synced_only,
+            );
+            if due.is_empty() {
+                // Every category was looked at recently: don't even read the
+                // file.
+                tally.skipped += 1;
+                continue;
+            }
+            let Some(full) = resolve_track(&stored, ctx) else {
+                continue;
+            };
+            let behind: BTreeSet<String> = track_findings(
+                entry,
+                &full,
+                options.artwork_min_px,
+                &self.deps.driver.settings,
+                synced_only,
+            )
+            .into_iter()
+            .collect();
+            let found: Vec<String> = CATEGORIES
+                .iter()
+                .filter(|name| due.contains(**name) && behind.contains(**name))
+                .map(|name| (*name).to_string())
+                .collect();
+            // Looking and finding nothing counts as a check, so the next scan
+            // doesn't read this file again for those.
+            let clean: BTreeSet<String> = due.difference(&behind).cloned().collect();
+            if !clean.is_empty() {
+                checked.push((
+                    stored.clone(),
+                    clean
+                        .iter()
+                        .map(|name| check_key(name, synced_only))
+                        .collect(),
+                ));
+            }
+            if synced_only
+                && found.iter().any(|name| name == CATEGORY_LYRICS)
+                && !read_track_lyrics(&full, &self.deps.driver.settings, true)
+                    .plain
+                    .is_empty()
+            {
+                tally.plain_only += 1;
+            }
+            if !found.is_empty() {
+                jobs.push(JobInput {
+                    file: stored,
+                    categories: found,
+                    size: entry.size,
+                    title: entry.title.clone(),
+                    artist: entry.artist.clone(),
+                });
+            }
+        }
+        self.db.record_checks(&checked, &self.deps.version).await?;
+        self.db.add_jobs(run_id, &jobs).await?;
+        self.db
+            .set_totals(run_id, entries.len() as i64, total_bytes)
+            .await?;
+        self.db
+            .set_summary(run_id, &summarize(&jobs, tally.skipped, tally.plain_only))
+            .await?;
+        self.db.set_state(run_id, STATE_READY).await?;
+        if options.start_after_scan && !jobs.is_empty() && !(self.deps.queue_paused)() {
+            // "Scan, then upgrade": the chosen categories, at once.
+            self.db.set_categories(run_id, &options.categories).await?;
+            self.begin(run_id, options.clone()).await?;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// An ISRC (or AcoustID) scan's job for `entry`, none or one (Python
+    /// `_isrc_jobs`).
+    fn isrc_jobs(
+        &self,
+        entry: &Entry,
+        checks: &CheckMap,
+        options: &UpgradeOptions,
+        tally: &mut ScanTally,
+        category: &str,
+    ) -> Vec<JobInput> {
+        if !isrc::normalize(&entry.isrc).is_empty() {
+            return Vec::new();
+        }
+        let stored = entry.file.clone();
+        if check_is_fresh(
+            checks.get(&stored).and_then(|marks| marks.get(category)),
+            &self.deps.version,
+            options.recheck_days,
+        ) {
+            // Looked up recently and nothing sure was found.
+            tally.skipped += 1;
+            return Vec::new();
+        }
+        vec![JobInput {
+            file: stored,
+            categories: vec![category.to_string()],
+            size: entry.size,
+            title: entry.title.clone(),
+            artist: entry.artist.clone(),
+        }]
+    }
+
+    /// A ReplayGain scan's job for `entry`, none or one (Python
+    /// `_replaygain_jobs`).
+    #[allow(clippy::too_many_arguments)]
+    fn replaygain_jobs(
+        &self,
+        entry: &Entry,
+        ctx: &LibraryContext,
+        checks: &CheckMap,
+        options: &UpgradeOptions,
+        tally: &mut ScanTally,
+        checked: &mut Vec<(String, Vec<String>)>,
+    ) -> Vec<JobInput> {
+        let stored = entry.file.clone();
+        if check_is_fresh(
+            checks
+                .get(&stored)
+                .and_then(|marks| marks.get(CATEGORY_REPLAYGAIN)),
+            &self.deps.version,
+            options.recheck_days,
+        ) {
+            tally.skipped += 1;
+            return Vec::new();
+        }
+        let Some(supported) = &self.deps.replaygain_supported else {
+            return Vec::new();
+        };
+        let Some(full) = resolve_track(&stored, ctx) else {
+            return Vec::new();
+        };
+        if !supported(&full) {
+            return Vec::new();
+        }
+        let has_gain = self
+            .deps
+            .replaygain_has_gain
+            .as_ref()
+            .is_some_and(|has_gain| has_gain(&full));
+        if has_gain {
+            // Looking and finding it tagged is a check like any other.
+            checked.push((stored, vec![CATEGORY_REPLAYGAIN.to_string()]));
+            return Vec::new();
+        }
+        vec![JobInput {
+            file: stored,
+            categories: vec![CATEGORY_REPLAYGAIN.to_string()],
+            size: entry.size,
+            title: entry.title.clone(),
+            artist: entry.artist.clone(),
+        }]
+    }
+
+    /// For a music video scan, the songs that have a video, the songs one was
+    /// found for, and the artists a lookup is limited to; `None` for any other
+    /// scan (Python `_video_state`).
+    async fn video_state(
+        &self,
+        entries: &[Entry],
+        options: &UpgradeOptions,
+    ) -> Result<Option<VideoState>, RunnerError> {
+        if !options
+            .categories
+            .iter()
+            .any(|name| VIDEO_CATEGORIES.contains(&name.as_str()))
+        {
+            return Ok(None);
+        }
+        let Some(store) = &self.deps.music_videos else {
+            return Err(RunnerError::VideosUnavailable);
+        };
+        if options
+            .categories
+            .iter()
+            .any(|name| name == CATEGORY_VIDEO_LOOKUP)
+        {
+            let keep: HashSet<String> = entries.iter().map(|entry| entry.file.clone()).collect();
+            store.prune_finds(&keep).await?;
+        }
+        let have: HashSet<String> = store.all().await?.into_iter().map(|row| row.file).collect();
+        let found: HashSet<String> = store
+            .finds()
+            .await?
+            .into_iter()
+            .map(|row| row.file)
+            .collect();
+        let only =
+            crate::music_video::clean_artists((self.deps.settings)().get("music_video_artists"));
+        Ok(Some((have, found, only)))
+    }
+
+    /// A music video scan's job for `entry`, none or one (Python `_video_jobs`).
+    fn video_jobs(
+        &self,
+        entry: &Entry,
+        checks: &CheckMap,
+        options: &UpgradeOptions,
+        tally: &mut ScanTally,
+        videos: &VideoState,
+    ) -> Vec<JobInput> {
+        let stored = entry.file.clone();
+        let (have, found, _only) = videos;
+        if have.contains(&stored) {
+            return Vec::new();
+        }
+        let category = if options
+            .categories
+            .iter()
+            .any(|name| name == CATEGORY_VIDEO_LOOKUP)
+        {
+            if found.contains(&stored) {
+                // On the list already, waiting to be picked.
+                return Vec::new();
+            }
+            let names =
+                crate::music_video::names_of(&entry.artists, &entry.album_artist, &entry.artist);
+            if !crate::music_video::artist_wanted(
+                (self.deps.settings)().get("music_video_artists"),
+                &names,
+            ) {
+                return Vec::new();
+            }
+            if check_is_fresh(
+                checks.get(&stored).and_then(|marks| marks.get(CHECK_VIDEO)),
+                &self.deps.version,
+                options.recheck_days,
+            ) {
+                // Asked recently: no video, or one YouTube won't give.
+                tally.skipped += 1;
+                return Vec::new();
+            }
+            CATEGORY_VIDEO_LOOKUP.to_string()
+        } else if found.contains(&stored) {
+            CATEGORY_VIDEO.to_string()
+        } else {
+            return Vec::new();
+        };
+        vec![JobInput {
+            file: stored,
+            categories: vec![category],
+            size: entry.size,
+            title: entry.title.clone(),
+            artist: entry.artist.clone(),
+        }]
+    }
+
+    // ── Running ────────────────────────────────────────────────────────
+
+    /// Start the run for `categories` off the latest finished scan (Python
+    /// `start`).
+    pub async fn start(&self, categories: &[String]) -> Result<Json, RunnerError> {
+        if (self.deps.queue_paused)() {
+            return Err(RunnerError::QueuePaused);
+        }
+        if self.busy() {
+            return Err(RunnerError::AlreadyRunning);
+        }
+        let Some(run) = self.db.latest_run().await? else {
+            return Err(RunnerError::ScanFirst);
+        };
+        if run.state != STATE_READY && run.state != STATE_PAUSED {
+            return Err(RunnerError::ScanFirst);
+        }
+        let run_id = run.id;
+        let scanned = options_from(&run.options);
+        let mut categories = categories.to_vec();
+        if scanned
+            .categories
+            .iter()
+            .any(|name| name == ISRC_LOOKUP_ONLY)
+            && categories.iter().any(|name| name == CATEGORY_ISRC)
+        {
+            // A "look up only" scan never turns into a writing run.
+            categories = vec![CATEGORY_ISRC.to_string(), ISRC_LOOKUP_ONLY.to_string()];
+        }
+        if scanned
+            .categories
+            .iter()
+            .any(|name| name == ACOUSTID_LOOKUP_ONLY)
+            && categories.iter().any(|name| name == CATEGORY_ACOUSTID)
+        {
+            categories = vec![
+                CATEGORY_ACOUSTID.to_string(),
+                ACOUSTID_LOOKUP_ONLY.to_string(),
+            ];
+        }
+        // Remembered so a resume after a restart runs the same categories the
+        // user picked, not everything the scan found.
+        self.db.set_categories(run_id, &categories).await?;
+        let options = UpgradeOptions {
+            categories,
+            ..scanned
+        };
+        self.begin(run_id, options).await?;
+        self.status(None).await
+    }
+
+    /// Point the runner at `run_id` and start draining its queue (Python
+    /// `_begin`).
+    async fn begin(&self, run_id: i64, options: UpgradeOptions) -> Result<(), RunnerError> {
+        {
+            let mut shared = self.shared.lock().unwrap();
+            shared.cancelled = false;
+            shared.finalization_error = String::new();
+            shared.pause_reason = String::new();
+            shared.strikes = 0;
+        }
+        self.stop.store(false, Ordering::SeqCst);
+        self.db.requeue_running(run_id).await?;
+        self.db.set_state(run_id, STATE_RUNNING).await?;
+        let runner = self.clone();
+        let run_options = options.clone();
+        // A background task plays the part of the legacy worker thread.
+        let worker = tokio::spawn(async move { runner.run(run_id, run_options).await });
+        let mut shared = self.shared.lock().unwrap();
+        shared.worker = Some(worker);
+        Ok(())
+    }
+
+    /// The run worker: drain the queue, then finish (Python `_run`).
+    async fn run(&self, run_id: i64, options: UpgradeOptions) {
+        let wanted: HashSet<String> = options.categories.iter().cloned().collect();
+        while !self.stop.load(Ordering::SeqCst) {
+            match self.db.take_next(run_id).await {
+                Ok(Some(job)) => {
+                    let stored = job.file.clone();
+                    let todo: Vec<String> = job
+                        .categories
+                        .into_iter()
+                        .filter(|name| wanted.contains(name))
+                        .collect();
+                    if todo.is_empty() {
+                        let _ = self
+                            .db
+                            .finish_job(run_id, &stored, JOB_SKIPPED, "Not selected", &[])
+                            .await;
+                        continue;
+                    }
+                    self.process(run_id, &stored, &options, &todo).await;
+                    self.publish(None, true).await;
+                }
+                Ok(None) => {
+                    self.finalize_audio(run_id, &options, &wanted).await;
+                    self.publish(None, false).await;
+                    return;
+                }
+                Err(error) => {
+                    warn!("Library upgrade: queue read failed: {error}");
+                    return;
+                }
+            }
+        }
+        let cancelled = { self.shared.lock().unwrap().cancelled };
+        let state = if cancelled {
+            STATE_CANCELLED
+        } else {
+            STATE_PAUSED
+        };
+        let _ = self.db.requeue_running(run_id).await;
+        let _ = self.db.set_state(run_id, state).await;
+        self.publish(None, false).await;
+    }
+
+    /// Once the queue is drained, finalize an audio-replacement run and set the
+    /// run's final state (Python `_run`'s tail). Returns `true` when a failure
+    /// paused the run instead (its state is already set).
+    async fn finalize_audio(
+        &self,
+        run_id: i64,
+        options: &UpgradeOptions,
+        wanted: &HashSet<String>,
+    ) -> bool {
+        if options.replace_audio_deemix && wanted.contains("audio") {
+            let receipts = match &self.deps.audio_replacement {
+                Some(replacement) => replacement.finalize(run_id, self.stop.clone()).await,
+                // The original would raise here; the seam is simply absent.
+                None => Err("Deemix replacement is unavailable".to_string()),
+            };
+            match receipts {
+                Ok(receipts) => {
+                    for receipt in receipts {
+                        let detail = if receipt.source_deleted {
+                            "Deemix imported; old copy removed"
+                        } else {
+                            "Deemix imported; original kept"
+                        };
+                        let _ = self
+                            .db
+                            .finish_job(
+                                run_id,
+                                &receipt.old_file,
+                                JOB_DONE,
+                                detail,
+                                &["audio".to_string()],
+                            )
+                            .await;
+                    }
+                }
+                Err(error) => {
+                    let cancelled = { self.shared.lock().unwrap().cancelled };
+                    self.shared.lock().unwrap().finalization_error = truncate(&error, 200);
+                    let state = if cancelled {
+                        STATE_CANCELLED
+                    } else {
+                        STATE_PAUSED
+                    };
+                    let _ = self.db.set_state(run_id, state).await;
+                    return true;
+                }
+            }
+        }
+        let _ = self.db.set_state(run_id, STATE_DONE).await;
+        false
+    }
+
+    /// Whether `stored`'s audio was replaced by hand (Python `_kept_by_hand`).
+    fn kept_by_hand(&self, stored: &str) -> bool {
+        if let Some(hand) = &self.deps.hand_replaced
+            && hand.protected(stored)
+        {
+            return true;
+        }
+        let Some(sources) = &self.deps.download_sources else {
+            return false;
+        };
+        let Some(full) = resolve_track(stored, &self.deps.driver.context) else {
+            return false;
+        };
+        if !sources.replaced_on_disk(stored, &full) {
+            return false;
+        }
+        if let Some(hand) = &self.deps.hand_replaced {
+            hand.mark(stored, "disk");
+        }
+        sources.reject_file_source(stored);
+        true
+    }
+
+    /// Work one queued track (Python `_process`).
+    async fn process(&self, run_id: i64, stored: &str, options: &UpgradeOptions, todo: &[String]) {
+        let on_stage: StageCallback = {
+            let db = self.db.clone();
+            let stored = stored.to_string();
+            Arc::new(move |stage: &str| {
+                let db = db.clone();
+                let stored = stored.clone();
+                let stage = stage.to_string();
+                tokio::spawn(async move {
+                    let _ = db.set_stage(run_id, &stored, &stage).await;
+                });
+            })
+        };
+
+        let mut todo: Vec<String> = todo.to_vec();
+        if todo.iter().any(|name| name == "audio") && self.kept_by_hand(stored) {
+            // Audio an admin picked by hand isn't swapped for a match.
+            todo.retain(|name| name != "audio");
+            if todo.is_empty() {
+                let _ = self
+                    .db
+                    .finish_job(
+                        run_id,
+                        stored,
+                        JOB_SKIPPED,
+                        "Audio replaced by hand; kept",
+                        &[],
+                    )
+                    .await;
+                return;
+            }
+        }
+
+        let outcome = if todo.iter().any(|name| name == "audio") {
+            match &self.deps.audio_replacement {
+                Some(replacement) if options.replace_audio_deemix => {
+                    replacement.prepare(stored, options, run_id, on_stage).await
+                }
+                _ => UpgradeOutcome {
+                    status: JOB_FAILED.to_string(),
+                    detail: "Audio replacement was not enabled for this scan".to_string(),
+                    ..UpgradeOutcome::default()
+                },
+            }
+        } else {
+            let mut categories = todo.clone();
+            // The look-up-only marker rides along: it is no job's category, so
+            // `todo` never has it.
+            for name in &options.categories {
+                if LOOKUP_ONLY.contains(&name.as_str()) {
+                    categories.push(name.clone());
+                }
+            }
+            let driver_options = UpgradeOptions {
+                categories,
+                artwork_min_px: options.artwork_min_px,
+                artwork_source: options.artwork_source.clone(),
+                recheck_days: options.recheck_days,
+                ..UpgradeOptions::default()
+            };
+            upgrade_track(stored, &self.deps.driver, &driver_options, Some(on_stage)).await
+        };
+
+        let _ = self
+            .db
+            .finish_job(
+                run_id,
+                stored,
+                &outcome.status,
+                &outcome.detail,
+                &outcome.changed,
+            )
+            .await;
+        let strikes = {
+            let mut shared = self.shared.lock().unwrap();
+            shared.strikes = if outcome.strike {
+                shared.strikes.saturating_add(1)
+            } else {
+                0
+            };
+            shared.strikes
+        };
+        if strikes >= VIDEO_MAX_STRIKES {
+            self.pause_with(format!(
+                "Paused after {strikes} failures in a row: {}",
+                outcome.detail
+            ));
+        }
+        if outcome.status != JOB_FAILED && outcome.checked {
+            // Only the categories this run actually looked at: the rest stay
+            // due, so a later run for them still considers the track.
+            let synced_only = (self.deps.settings)()
+                .get("lyrics_synced_only")
+                .is_some_and(is_truthy);
+            let marks: Vec<String> = todo
+                .iter()
+                .map(|name| check_key(name, synced_only))
+                .collect();
+            let _ = self
+                .db
+                .record_check(
+                    stored,
+                    &marks,
+                    &self.deps.version,
+                    outcome.artwork_px,
+                    &outcome.artwork_source,
+                )
+                .await;
+        }
+        let gap = { self.shared.lock().unwrap().video_lookup_gap };
+        if outcome.asked && gap > 0.0 {
+            // Cut short by a pause or a stop.
+            self.wait_gap(gap).await;
+        }
+    }
+
+    /// Wait `gap` seconds for the next music video search, cut short by a stop
+    /// (Python `self._stop.wait(gap)`).
+    async fn wait_gap(&self, gap: f64) {
+        let deadline = Instant::now() + Duration::from_secs_f64(gap);
+        while !self.stop.load(Ordering::SeqCst) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Pause the run from the inside, and say why (Python `_pause_with`).
+    fn pause_with(&self, reason: String) {
+        warn!("Library upgrade paused: {reason}");
+        let mut shared = self.shared.lock().unwrap();
+        shared.pause_reason = truncate(&reason, 300);
+        shared.cancelled = false;
+        self.stop.store(true, Ordering::SeqCst);
+    }
+
+    /// Ask the run to pause (Python `pause`).
+    pub async fn pause(&self) -> Result<Json, RunnerError> {
+        {
+            let mut shared = self.shared.lock().unwrap();
+            shared.cancelled = false;
+        }
+        self.stop.store(true, Ordering::SeqCst);
+        self.status(None).await
+    }
+
+    /// Ask the run to stop; a worker already gone is cancelled outright
+    /// (Python `cancel`).
+    pub async fn cancel(&self) -> Result<Json, RunnerError> {
+        let run = self.db.latest_run().await?;
+        {
+            let mut shared = self.shared.lock().unwrap();
+            shared.cancelled = true;
+        }
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(run) = run
+            && !self.busy()
+        {
+            self.db.set_state(run.id, STATE_CANCELLED).await?;
+        }
+        self.status(None).await
+    }
+
+    /// Resume the latest paused run (Python `resume`).
+    pub async fn resume(&self) -> Result<Json, RunnerError> {
+        let run = self.db.latest_run().await?;
+        match run {
+            Some(run) if run.state == STATE_PAUSED => {
+                let categories = normalize_categories(Some(&json!(run.categories)));
+                self.start(&categories).await
+            }
+            _ => Err(RunnerError::NothingToResume),
+        }
+    }
+
+    /// Pick a run back up when the process died mid-upgrade (Python
+    /// `resume_after_restart`).
+    pub async fn resume_after_restart(&self) -> Result<(), RunnerError> {
+        let Some(run) = self.db.latest_run().await? else {
+            return Ok(());
+        };
+        let run_id = run.id;
+        if run.state == STATE_SCANNING {
+            // A half-finished scan can't be trusted; drop it.
+            self.db.delete_run_jobs(run_id).await?;
+            self.db.set_state(run_id, STATE_CANCELLED).await?;
+            return Ok(());
+        }
+        if run.state != STATE_RUNNING {
+            return Ok(());
+        }
+        let requeued = self.db.requeue_running(run_id).await?;
+        if (self.deps.queue_paused)() {
+            self.db.set_state(run_id, STATE_PAUSED).await?;
+            return Ok(());
+        }
+        let options = UpgradeOptions {
+            categories: normalize_categories(Some(&json!(run.categories))),
+            ..options_from(&run.options)
+        };
+        info!("Library upgrade: resuming run {run_id} ({requeued} track(s) re-queued)");
+        self.begin(run_id, options).await
     }
 }
 
@@ -2877,7 +4010,7 @@ mod tests {
             &track,
             &Song::default(),
             true,
-            &|_: &str| {},
+            &(Arc::new(|_: &str| {}) as StageCallback),
         )
         .await;
 
@@ -2903,7 +4036,7 @@ mod tests {
             &track,
             &Song::default(),
             false,
-            &|_: &str| {},
+            &(Arc::new(|_: &str| {}) as StageCallback),
         )
         .await;
 
