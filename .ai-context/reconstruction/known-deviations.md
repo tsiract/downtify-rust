@@ -664,6 +664,40 @@ behaviour matches the Python original.
 **Rebuild rule:** none required. If a future allocator exposes an explicit
 collect, call it before `malloc_trim`; keep `trim` infallible.
 
+## DEV-30 — The SUB/WAVE radio relay drops the Python client's teardown knobs
+
+**Observed (upstream):** `downtify/radio_routes.py` proxies a SUB/WAVE station
+with `httpx`: `_settings_path` derives the settings file from
+`state.settings_path` (`<data>/settings.json`); each call builds an
+`AsyncClient(base_url=station)`, `trust_env=False`, `Timeout(8, connect=3)`; and
+`radio_stream` returns a `StreamingResponse` whose
+`background=BackgroundTask(client.aclose)` closes the client once the body ends.
+
+**Deviation (reconstruction):** `crates/downtify-server/src/routes/radio.rs`
+keeps every observable behaviour (the same eight routes, the same status codes,
+the same `X-Downtify-Radio` write guard, the same `transition_wait_ms`), but the
+transport can only be spelled four different ways:
+
+- the settings file is `<data>/subwave-radio-settings.json` directly, because the
+  Rust `AppState` has no `settings_path` field (the merged settings never live in
+  a file the app tracks by path);
+- `reqwest` has no `base_url`, so the station origin is prefixed onto each
+  request path rather than baked into the client;
+- `trust_env=False` is `ClientBuilder::no_proxy()` — the one environment knob
+  `reqwest` would otherwise read — and `Timeout(8, connect=3)` is an 8 s total /
+  3 s connect budget;
+- `BackgroundTask(client.aclose)` has no counterpart: dropping the response body
+  (which happens when the client disconnects) releases `reqwest`'s pooled
+  connection, so the upstream stream is not held open past the request.
+
+`transition_wait_ms` also reimplements Python's `round` as round-half-to-even,
+because Rust's `f64::round` rounds halves away from zero and would disagree on an
+exact `.5`.
+
+**Rebuild rule:** treat the settings-file path and the transport as
+implementation detail; preserve the routes, the guard header, the refusal
+messages and the pending-profile semantics.
+
 ## Doc-vs-code items that were checked and found consistent
 
 Recorded so the rebuild team does not chase them:

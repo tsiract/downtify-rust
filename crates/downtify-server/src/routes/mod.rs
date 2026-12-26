@@ -19,6 +19,7 @@ pub mod monitor;
 pub mod music_video;
 pub mod playlists;
 pub mod queue;
+pub mod radio;
 pub mod saved_links;
 pub mod search;
 pub mod settings;

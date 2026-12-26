@@ -573,6 +573,10 @@ pub fn build_router(state: AppState) -> Router {
         // The queue is not part of the library-only remote set: its reads are
         // open and its two controls are admin-scoped by the rule table.
         .merge(routes::queue::router())
+        // The optional SUB/WAVE radio connector reaches out to a station, so an
+        // unmatched `/api/v1/radio…` path defaults to the admin scope and every
+        // handler re-checks the role itself (`radio_routes.py`).
+        .merge(routes::radio::router())
         .merge(routes::ws::router())
         .fallback(static_files::serve_spa)
         .with_state(state.clone())
