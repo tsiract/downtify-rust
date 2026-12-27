@@ -797,6 +797,35 @@ ships for the Docker/Linux target, where the behaviour is identical.
 as benign (the read-back compare already proves the file was written before the
 rename).
 
+## DEV-34 — The backups route's folder, readiness guards and async listing
+
+**Observed (upstream):** `downtify/web/routes/backups.py` keeps its backups in
+`Path(state.settings_path).parent / 'backups'`, and `_folder_or_503` returns a
+`503` "No data folder" when `state.settings_path` is `None`. Two more guards
+return a `503` before any work: `state.downloader is None` ("Downloader not
+ready") and `state.monitor_db is None` ("Monitor not ready"). The library and
+watch listings it saves are read synchronously, and a restore posts the settings
+through `update_settings_endpoint`.
+
+**Deviation (reconstruction):** `crates/downtify-server/src/routes/backups.rs`
+resolves the folder as `state.paths.database_dir.join("backups")` — the same
+directory in every real deployment, since the settings file is always
+`data_dir/settings.json` — so the "No data folder" branch collapses. The
+`downloader`/`monitor_db` readiness guards have no counterpart: the Rust download
+runner ([`DownloadQueue`]) and the monitor store always exist on `AppState`, so
+they can never be `None`. The listing halves (`listing_for_request`,
+`list_playlists`, `spotify_ids_by_filename`, `file_providers.lookup`) are `async`
+here where Python's are blocking; the blocking filesystem halves
+(`write_backup`/`list_backups`/`read`/`parse`/`missing_songs`) run off the
+runtime on `tokio::task::spawn_blocking` (the `asyncio.to_thread` stand-in). A
+restore applies its settings through [`settings_routes::apply_update`] (the Rust
+`update_settings_endpoint`), which clamps and persists exactly as the settings
+form does. `app_version` is `AppState::version`.
+
+**Rebuild rule:** keep the folder at `data_dir/backups`; drop the three `503`
+readiness guards (their subjects always exist); keep the filesystem work on
+`spawn_blocking`.
+
 ## Doc-vs-code items that were checked and found consistent
 
 Recorded so the rebuild team does not chase them:

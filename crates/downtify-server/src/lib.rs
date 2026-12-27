@@ -161,6 +161,7 @@ pub async fn serve(cli_port: Option<u16>, cli_host: Option<String>) -> anyhow::R
     spawn_trash_watch(state.clone());
     routes::maintenance::spawn_loop(state.clone());
     routes::navidrome_ratings::spawn_schedule_loop(state.clone());
+    routes::backups::spawn_schedule_loop(state.clone());
     let app = build_router(state);
 
     let listener = tokio::net::TcpListener::bind(config.bind_addr()).await?;
@@ -518,6 +519,11 @@ pub fn build_router(state: AppState) -> Router {
         // `/api/maintenance*` as admin-only and every handler re-checks the
         // role itself.
         .merge(routes::maintenance::router())
+        // The backup routes (`API-29`) answer from the settings, the monitor
+        // store and the library listing only, so they carry no `library_only`
+        // guard; the rule table already classifies `/api/backups(/.*)?` as
+        // admin-only, so the handlers never re-check the role.
+        .merge(routes::backups::router())
         .merge(routes::files::router())
         .merge(routes::stream::router())
         // The Subsonic bridge answers at `/rest/<method>`, the one prefix the

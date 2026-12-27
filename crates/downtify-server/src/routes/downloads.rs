@@ -383,7 +383,7 @@ async fn download_album_now(state: &AppState, songs: Vec<Value>, user_id: i64) -
 /// Stamp each song with its origin (`submit_playlist_batch`'s loop), register a
 /// queue row per song and build the jobs. `kind` is `playlist`, `album` or
 /// `csv`; for an album without a name the song's own `album_name` is used.
-fn queue_batch(
+pub(crate) fn queue_batch(
     state: &AppState,
     songs: &mut [Value],
     kind: &str,
