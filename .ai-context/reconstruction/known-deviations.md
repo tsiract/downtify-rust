@@ -921,6 +921,48 @@ track, and the remembered mark) must match exactly, and a later download of the
 same album must be tagged with the mark — the downloader reads
 `CompilationMarks::override_for` before it names or tags the file.
 
+## DEV-38 — Container image and release workflow: Rust runtime tools and cache
+
+**Observed (upstream):** the legacy `Dockerfile` is a multi-stage build whose
+final `python:3.15-alpine` runtime carries ffmpeg/ffprobe (`mwader/static-ffmpeg`),
+Deno (`denoland/deno:alpine`, copied together with its `/usr/local/lib/glibc`
+shim), the Python app and the SPA, started under `tini -g -- ./entrypoint.sh`.
+`.github/workflows/build.yml` publishes on `release: [published]` to DockerHub +
+GHCR as `linux/amd64,linux/arm64` with a four-tag scheme and OCI annotations, and
+**no** Buildx cache.
+
+**Deviation (reconstruction), `Dockerfile` + `.github/workflows/docker-image.yml`:**
+
+1. The runtime base is `debian:bookworm-slim`, not `python:3.15-alpine` — there is
+   no Python in the image; the server is the compiled `downtify-cli` (stable/LLVM
+   toolchain, not Cranelift). The "no build toolchain ships" property and the
+   single-image shape are kept, and the port is still never baked in.
+2. Deno comes from the binary-only `denoland/deno:bin`
+   (`COPY --from=deno-bin /deno /usr/local/bin/deno`), a standard glibc build that
+   runs directly on the Debian runtime. `ytdlp_deno.rs`'s `use_image_glibc` looks
+   for `/usr/local/lib/glibc` (an Alpine path), so it is correctly **not**
+   triggered here; the updater can still install a newer Deno under `<data>/deno`.
+3. `yt-dlp` is added as the standalone release binary (arch-matched `yt-dlp_linux`
+   / `yt-dlp_linux_aarch64`) at `/usr/local/bin/yt-dlp`, because the Rust download
+   driver, the ytmusic search and the stream resolver all shell out to it —
+   upstream carried yt-dlp only as a Python package.
+4. No `entrypoint.sh`, privilege drop or `su-exec` user management: the image runs
+   `tini -g -- downtify-cli web --host 0.0.0.0` directly and runs as root (upstream
+   declared `su-exec` but its shipped entrypoint never invoked it — dormant; see
+   `deployment-architecture/01-container-image.md` `Q-01`).
+5. The `HEALTHCHECK` inlines the upstream `healthcheck.sh` logic — it honours
+   `DOWNTIFY_HEALTHCHECK`, then reads `DOWNTIFY_PORT` / `/tmp/downtify.port` / 8000
+   — instead of shipping the script, and uses `curl` rather than busybox `wget`.
+6. The workflow adds a Buildx layer cache (`type=gha`) — upstream had none —
+   because the Rust release build is long. Everything else mirrors upstream: the
+   `release: [published]` trigger, `fetch-depth: 0`, the version-from-tags step,
+   QEMU + Buildx, the two registries, the four-tag scheme and the OCI annotations.
+
+**Rebuild rule:** the image stays one immutable artifact that carries the SPA and
+the external tools the download path needs (ffmpeg/ffprobe, Deno, yt-dlp) under an
+init as PID 1, with the port resolved at run time; a published release still yields
+the same multi-arch, multi-registry, four-tag publication.
+
 ## Doc-vs-code items that were checked and found consistent
 
 Recorded so the rebuild team does not chase them:

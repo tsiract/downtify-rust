@@ -1,92 +1,93 @@
-name: Docker Image (manual)
+name: Build and Push Docker Image
 
-# Manual only — this workflow never runs on push or pull request. Trigger it by
-# hand from the Actions tab ("Run workflow").
-#
-# It builds one multi-arch image and pushes it to the GitHub Container Registry
-# (GHCR): ghcr.io/<owner>/<repo>. The default platforms include linux/arm64
-# (aarch64) because the primary target is a UGREEN NAS DH4300; linux/amd64 is
-# built alongside it for development machines.
+# Release-triggered, like the upstream Downtify workflow: an image is published
+# only when a release is *published*, so the artifact always corresponds to a
+# tagged release. The build is the same multi-arch, multi-registry, four-tag
+# publication; only the backend differs — it is the compiled Rust `downtify-cli`
+# binary (standard stable/LLVM toolchain), not Python.
 
 on:
-  workflow_dispatch:
-    inputs:
-      push:
-        description: Push the image to GHCR (false = build only, no push)
-        type: boolean
-        default: true
-      platforms:
-        description: Target platforms (comma-separated)
-        type: string
-        default: linux/amd64,linux/arm64
-      tag:
-        description: Extra raw tag to also apply (optional, e.g. 3.16.1)
-        type: string
-        default: ""
+  release:
+    types: [published]
 
 permissions:
   contents: read
   packages: write
 
-env:
-  REGISTRY: ghcr.io
-
-concurrency:
-  group: docker-image-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
-  build:
-    name: Build image (${{ inputs.platforms }})
+  build-and-push:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Set up QEMU (arm64 emulation)
-        uses: docker/setup-qemu-action@v3
-
-      - name: Set up Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Resolve image name (GHCR registry paths must be lowercase)
-        id: image
-        run: echo "name=${REGISTRY}/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
-
-      - name: Log in to GHCR
-        if: ${{ inputs.push }}
-        uses: docker/login-action@v3
+      - name: Check out code
+        uses: actions/checkout@v7
         with:
-          registry: ${{ env.REGISTRY }}
+          fetch-depth: 0
+
+      - name: Extract version from git tags
+        id: version
+        run: echo "VERSION=$(git describe --tags --always | cut -d'-' -f1)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Docker meta
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: |
+            ${{ secrets.DOCKERHUB_USERNAME }}/downtify-rust
+            ghcr.io/${{ github.repository }}
+          # A release 3.16.1 is pushed as 3.16.1, 3.16, 3 and latest, so users
+          # can pin a major or minor line and still get its fixes. Pre-releases
+          # (3.16.1-rc.1) get only their own tag.
+          flavor: |
+            latest=false
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            type=raw,value=latest,enable=${{ !github.event.release.prerelease }}
+          # OCI annotations stamped from the release, matching the upstream set.
+          annotations: |
+            type=org.opencontainers.image.title, value=Downtify
+            type=org.opencontainers.image.description, value=Self-hosted music downloader and player (Rust rebuild).
+            type=org.opencontainers.image.url, value=${{ github.server_url }}/${{ github.repository }}
+            type=org.opencontainers.image.source, value=${{ github.server_url }}/${{ github.repository }}
+            type=org.opencontainers.image.version, value=${{ steps.version.outputs.VERSION }}
+            type=org.opencontainers.image.authors, value=Downtify contributors
+            type=org.opencontainers.image.licenses, value=AGPL-3.0
+            type=org.opencontainers.image.vendor, value=Downtify contributors
+            type=org.opencontainers.image.base.name, value=debian:bookworm-slim
+
+      - name: Login to DockerHub
+        uses: docker/login-action@v4.8.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v4.8.0
+        with:
+          registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Image metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ steps.image.outputs.name }}
-          tags: |
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
-            type=ref,event=branch
-            type=sha,format=short
-            type=raw,value=${{ inputs.tag }},enable=${{ inputs.tag != '' }}
-          labels: |
-            org.opencontainers.image.title=Downtify
-            org.opencontainers.image.description=Self-hosted music downloader and player (Rust rebuild).
-            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.licenses=AGPL-3.0
-
-      - name: Build and push
-        uses: docker/build-push-action@v6
+      - name: Build and push app image
+        id: push
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: ./Dockerfile
-          platforms: ${{ inputs.platforms }}
-          push: ${{ inputs.push }}
+          push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          annotations: ${{ steps.meta.outputs.annotations }}
+          platforms: linux/amd64,linux/arm64
+          # The Rust build is long, so unlike the upstream workflow this one
+          # caches the Buildx layers in GitHub Actions.
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -95,13 +96,10 @@ jobs:
           {
             echo "### Container image"
             echo
-            echo "- Registry: \`${{ env.REGISTRY }}\`"
-            echo "- Image: \`${{ steps.image.outputs.name }}\`"
-            echo "- Platforms: \`${{ inputs.platforms }}\`"
-            echo "- Pushed: \`${{ inputs.push }}\`"
-            echo
-            echo "Tags:"
+            echo "- Images:"
             echo '```'
             echo "${{ steps.meta.outputs.tags }}"
             echo '```'
+            echo "- Platforms: \`linux/amd64,linux/arm64\`"
+            echo "- Backend: Rust \`downtify-cli\` (release / LLVM)"
           } >> "$GITHUB_STEP_SUMMARY"
