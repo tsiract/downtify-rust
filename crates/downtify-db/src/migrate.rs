@@ -211,6 +211,22 @@ pub const MIGRATIONS: &[Migration] = &[
             PRIMARY KEY (stored_path, category)\
         );",
     },
+    Migration {
+        version: 7,
+        name: "album_editions",
+        up: "CREATE TABLE IF NOT EXISTS album_editions (\
+            album_key TEXT PRIMARY KEY, \
+            artist TEXT NOT NULL DEFAULT '', \
+            title TEXT NOT NULL DEFAULT '', \
+            checked_at BIGINT NOT NULL, \
+            expires_at BIGINT NOT NULL, \
+            candidates BIGINT NOT NULL, \
+            more BIGINT NOT NULL, \
+            editions TEXT NOT NULL\
+        );
+        CREATE INDEX IF NOT EXISTS idx_album_editions_checked \
+            ON album_editions (checked_at);",
+    },
 ];
 
 /// Migrations sorted by version; used by the runner and the uniqueness check.

@@ -855,6 +855,36 @@ exact Python shape `{"detail": {"code": …, "message": …}}`.
 the bot's off state until `discord_bot.py` lands; register the task sources only
 once their route modules exist.
 
+## DEV-36 — Complete-album: sequential edition reads and the reduced library context
+
+**Observed (upstream):** `downtify/library/album_completion.py` reads Deezer's
+editions in a thread pool — `_deezer_editions` (`:264`) wraps the per-id reads in
+`ThreadPoolExecutor(max_workers=len(ids))` and `pool.map` — so the (up to
+`CANDIDATES_MAX = 5`) album reads run concurrently. The route
+(`downtify/web/routes/library.py:300`) calls `app_state.library_context()`, the
+full context: the download root plus the slskd source folder, the extra library
+folders and the hidden rules.
+
+**Deviation (reconstruction):** `crates/downtify-library/src/album_completion.rs`
+runs the same reads sequentially (each is one throttled request anyway, and
+`pool.map` preserves order, so the result is identical — only the latency
+differs). The route
+(`crates/downtify-server/src/routes/library.rs`) builds its context with
+`LibraryContext::new(state.paths.download_dir)` — the download root only, the
+established convention every other catalogue route in this crate uses (`albums`,
+`artists`, `summary`, `lookup`, `usage`), not Python's full `library_context()`.
+So an album that lives only in an slskd copy or an extra folder is reported `404`
+"not in your library" here. The album-editions engine and store are otherwise
+faithful: the `Lookup` dataclass becomes a trait (same injection seam), the
+600 s in-process cache and its `_CACHE_MAX = 256` bound are preserved, and the
+`album_editions` store's base64+zlib wire format, constants and 30/7-day windows
+match `album_editions.py`.
+
+**Rebuild rule:** keep the edition-read result (order + which editions) exact;
+sequential vs parallel is a latency choice only. Use whatever library context the
+other catalogue routes use, so "in your library" means the same thing across the
+API.
+
 ## Doc-vs-code items that were checked and found consistent
 
 Recorded so the rebuild team does not chase them:

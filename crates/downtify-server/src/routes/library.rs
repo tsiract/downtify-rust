@@ -15,6 +15,8 @@
 //! * `POST /api/library/reconcile` — detect moved files, repoint the track
 //!   index / playlist catalog / monitor watch rows and refresh the M3U files
 //!   (`API-07-01`);
+//! * `GET  /api/library/albums/complete` — the songs a library album is
+//!   missing, its Deezer / YouTube Music editions best pick first (`API-07-07`);
 //! * `GET  /api/library/usage` — the library's size by provider, location and
 //!   format, what came in during the period, how downloads ended, songs stored
 //!   more than once, slskd's working copies and the disk forecast (`API-07-12`);
@@ -22,18 +24,16 @@
 //!   folders, kept for a few minutes (`API-07-13`).
 //!
 //! The router is mounted behind `library_only` like the Python one (its
-//! `dependencies=[library_only_guard]`): every route below has a local answer,
-//! so the guard lets them through — it is there for `albums/complete`, which
-//! reaches Deezer / YouTube Music, once that slice lands.
+//! `dependencies=[library_only_guard]`): `GET /api/library/albums/complete`
+//! reaches Deezer / YouTube Music, so the guard refuses it with `409` while
+//! library-only mode is on; every other route below has a local answer and
+//! stays open.
 //!
 //! Deferred, and why (`api-contracts/06-library-catalog-and-tools.md`):
 //!
 //! * `POST|GET /api/library/external/sync`, `POST /api/library/external/unmap`
 //!   (`API-07-02`…`04`) — need the `ExternalSyncJob` runner and the folder
 //!   mapping in settings, none of which is ported yet;
-//! * `GET /api/library/albums/complete` (`API-07-07`) — needs the album-editions
-//!   store and the Deezer / YouTube Music edition lookup
-//!   (`album_completion.complete_album`), unported;
 //! * the whole maintenance family (`API-08`: `upgrade/*`, `low-bitrate/*`,
 //!   `replace*`) — needs the maintenance job runner.
 //!
@@ -58,6 +58,7 @@ use serde_json::{Value, json};
 
 use downtify_core::paths::library_stored_path;
 use downtify_db::time::format_iso;
+use downtify_library::album_completion::{self, AlbumCompletionError, EngineFuture, Lookup};
 use downtify_library::catalog::{Entry, VideoCounts, entry_content_key, home_summary};
 use downtify_library::library_context::{
     LOOKUP_SONG_MAX, LibraryContext, library_album_index, library_artist_index,
@@ -73,7 +74,12 @@ use downtify_library::visibility::{
     KIND_ALBUM, KIND_ARTIST, KIND_TRACK, LibraryVisibility, album_key, artist_key,
 };
 use downtify_monitor::{EventFilter, KIND_PLAYLIST};
+use downtify_sources::deezer;
+use downtify_sources::http::HttpClient;
+use downtify_sources::providers;
 use downtify_sources::song::Song;
+use downtify_sources::ytmusic::album_tracks_from_browse_id;
+use downtify_sources::ytmusic_search::InnerTubeSearch;
 use downtify_tagging::lyrics::DEFAULT_LYRICS_LRC_DIR;
 
 use crate::access::{admin_hidden_rules, allowed_entry_keys};
@@ -103,6 +109,7 @@ pub fn router() -> Router<AppState> {
         )
         .route(&api_path("/library/lookup"), post(lookup))
         .route(&api_path("/library/reconcile"), post(reconcile))
+        .route(&api_path("/library/albums/complete"), get(complete_album))
         .route(&api_path("/library/usage"), get(library_usage))
         .route(&api_path("/library/usage/scan"), get(library_usage_scan))
 }
@@ -485,6 +492,112 @@ async fn lookup(
     let songs: Vec<Song> = raw.iter().map(song_from_value).collect();
     let rows = lookup_library_songs(&ctx, &songs, allowed.as_ref()).await;
     Ok(Json(serde_json::to_value(rows).map_err(internal)?))
+}
+
+/// The query for `GET /api/library/albums/complete`.
+#[derive(Deserialize)]
+struct AlbumCompleteQuery {
+    /// The album's artist (`artist`).
+    artist: Option<String>,
+    /// The album's title (`album`).
+    album: Option<String>,
+}
+
+/// `GET /api/library/albums/complete` — the songs a library album is missing
+/// (`API-07-07`).
+///
+/// `{album, candidates, partial}` from the album-editions engine: the Deezer
+/// (else YouTube Music) editions of `artist` - `album`, each an edition's
+/// tracks marked `owned` with the `library_file` holding them, best pick
+/// first. A `400` when either query parameter is blank, a `404` when the album
+/// is not in the library, and a `502` when neither catalogue answers.
+async fn complete_album(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Query(query): Query<AlbumCompleteQuery>,
+) -> ApiResult<Json<Value>> {
+    let artist = query.artist.unwrap_or_default();
+    let title = query.album.unwrap_or_default();
+    if non_empty(&artist).is_none() || non_empty(&title).is_none() {
+        return Err(ApiError::BadRequest(
+            "artist and album are required".to_string(),
+        ));
+    }
+    let ctx = context(&state);
+    let allowed = allowed_entry_keys(&state, &ctx, &principal).await;
+    let lookup = LiveLookup::new();
+    let answer = album_completion::complete_album(
+        &ctx,
+        &artist,
+        &title,
+        allowed.as_ref(),
+        &lookup,
+        Some(&state.stores.album_editions),
+    )
+    .await;
+    match answer {
+        Ok(value) => Ok(Json(value)),
+        Err(AlbumCompletionError::NotInLibrary(_)) => Err(ApiError::NotFound(
+            "This album is not in your library".to_string(),
+        )),
+        Err(AlbumCompletionError::Lookup(message)) => Err(ApiError::BadGateway(message)),
+    }
+}
+
+/// The live catalogue lookup the Complete-album route injects into the engine
+/// (`album_completion.Lookup`): Deezer for the primary search and edition
+/// reads, YouTube Music for the fallback.
+struct LiveLookup {
+    /// Deezer's throttle-aware HTTP client.
+    http: HttpClient,
+    /// YouTube Music's anonymous search reader.
+    ytm: InnerTubeSearch,
+}
+
+impl LiveLookup {
+    /// A lookup over fresh clients.
+    fn new() -> Self {
+        LiveLookup {
+            http: HttpClient::new(),
+            ytm: InnerTubeSearch::new(),
+        }
+    }
+}
+
+impl Lookup for LiveLookup {
+    fn search_deezer<'a>(
+        &'a self,
+        artist: &'a str,
+        title: &'a str,
+    ) -> EngineFuture<'a, Result<Vec<Value>, String>> {
+        Box::pin(async move {
+            deezer::search_albums_by(&self.http, artist, title)
+                .await
+                .map_err(|err| err.to_string())
+        })
+    }
+
+    fn read_deezer<'a>(&'a self, album_id: &'a str) -> EngineFuture<'a, Result<Value, String>> {
+        Box::pin(async move {
+            deezer::album_release(&self.http, album_id)
+                .await
+                .map_err(|err| err.to_string())
+        })
+    }
+
+    fn search_youtube<'a>(&'a self, query: &'a str, limit: usize) -> EngineFuture<'a, Vec<Value>> {
+        Box::pin(async move { providers::search_albums(&self.ytm, query, limit).await })
+    }
+
+    fn read_youtube<'a>(&'a self, browse_id: &'a str) -> EngineFuture<'a, Vec<Value>> {
+        Box::pin(async move {
+            album_tracks_from_browse_id(&self.ytm, browse_id)
+                .await
+                .iter()
+                .filter_map(|song| serde_json::to_value(song).ok())
+                .collect()
+        })
+    }
 }
 
 /// `POST /api/library/reconcile` — detect moved files and refresh the playlist
@@ -1171,6 +1284,52 @@ mod tests {
         assert!(state.track_index.all_rows().await.unwrap().is_empty());
         // Nothing to do: the download root holds no audio.
         let _ = download_dir;
+    }
+
+    // ---- `GET /api/library/albums/complete` (`API-07-07`) ----
+
+    /// Call the Complete-album handler for `artist` - `album` as a caller who
+    /// may see the whole library.
+    async fn run_complete_album(
+        state: &AppState,
+        artist: &str,
+        album: &str,
+    ) -> ApiResult<Json<Value>> {
+        let query = AlbumCompleteQuery {
+            artist: Some(artist.to_string()),
+            album: Some(album.to_string()),
+        };
+        complete_album(
+            State(state.clone()),
+            Extension(Principal::public()),
+            Query(query),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn complete_album_refuses_a_blank_artist_or_album() {
+        let (state, _temp) = state("complete-blank").await;
+        for (artist, album) in [("  ", "Album"), ("Artist", "   ")] {
+            let err = run_complete_album(&state, artist, album).await.unwrap_err();
+            assert!(
+                matches!(err, ApiError::BadRequest(ref m) if m == "artist and album are required"),
+                "{artist:?} - {album:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn complete_album_is_a_404_for_an_album_not_in_the_library() {
+        let (state, _temp) = state("complete-missing").await;
+        // An empty download root: no rows for the album, so the engine answers
+        // `AlbumNotInLibrary` before any catalogue read.
+        let err = run_complete_album(&state, "Nobody", "Nothing")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ApiError::NotFound(ref m) if m == "This album is not in your library")
+        );
     }
 
     // ---- `GET /api/library/usage` (`API-07-12`) ----

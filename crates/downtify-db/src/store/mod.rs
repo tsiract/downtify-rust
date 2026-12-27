@@ -2,6 +2,8 @@
 //!
 //! - [`auth`] (DATA-03): accounts, web sessions, paired devices and Subsonic app
 //!   passwords;
+//! - [`album_editions`] (API-07-07): the editions a catalogue lists for each
+//!   library album, kept between Doctor checks;
 //! - [`activity`] (DATA-04): the audit log and the per-user traffic counters;
 //! - [`downloads`] (DATA-01-3): the download queue, its failed jobs, the queue
 //!   switch and the download log;
@@ -32,6 +34,7 @@
 //! up once.
 
 pub mod activity;
+pub mod album_editions;
 pub mod auth;
 pub mod downloads;
 pub mod file_providers;
@@ -52,6 +55,7 @@ pub mod usage_snapshots;
 pub use activity::{
     ActivityEntry, ActivityLog, ActivityPage, ActivityRecord, TrafficCounters, TrafficTotals,
 };
+pub use album_editions::AlbumEditions;
 pub use auth::{AuthError, AuthResult, AuthStore, Device, DevicePrincipal, PublicUser};
 pub use downloads::{DownloadJob, DownloadLog, FailedJob, LogEntry, QueueStore};
 pub use file_providers::{FOLDER, FileProviders, ProviderDetails, guess_provider};
@@ -88,6 +92,8 @@ use crate::pool::Db;
 pub struct Stores {
     /// Accounts, sessions, devices and Subsonic app passwords.
     pub auth: AuthStore,
+    /// The editions a catalogue lists for each library album (API-07-07).
+    pub album_editions: AlbumEditions,
     /// The audit log.
     pub activity: ActivityLog,
     /// The per-user traffic counters.
@@ -132,6 +138,7 @@ impl Stores {
     pub fn new(db: Db) -> Self {
         Stores {
             auth: AuthStore::new(db.clone()),
+            album_editions: AlbumEditions::new(db.clone()),
             activity: ActivityLog::new(db.clone()),
             traffic: TrafficCounters::new(db.clone()),
             queue: QueueStore::new(db.clone()),
@@ -157,6 +164,7 @@ impl Stores {
     /// the schema, so this is a no-op there.
     pub async fn ensure_schemas(&self) -> Result<()> {
         self.auth.ensure_schema().await?;
+        self.album_editions.ensure_schema().await?;
         self.activity.ensure_schema().await?;
         self.traffic.ensure_schema().await?;
         self.queue.ensure_schema().await?;
