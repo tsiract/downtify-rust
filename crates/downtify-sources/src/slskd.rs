@@ -962,7 +962,7 @@ fn artist_lists_align(expected: &[String], actual: &[String]) -> bool {
 
 /// `snapshot_spotify_metadata`: preserve the Spotify row before later fields
 /// overwrite it.
-fn snapshot_spotify_metadata(song: &Value) -> Value {
+pub fn snapshot_spotify_metadata(song: &Value) -> Value {
     let mut row = song.clone();
     if let Some(obj) = row.as_object_mut() {
         let has_name = obj.get("spotify_name").is_some_and(truthy);
@@ -1216,7 +1216,7 @@ pub fn past_deadline(deadline: f64) -> bool {
 // ── Polling ────────────────────────────────────────────────────────────
 
 /// A cancellation probe: `Err` ends the wait, like a raise in the original.
-type CancelCheck<'a> = Option<&'a (dyn Fn() -> Result<()> + Send + Sync + 'a)>;
+pub type CancelCheck<'a> = Option<&'a (dyn Fn() -> Result<()> + Send + Sync + 'a)>;
 
 /// `_poll_env`: an integer read from the environment, else the settings.
 fn poll_env(name: &str, default: i64, minimum: i64, maximum: i64) -> i64 {
@@ -1730,7 +1730,7 @@ fn add_query(
 }
 
 /// `_slskd_search_queries`: what to search Soulseek for, most likely first.
-fn slskd_search_queries(song: &Value) -> Vec<String> {
+pub fn slskd_search_queries(song: &Value) -> Vec<String> {
     let artists: Vec<String> = strip_list(song.get("artists"))
         .into_iter()
         .take(2)
@@ -1936,7 +1936,7 @@ fn contains_keyword(song: &Value, filename: &str, allow_mix_variants: bool) -> b
 }
 
 /// `_parse_duration_seconds`: a length as seconds (int, digit string, or `m:ss`).
-fn parse_duration_seconds(value: Option<&Value>) -> i64 {
+pub fn parse_duration_seconds(value: Option<&Value>) -> i64 {
     if let Some(Value::Number(number)) = value
         && (number.is_i64() || number.is_u64())
     {
@@ -1967,7 +1967,7 @@ fn parse_duration_seconds(value: Option<&Value>) -> i64 {
 }
 
 /// `_response_has_free_slot`.
-fn response_has_free_slot(resp: &Value) -> bool {
+pub fn response_has_free_slot(resp: &Value) -> bool {
     matches!(resp.get("hasFreeUploadSlot"), Some(Value::Bool(true)))
 }
 
@@ -2024,7 +2024,7 @@ fn title_is_ambiguous(title_alnum: &str) -> bool {
 }
 
 /// `_match_min_score`.
-fn match_min_score(settings: &Value) -> i64 {
+pub fn match_min_score(settings: &Value) -> i64 {
     settings
         .get("match_min_score")
         .filter(|value| truthy(value))
@@ -2264,7 +2264,7 @@ fn score_slskd_candidate(
 /// `_rank_slskd_candidates`: score and sort all viable files (highest
 /// confidence first); peers without a free upload slot only with
 /// *include_busy*.
-fn rank_slskd_candidates(
+pub fn rank_slskd_candidates(
     song: &Value,
     responses: &[Value],
     settings: Option<&Value>,
@@ -2616,7 +2616,7 @@ fn walk_files(dir: &Path, out: &mut Vec<PathBuf>) {
 
 /// `_search_roots`: the settings' folders plus slskd's own download/incomplete
 /// directories, deduplicated.
-fn search_roots(settings: &Value, remote_dirs: &[String]) -> Vec<PathBuf> {
+pub fn search_roots(settings: &Value, remote_dirs: &[String]) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut candidates: Vec<String> = vec![
@@ -2774,7 +2774,7 @@ fn renamed_pattern(basename: &str) -> Regex {
 fn newest(
     paths: &[PathBuf],
     min_size: i64,
-    skip: Option<&dyn Fn(&Path) -> bool>,
+    skip: Option<&(dyn Fn(&Path) -> bool + Send + Sync)>,
 ) -> Option<PathBuf> {
     let mut best: Option<PathBuf> = None;
     let mut best_mtime = 0.0_f64;
@@ -2815,7 +2815,7 @@ fn find_on_disk(
     username: &str,
     min_size: i64,
     deep_scan: bool,
-    skip: Option<&dyn Fn(&Path) -> bool>,
+    skip: Option<&(dyn Fn(&Path) -> bool + Send + Sync)>,
 ) -> Option<PathBuf> {
     let (basename, parent) = parse_soulseek_path(soulseek_filename);
     if basename.is_empty() {
@@ -2941,7 +2941,7 @@ fn find_on_disk_for_song(
     expected_size: i64,
     extensions: Option<&HashSet<String>>,
     deep_scan: bool,
-    skip: Option<&dyn Fn(&Path) -> bool>,
+    skip: Option<&(dyn Fn(&Path) -> bool + Send + Sync)>,
 ) -> Option<PathBuf> {
     let min_size = if expected_size != 0 {
         (expected_size as f64 * 0.95) as i64
@@ -3052,13 +3052,13 @@ fn find_on_disk_for_song(
 }
 
 /// `_resolve_downloaded_file`.
-fn resolve_downloaded_file(
+pub fn resolve_downloaded_file(
     roots: &[PathBuf],
     song: &Value,
     soulseek_filename: &str,
     username: &str,
     expected_size: i64,
-    skip: Option<&dyn Fn(&Path) -> bool>,
+    skip: Option<&(dyn Fn(&Path) -> bool + Send + Sync)>,
 ) -> Option<PathBuf> {
     find_on_disk_for_song(
         roots,
@@ -3116,15 +3116,13 @@ pub fn take_miss(slot: &mut Option<Miss>) -> Option<Miss> {
 
 // ── Holding one of slskd's parallel slots ──────────────────────────────
 
-/// A held [`_download_slot`] permit; released when dropped.
-struct DownloadSlot {
+/// A held slskd slot permit; released when dropped.
+pub struct DownloadSlot {
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
-/// `_download_slot`: hold one of slskd's parallel slots. *cancel* raising ends
-/// the wait for it.
-async fn download_slot(settings: &Value, cancel: CancelCheck<'_>) -> Result<DownloadSlot> {
-    let slots = slskd_semaphore(settings, false);
+/// Hold one of slskd's slots. *cancel* raising ends the wait for it.
+async fn hold_slot(slots: Arc<Semaphore>, cancel: CancelCheck<'_>) -> Result<DownloadSlot> {
     if cancel.is_none() {
         let permit = slots
             .acquire_owned()
@@ -3152,6 +3150,19 @@ async fn download_slot(settings: &Value, cancel: CancelCheck<'_>) -> Result<Down
             }
         }
     }
+}
+
+/// `_download_slot`: hold one of slskd's parallel download slots.
+async fn download_slot(settings: &Value, cancel: CancelCheck<'_>) -> Result<DownloadSlot> {
+    hold_slot(slskd_semaphore(settings, false), cancel).await
+}
+
+/// `maintenance_slot`: hold one of slskd's slots for a maintenance search or
+/// download (the Low-bitrate report, the YouTube upgrade). With "Slots for
+/// maintenance" or "Focus on it" it waits only for those slots, never for the
+/// ones normal downloads hold. *cancel* raising ends the wait for it.
+pub async fn maintenance_slot(settings: &Value, cancel: CancelCheck<'_>) -> Result<DownloadSlot> {
+    hold_slot(slskd_semaphore(settings, true), cancel).await
 }
 
 // ── The pool of one song's qualified rows ──────────────────────────────
@@ -3922,9 +3933,9 @@ fn first_truthy(settings: &Value, keys: &[&str]) -> Option<String> {
 
 /// The result of [`wait_for_slskd_file`]: the file when it arrived complete,
 /// and whether the peer kept it queued or stalled (a slow peer).
-struct WaitOutcome {
-    found: Option<PathBuf>,
-    slow_peer: bool,
+pub struct WaitOutcome {
+    pub found: Option<PathBuf>,
+    pub slow_peer: bool,
 }
 
 /// The original's `report`: a progress callback with the `slskd · ` prefix
@@ -3971,9 +3982,10 @@ async fn slskd_roots(
 
 /// `_wait_for_slskd_file`: wait for slskd to finish, then return the file path
 /// on disk (if found). A slow peer is reported through the outcome instead of
-/// a callback (the original's `on_slow_peer`).
+/// a callback (the original's `on_slow_peer`). A file *skip* says yes to is
+/// never taken for it (slskd's search roots can include the library).
 #[allow(clippy::too_many_arguments)]
-async fn wait_for_slskd_file(
+pub async fn wait_for_slskd_file(
     client: &SlskdClient,
     song: &Value,
     username: &str,
@@ -3984,6 +3996,7 @@ async fn wait_for_slskd_file(
     progress: Option<ProgressCallback<'_>>,
     deadline: Option<f64>,
     cancel: CancelCheck<'_>,
+    skip: Option<&(dyn Fn(&Path) -> bool + Send + Sync)>,
 ) -> Result<WaitOutcome> {
     let mut poll = PollSchedule::new(settings);
     let queued_timeout = int_setting(
@@ -4028,7 +4041,7 @@ async fn wait_for_slskd_file(
             expected_size,
             None,
             poll.should_scan(attempt, transfer.as_ref()),
-            None,
+            skip,
         );
         let mut on_disk_bytes: i64 = 0;
         if let Some(path) = &found {
@@ -4117,7 +4130,7 @@ async fn wait_for_slskd_file(
             expected_size,
             None,
             true,
-            None,
+            skip,
         ),
         slow_peer: false,
     })
@@ -4125,7 +4138,7 @@ async fn wait_for_slskd_file(
 
 /// `_give_up_on`: a candidate didn't arrive — remember why, and cancel its
 /// transfer if slskd is still waiting on it.
-async fn give_up_on(client: &SlskdClient, username: &str, filename: &str) {
+pub async fn give_up_on(client: &SlskdClient, username: &str, filename: &str) {
     let transfer = client.find_transfer(username, filename).await;
     let how = remember_failure(username, filename, transfer.as_ref(), None);
     if let Some(transfer) = &transfer {
@@ -4221,6 +4234,7 @@ async fn slskd_try_files(
             progress,
             Some(deadline),
             cancel,
+            None,
         )
         .await?;
         if outcome.slow_peer {

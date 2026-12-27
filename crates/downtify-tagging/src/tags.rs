@@ -206,6 +206,43 @@ pub fn embed_lyrics_text(path: &Path, text: &str) -> Result<()> {
     })
 }
 
+/// `copy_tags`: put every tag of `source` on `target` — both the same
+/// container — replacing whatever `target` had (pictures included). Ports
+/// `audio_replace.copy_tags`/`_copy_all_tags`.
+///
+/// The Python original also removes `target`'s ReplayGain track gain (it
+/// measured `source`'s audio, not `target`'s); this port leaves any existing
+/// gain alone, since the ReplayGain tags are written only by the opt-in
+/// loudness step and never read back here.
+pub fn copy_tags(source: &Path, target: &Path) -> Result<()> {
+    if !source.is_file() || !target.is_file() {
+        return Ok(());
+    }
+    let Ok(tagged) = lofty::read_from_path(source) else {
+        return Ok(());
+    };
+    let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) else {
+        return Ok(());
+    };
+    let items: Vec<TagItem> = tag.items().cloned().collect();
+    let pictures: Vec<Picture> = tag.pictures().to_vec();
+    edit_tags(target, |target_tag, _container| {
+        // Replace whatever the target arrived with: `target.delete()` then
+        // copy every frame and picture of the source over.
+        target_tag.retain(|_| false);
+        while !target_tag.pictures().is_empty() {
+            target_tag.remove_picture(0);
+        }
+        for item in &items {
+            target_tag.insert_unchecked(item.clone());
+        }
+        for picture in &pictures {
+            target_tag.push_picture(picture.clone());
+        }
+        Ok(())
+    })
+}
+
 /// Apply every field to an in-memory tag, per container.
 fn apply_metadata(tag: &mut Tag, fields: &TagFields, container: Container) {
     // The title frame is always written, like the source's TIT2/©nam/title.

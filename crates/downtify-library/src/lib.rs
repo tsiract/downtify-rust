@@ -20,6 +20,7 @@ pub mod external;
 pub mod isrc_lookup;
 pub mod library_context;
 pub mod library_only;
+pub mod low_bitrate;
 pub mod matcher;
 pub mod metadata;
 pub mod metadata_cache;

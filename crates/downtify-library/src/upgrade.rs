@@ -828,7 +828,11 @@ pub fn discard(staged: &Staged) {
 
 /// Put the original timestamps back after the swap; a failure to do so is
 /// ignored, as the file itself is already correct.
-fn restore_times(path: &Path, accessed: Option<SystemTime>, modified: Option<SystemTime>) {
+pub(crate) fn restore_times(
+    path: &Path,
+    accessed: Option<SystemTime>,
+    modified: Option<SystemTime>,
+) {
     let mut times = std::fs::FileTimes::new();
     if let Some(accessed) = accessed {
         times = times.set_accessed(accessed);
