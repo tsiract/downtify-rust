@@ -108,6 +108,9 @@ pub async fn serve(cli_port: Option<u16>, cli_host: Option<String>) -> anyhow::R
     if let Err(err) = state.track_index.ensure_schema().await {
         tracing::warn!(error = %err, "could not create the track index schema");
     }
+    if let Err(err) = state.metadata_cache.ensure_schema().await {
+        tracing::warn!(error = %err, "could not create the metadata cache schema");
+    }
     if let Some(trash) = &state.library_trash
         && let Err(err) = trash.ensure_schema().await
     {
@@ -146,6 +149,11 @@ pub async fn serve(cli_port: Option<u16>, cli_host: Option<String>) -> anyhow::R
     // `navidrome-ratings-schedule`).
     routes::navidrome_ratings::configure(&state);
 
+    // The library upgrade runner comes up and its two kinds are registered
+    // before the maintenance line loads what it saved
+    // (`jobs.register(...)` at module import in Python).
+    routes::library_tools::configure(&mut state).await;
+
     // Bring the maintenance line and the Focus switch back up before anything
     // can download: a Focus left on holds downloads again, and the coordinator
     // re-queues what a restart interrupted (`web/app.py:412`, `:784`).
@@ -153,6 +161,15 @@ pub async fn serve(cli_port: Option<u16>, cli_host: Option<String>) -> anyhow::R
     maintenance::focus::focus()
         .restore(&state, &state.stores.queue)
         .await;
+
+    // A library upgrade can run for hours, so a restart in the middle of one
+    // picks it back up — unless library-only mode is on (`web/app.py:847`).
+    if !library_only::enabled(&state.settings)
+        && let Some(runner) = &state.upgrade_runner
+        && let Err(err) = runner.resume_after_restart().await
+    {
+        tracing::warn!(error = %err, "could not resume the library upgrade");
+    }
 
     let backend = state.db.backend().as_str();
     spawn_disk_watch(state.clone());
@@ -427,6 +444,16 @@ pub fn build_router(state: AppState) -> Router {
         // future-proofs `albums/complete`, which reaches out.
         .merge(
             routes::library::router().route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                library_only::guard,
+            )),
+        )
+        // The library tools (`API-08`: `replace/*`, `lyrics/offset`, `upgrade/*`)
+        // carry the Python router's `library_only_guard` too: the scan, start
+        // and resume reach out, so they answer `409` while that mode is on;
+        // every other route below has a local answer and stays open.
+        .merge(
+            routes::library_tools::router().route_layer(axum::middleware::from_fn_with_state(
                 state.clone(),
                 library_only::guard,
             )),

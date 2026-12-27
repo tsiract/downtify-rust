@@ -963,6 +963,63 @@ the external tools the download path needs (ffmpeg/ffprobe, Deno, yt-dlp) under 
 init as PID 1, with the port resolved at run time; a published release still yields
 the same multi-arch, multi-registry, four-tag publication.
 
+## DEV-39 — The library maintenance tools: the in-place upgrade, the video list and the lyrics offset
+
+**Observed (upstream):** `downtify/web/routes/library_tools.py` (1345 lines) serves,
+under the library-only guard alone (no admin dependency), the in-place Library
+upgrade (`GET /api/library/upgrade`, `…/jobs`, `POST …/scan|start|pause|resume|cancel`)
+over `downtify/upgrade/runner.py`'s `LibraryUpgradeRunner`, the music-video look-up list
+(`GET …/music-videos`, `POST …/music-videos/discard`) over the `music_videos` store, and
+the time-synced lyrics shift (`POST /api/library/lyrics/offset`). It also declares
+`replace/*` (DeeMix/slskd audio replacement, the `hand_replaced` store), `loudness/*`
+(the loudness analyser) and `song-details/*`. `_register_kinds()` registers the
+`upgrade_scan`/`upgrade_run` maintenance kinds at import. Neighbouring helpers this port
+also unblocked: `trash.ensure_idle`'s `library_task_active` refusal,
+`settings._set_library_only`'s upgrade-busy refusal, and
+`downloads.global_queue_status`'s paused-upgrade track count.
+
+**Deviation (reconstruction), `crates/downtify-server/src/routes/library_tools.rs` + wiring:**
+
+1. The `replace/*`, `loudness/*` and `song-details/*` routes are **not ported** — there is
+   no `audio_replace` engine, no `hand_replaced` store, no loudness analyser and no
+   `song_details` module. Their paths stay in `library_only.rs`
+   (`REMOTE_PREFIXES`/`REMOTE_ACTIONS`) so the guard still refuses them while the mode is
+   on, exactly as it refuses the Python routes it cannot serve.
+   `POST /api/library/compilation` is served by `routes/library.rs` (not duplicated here).
+2. The runner's injected branches are `None`: `audio_replacement`, `hand_replaced`,
+   `download_sources`, `by_sound`, `add_replaygain`, `look_up_video` and `save_video`.
+   `LyricsCache` has no Rust implementation and there is no `replaygain.rs`, so the two
+   ReplayGain `PathPredicate`s are `None` and those categories report themselves
+   unavailable, as Python does when a branch is absent.
+3. `spotify_id_for` is a **synchronous** `Arc<dyn Fn(&str) -> String>` in the engine but
+   `TrackIndex::spotify_id_for_filename` is async, so the closure bridges with
+   `block_in_place` / a fresh runtime — the same bridge the sync `Start`s use, because
+   `gate::run`'s default `on_loop` path calls the start on the async worker thread.
+4. `library_context_from_state` has no `playlist_catalog`; the metadata cache the routes
+   pass is `Some(state.metadata_cache)` now that the cache exists.
+5. `GET …/jobs`' `limit` is **clamped** to `1..=1000` rather than answering `422` out of
+   range (a FastAPI `Query(ge=, le=)` bound the port does not thread through the extractor).
+6. A `500`-class store failure inside a start has no `StartError` shape, so it is reported
+   as a `409` refusal carrying the error's sentence (`start_refusal`), where Python raises a
+   `500` only for an uncaught non-`RuntimeError`.
+7. Rust's `shift_track_lyrics` does not shift an ID3 `SYLT` frame (Python's does); it
+   rewrites the `.lrc` sidecar and the unsynced tags only.
+8. The three neighbouring helpers read the runner's **live `busy` flag** where Python reads
+   its status text: `trash.ensure_idle` (`library_task_active`),
+   `settings._set_library_only`, and `downloads.global_queue_status`'s `active += 1` /
+   `state = "pausing"` while paused. `library_only.Policy`'s own `_active` counter stays
+   unmodelled (no in-flight counter).
+9. `maintenance.section_counts`'s `library-upgrade` count stays `null`: the count is on the
+   async runner status, which the sync section counts cannot reach.
+
+**Rebuild rule:** under the library-only guard alone, an admin or a signed-in user can scan
+then run an in-place upgrade whose kinds take their turn through the coordinator and survive
+a restart; the music-video list discards a selection by name (or `all`) and the lyrics offset
+moves a signed-in user's time-synced lyrics; every refusal keeps the exact detail string
+(`A library upgrade is already running`, `Name the songs in "files", or send "all": true`,
+`offset_ms must be a non-zero whole number of milliseconds, at most 60000`,
+`This song has no time-synced lyrics`, `File not found`).
+
 ## Doc-vs-code items that were checked and found consistent
 
 Recorded so the rebuild team does not chase them:

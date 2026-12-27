@@ -36,8 +36,9 @@
 //!   Python's `_previews`), because the store has no place for a half-finished
 //!   batch — a restart drops a preview that was still preparing;
 //! * `ensure_idle`'s *library upgrade is rewriting* half
-//!   (`library_task_active`) has no Rust counterpart: the upgrade runner is not
-//!   ported, so a pass is never held back by it;
+//!   (`library_task_active`) reads the runner's live `busy` flag where Python
+//!   reads its status text, so a paused-but-idle run no longer holds a delete
+//!   back;
 //! * `publish_changes`' `invalidate_library_paths_cache(drop_entries=True)` has
 //!   no Rust counterpart (the listing snapshot cache is not ported) — the sync
 //!   feed is refreshed and the two WebSocket frames are pushed instead;
@@ -268,15 +269,23 @@ fn playing_files(state: &AppState) -> HashSet<String> {
         .collect()
 }
 
-/// Refuse while one of `files` is playing (`ensure_idle`).
+/// Refuse while one of `files` is playing, or while the library upgrade is
+/// rewriting the library (`ensure_idle`).
 ///
-/// The *library upgrade is rewriting* half (`library_task_active`) has no Rust
-/// counterpart — the upgrade runner is not ported — so only playback holds an
-/// operation back.
+/// Python reads the runner's status text; the port uses the runner's live
+/// `busy` flag, which is set for exactly the window a scan or run is
+/// rewriting files (a paused-but-idle run no longer blocks a delete).
 fn ensure_idle_local(state: &AppState, files: &[String]) -> Result<(), &'static str> {
     let active = playing_files(state);
     if files.iter().any(|file| active.contains(file)) {
         return Err("track_is_playing");
+    }
+    if state
+        .upgrade_runner
+        .as_ref()
+        .is_some_and(|runner| runner.busy())
+    {
+        return Err("library_task_active");
     }
     Ok(())
 }

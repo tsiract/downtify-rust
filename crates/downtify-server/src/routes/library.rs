@@ -1123,7 +1123,7 @@ async fn album_compilation(
 /// (`services.ownership.rekey_file_owners`). A failure of any one store is
 /// logged and ignored, as the Python best-effort pass does. The
 /// playlist-hidden and YouTube-upgrade stores it also rekeys are not ported.
-async fn rekey_file_owners(state: &AppState, old_key: &str, new_key: &str, file: &str) {
+pub(crate) async fn rekey_file_owners(state: &AppState, old_key: &str, new_key: &str, file: &str) {
     if old_key.is_empty() || new_key.is_empty() || new_key == old_key {
         return;
     }
@@ -1149,11 +1149,14 @@ async fn rekey_file_owners(state: &AppState, old_key: &str, new_key: &str, file:
 }
 
 /// The caches that describe `file` by its contents catch up after a rewrite
-/// (`library_tools.after_replacement`). The metadata-cache refresh needs a
-/// context carrying a cache (this route's has none), and the library-listing
-/// refresh and `invalidate_library_paths_cache` are not ported, so what is left
-/// is the track index picking the file up again under its (possibly new) size.
-async fn after_replacement(state: &AppState, file: &str, full: &Path) {
+/// (`library_tools.after_replacement`). The library-listing refresh and
+/// `invalidate_library_paths_cache` are not ported; what is left is the
+/// metadata cache re-reading the file's tags and the track index picking it up
+/// again under its (possibly new) size.
+pub(crate) async fn after_replacement(state: &AppState, file: &str, full: &Path) {
+    if let Err(err) = state.metadata_cache.refresh(file, full).await {
+        tracing::debug!(%err, file, "metadata cache refresh failed");
+    }
     if let Ok(Some(spotify_id)) = state.track_index.spotify_id_for_filename(file).await {
         let _ = state
             .track_index

@@ -25,10 +25,7 @@
 //!
 //! * the playlist targets are listed by an async call (`list_playlists`),
 //!   where Python's store is blocking — the whole listing runs in the check's
-//!   task either way;
-//! * `library_context` mints no metadata cache (Python passes
-//!   `state.metadata_cache`): the Rust state has no such store, so `cover_px`
-//!   comes from the listing read.
+//!   task either way.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -240,7 +237,7 @@ async fn library_context(state: &AppState) -> LibraryContext {
         state.paths.download_dir.clone(),
         &settings,
         Some(state.track_index.clone()),
-        None,
+        Some(state.metadata_cache.clone()),
         hidden_files,
         hidden_resolved,
     )

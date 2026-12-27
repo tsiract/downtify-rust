@@ -12,8 +12,10 @@ use downtify_db::store::Stores;
 use downtify_download::driver::YtDlpDriver;
 use downtify_download::queue::QueueOptions;
 use downtify_download::{DiskWatch, DownloadQueue, ProgressBus, QueuePause, SlotPool, Staging};
+use downtify_library::metadata_cache::LibraryMetadataCache;
 use downtify_library::track_index::TrackIndex;
 use downtify_library::trash::{LibraryTrash, trash_from_env};
+use downtify_library::upgrade::LibraryUpgradeRunner;
 use downtify_library::video_posters::VideoPosters;
 use downtify_library::visibility::LibraryVisibility;
 use downtify_monitor::retry_backoff::Backoff;
@@ -113,6 +115,14 @@ pub struct AppState {
     /// The Spotify track id → library file index (`DATA-01`), so a moved file
     /// keeps its identity across a folder move (`CAP-06`).
     pub track_index: TrackIndex,
+    /// What each stored file's tags say (`DATA-02`), read by the library tools
+    /// (the upgrade's album lookup, the song details). A thin wrapper over the
+    /// library database group, so it is built here and shared.
+    pub metadata_cache: LibraryMetadataCache,
+    /// The in-place library upgrade runner (`API-08-08`…`-16`). `None` until
+    /// `routes::library_tools::configure` builds it during start-up, so the
+    /// upgrade routes answer `500 'Library upgrade not ready'` before then.
+    pub upgrade_runner: Option<Arc<LibraryUpgradeRunner>>,
     /// The recoverable music trash (`API-21`): the journal, the covered roots
     /// and the embedded worker. `None` unless `DOWNTIFY_TRASH` (or
     /// `DOWNTIFY_TRASH_CONFIG`) turned it on; the trash routes answer `503
@@ -287,6 +297,8 @@ impl AppState {
             backoff: Arc::new(Backoff::new()),
             visibility: Arc::new(LibraryVisibility::new(db.clone())),
             track_index: TrackIndex::new(db.clone()),
+            metadata_cache: LibraryMetadataCache::new(db.clone()),
+            upgrade_runner: None,
             library_trash,
             auth_disabled,
             signer: Arc::new(UrlSigner::new(&data_dir.join(".auth_secret"))),

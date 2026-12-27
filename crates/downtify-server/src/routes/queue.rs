@@ -21,11 +21,9 @@
 //!   open page as the `queue_state` WebSocket frame.
 //!
 //! Deferred with their own capabilities, and noted here so nothing looks
-//! missing: the library-upgrade track counted into `active` while the queue is
-//! paused (`global_queue_status`, no upgrade runner yet), the Focus / disk-guard
-//! pause owners (`admin_took_over`, `focus.keep_paused_after` — Focus is not
-//! ported), and the `per-slice` position split beyond the visible rows a
-//! non-admin already gets.
+//! missing: the Focus / disk-guard pause owners (`admin_took_over`,
+//! `focus.keep_paused_after` — Focus is not ported), and the `per-slice`
+//! position split beyond the visible rows a non-admin already gets.
 
 use crate::routes::api_path;
 use std::collections::HashMap;
@@ -73,6 +71,26 @@ fn status_value(status: &QueueStatus) -> Value {
         "active": status.active,
         "memory": status.memory.as_str(),
     })
+}
+
+/// The queue's status with a Library upgrade still finishing its track counted
+/// as a further active one while the queue is paused (`global_queue_status`).
+fn queue_status(state: &AppState) -> Value {
+    let status = state.queue.status();
+    let mut value = status_value(&status);
+    if status.paused
+        && state
+            .upgrade_runner
+            .as_ref()
+            .is_some_and(|runner| runner.busy())
+        && let Some(map) = value.as_object_mut()
+    {
+        if let Some(active) = map.get("active").and_then(Value::as_i64) {
+            map.insert("active".into(), Value::from(active + 1));
+        }
+        map.insert("state".into(), Value::from("pausing"));
+    }
+    value
 }
 
 /// `GET /api/queue` — the queue: everyone's for an admin, one's own otherwise.
@@ -265,8 +283,7 @@ async fn get_queue_state(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
 ) -> ApiResult<Json<Value>> {
-    let status = state.queue.status();
-    let mut value = status_value(&status);
+    let mut value = queue_status(&state);
     if let Some(map) = value.as_object_mut() {
         map.insert(
             "monitors_paused".into(),
@@ -288,11 +305,15 @@ async fn pause_queue(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     crate::downloads_service::admin_took_over(&state);
     // Focus keeps downloads paused once it ends.
     crate::maintenance::focus::focus().keep_paused_after();
-    // Python also pauses a running Library upgrade here; there is no Rust
-    // upgrade runner yet (`routes/settings.rs`).
     state.queue.pause().await.map_err(internal)?;
+    // Pausing also pauses a running Library upgrade (`set_queue_paused`).
+    if let Some(runner) = &state.upgrade_runner
+        && runner.busy()
+    {
+        let _ = runner.pause().await;
+    }
     crate::announce_queue_state(&state);
-    Ok(Json(status_value(&state.queue.status())))
+    Ok(Json(queue_status(&state)))
 }
 
 /// `POST /api/queue/resume` — carry on with the waiting jobs. Focus holds them
@@ -308,7 +329,7 @@ async fn resume_queue(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     // `queue_pause_changed`: save the switch as it is now and tell everyone.
     crate::downloads_service::save_pause(&state, &state.stores.queue).await;
     crate::announce_queue_state(&state);
-    Ok(Json(status_value(&state.queue.status())))
+    Ok(Json(queue_status(&state)))
 }
 
 #[cfg(test)]

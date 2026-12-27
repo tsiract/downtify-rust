@@ -16,6 +16,7 @@ pub mod download_policy;
 pub mod downloads;
 pub mod files;
 pub mod library;
+pub mod library_tools;
 pub mod likes;
 pub mod maintenance;
 pub mod monitor;

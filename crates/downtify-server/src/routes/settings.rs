@@ -16,9 +16,6 @@
 //!
 //! **Deviations from the Python original** (recorded in `known-deviations.md`):
 //!
-//! * `state.upgrade_runner.busy()` has no Rust counterpart — there is no
-//!   library-upgrade runner yet, so the second half of Python's
-//!   `_set_library_only` busy check is not modelled;
 //! * `library_only.Policy`'s own in-flight counter (`external`/`_active`) is not
 //!   modelled either (see `library_only`'s module doc);
 //! * `state.downloader`'s settings threading (Python `settings.py:413-505`) is
@@ -412,6 +409,10 @@ pub(crate) async fn apply_update(
                 &state.settings,
                 value,
                 state.downloads.any_running(),
+                state
+                    .upgrade_runner
+                    .as_ref()
+                    .is_some_and(|runner| runner.busy()),
             )?;
         }
 

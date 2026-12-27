@@ -22,11 +22,11 @@
 //! **Deviations from the Python original** (recorded in `known-deviations.md`):
 //!
 //! * the section counts a header shows ([`section_counts`]) come from stores the
-//!   Rust state does not have yet (the Library-upgrade runner, the YouTube
-//!   upgrade, the low-bitrate report, the Doctor's last result) and from the
-//!   Doctor's AI helper; the counts, and the `ai-helper` section, therefore
-//!   answer `null`/off, exactly what Python answers when those modules are
-//!   absent;
+//!   Rust state does not have yet (the YouTube upgrade, the low-bitrate report,
+//!   the Doctor's last result) and from the Doctor's AI helper; the
+//!   Library-upgrade count lives on the async runner status these sync counts
+//!   cannot reach. The counts, and the `ai-helper` section, therefore answer
+//!   `null`/off, exactly what Python answers when those modules are absent;
 //! * the per-kind start refusals for `doctor_*`, `loudness` and
 //!   `artist_art_sharpen` cannot reach those route modules yet, so they refuse
 //!   nothing; the kinds still take their turn through the coordinator, and a
@@ -587,8 +587,9 @@ pub fn section_counts(now: Option<f64>) -> Value {
     counts
 }
 
-/// Songs the Library upgrade still has to do. The Rust state has no upgrade
-/// runner yet, so it answers `null` (DEV-32).
+/// Songs the Library upgrade still has to do. The count lives on the async
+/// runner status, which these sync section counts cannot reach, so it answers
+/// `null` (DEV-32).
 fn library_upgrade_count() -> Option<i64> {
     None
 }
@@ -670,7 +671,7 @@ async fn library_context(state: &AppState) -> LibraryContext {
         state.paths.download_dir.clone(),
         &settings,
         Some(state.track_index.clone()),
-        None,
+        Some(state.metadata_cache.clone()),
         hidden_files,
         hidden_resolved,
     )
