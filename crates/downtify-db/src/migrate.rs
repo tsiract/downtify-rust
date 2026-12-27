@@ -227,6 +227,20 @@ pub const MIGRATIONS: &[Migration] = &[
         CREATE INDEX IF NOT EXISTS idx_album_editions_checked \
             ON album_editions (checked_at);",
     },
+    Migration {
+        version: 8,
+        name: "album_compilation_marks",
+        up: "CREATE TABLE IF NOT EXISTS album_compilation_marks (\
+            artist_key TEXT NOT NULL, \
+            album_key TEXT NOT NULL, \
+            artist TEXT NOT NULL, \
+            album TEXT NOT NULL, \
+            compilation BIGINT NOT NULL, \
+            album_artist TEXT NOT NULL, \
+            marked_at TEXT NOT NULL, \
+            PRIMARY KEY (artist_key, album_key)\
+        );",
+    },
 ];
 
 /// Migrations sorted by version; used by the runner and the uniqueness check.

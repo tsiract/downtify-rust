@@ -885,6 +885,39 @@ sequential vs parallel is a latency choice only. Use whatever library context th
 other catalogue routes use, so "in your library" means the same thing across the
 API.
 
+## DEV-37 — Compilation marks: duration tolerance, unsupported containers, and the unported downloader hook
+
+**Observed (upstream):** `downtify/tagging/compilation.py` rewrites an album's
+tracks to mark it a various-artists compilation by hand. Three details differ in
+the reconstruction:
+
+1. `retag_file` (`:254`) verifies the rewritten copy with its own
+   `_DURATION_TOLERANCE_SECONDS = 1.0` (`:53`).
+2. `write_album_artist_tags` raises `CompilationError('Unsupported format: …')`
+   (`:234`) for a file no writer handles, so the track lands in `failed`.
+3. The route marks an album so the album's **later downloads** carry the same
+   tags: `CompilationMarks.override_for` is consumed by the downloader's
+   `album_override` hook.
+
+**Deviation (reconstruction):**
+
+1. `crates/downtify-library/src/compilation.rs` reuses the shared
+   `crate::upgrade::verify_replacement`, whose tolerance is
+   `DURATION_TOLERANCE_SECONDS = 2.0`. Both catch only a truncated or corrupted
+   copy (a tag write never touches audio), so every real failure still fails.
+2. `downtify_tagging::tags::write_album_artist_tags` leaves an unsupported
+   container unchanged instead of raising, so such a track is reported in
+   `changed` rather than `failed`. No library audio file is an unsupported
+   container.
+3. The `album_override` downloader hook is not ported, so
+   `CompilationMarks::override_for` currently has no production caller (only its
+   store tests). The mark is still written and read back; the download-time
+   application is the open piece.
+
+**Rebuild rule:** the mark/unmark result (the album artist and flag on every
+track, and the remembered mark) must match exactly. Wire `override_for` into the
+downloader before claiming the compilation feature complete.
+
 ## Doc-vs-code items that were checked and found consistent
 
 Recorded so the rebuild team does not chase them:

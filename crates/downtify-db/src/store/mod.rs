@@ -4,6 +4,8 @@
 //!   passwords;
 //! - [`album_editions`] (API-07-07): the editions a catalogue lists for each
 //!   library album, kept between Doctor checks;
+//! - [`compilation_marks`] (API-08): the albums whose compilation status an
+//!   admin set by hand, kept for their later downloads;
 //! - [`activity`] (DATA-04): the audit log and the per-user traffic counters;
 //! - [`downloads`] (DATA-01-3): the download queue, its failed jobs, the queue
 //!   switch and the download log;
@@ -36,6 +38,7 @@
 pub mod activity;
 pub mod album_editions;
 pub mod auth;
+pub mod compilation_marks;
 pub mod downloads;
 pub mod file_providers;
 pub mod library_sync;
@@ -57,6 +60,7 @@ pub use activity::{
 };
 pub use album_editions::AlbumEditions;
 pub use auth::{AuthError, AuthResult, AuthStore, Device, DevicePrincipal, PublicUser};
+pub use compilation_marks::{CompilationMarks, CompilationOverride, MarkedAlbum};
 pub use downloads::{DownloadJob, DownloadLog, FailedJob, LogEntry, QueueStore};
 pub use file_providers::{FOLDER, FileProviders, ProviderDetails, guess_provider};
 pub use library_sync::{ChangeSet, LibrarySync, SyncInput, SyncTrack, TOMBSTONE_DAYS};
@@ -94,6 +98,8 @@ pub struct Stores {
     pub auth: AuthStore,
     /// The editions a catalogue lists for each library album (API-07-07).
     pub album_editions: AlbumEditions,
+    /// The albums whose compilation status an admin set by hand (API-08).
+    pub compilation_marks: CompilationMarks,
     /// The audit log.
     pub activity: ActivityLog,
     /// The per-user traffic counters.
@@ -139,6 +145,7 @@ impl Stores {
         Stores {
             auth: AuthStore::new(db.clone()),
             album_editions: AlbumEditions::new(db.clone()),
+            compilation_marks: CompilationMarks::new(db.clone()),
             activity: ActivityLog::new(db.clone()),
             traffic: TrafficCounters::new(db.clone()),
             queue: QueueStore::new(db.clone()),
@@ -165,6 +172,7 @@ impl Stores {
     pub async fn ensure_schemas(&self) -> Result<()> {
         self.auth.ensure_schema().await?;
         self.album_editions.ensure_schema().await?;
+        self.compilation_marks.ensure_schema().await?;
         self.activity.ensure_schema().await?;
         self.traffic.ensure_schema().await?;
         self.queue.ensure_schema().await?;

@@ -21,7 +21,9 @@
 //!   format, what came in during the period, how downloads ended, songs stored
 //!   more than once, slskd's working copies and the disk forecast (`API-07-12`);
 //! * `GET  /api/library/usage/scan` — a walk of the downloads, slskd and lyrics
-//!   folders, kept for a few minutes (`API-07-13`).
+//!   folders, kept for a few minutes (`API-07-13`);
+//! * `POST /api/library/compilation` — mark or unmark a library album as a
+//!   various-artists compilation (`API-08`).
 //!
 //! The router is mounted behind `library_only` like the Python one (its
 //! `dependencies=[library_only_guard]`): `GET /api/library/albums/complete`
@@ -39,7 +41,9 @@
 //!
 //! The Python side effects the visibility write performs beyond the rules —
 //! `library_sync.touch` per flipped path and `library_events.announce_…` — are
-//! Python-only: the sync feed and the event announcer are not ported.
+//! Python-only: the sync feed and the event announcer are not ported. The same
+//! goes for the compilation write's `announce_library_changed` and its
+//! `invalidate_library_paths_cache`.
 
 use crate::routes::api_path;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -59,11 +63,13 @@ use serde_json::{Value, json};
 use downtify_core::paths::library_stored_path;
 use downtify_db::time::format_iso;
 use downtify_library::album_completion::{self, AlbumCompletionError, EngineFuture, Lookup};
+use downtify_library::cache_keys::file_content_key;
 use downtify_library::catalog::{Entry, VideoCounts, entry_content_key, home_summary};
+use downtify_library::compilation::{CompilationFailure, set_album_compilation};
 use downtify_library::library_context::{
     LOOKUP_SONG_MAX, LibraryContext, library_album_index, library_artist_index,
     library_context_from_state, list_library_paths, listing_for_request, lookup_library_songs,
-    resolve_library_video,
+    resolve_library_file, resolve_library_video,
 };
 use downtify_library::matcher::LibraryMatcher;
 use downtify_library::reconcile::{reconcile_and_refresh, remap_moved};
@@ -112,6 +118,7 @@ pub fn router() -> Router<AppState> {
         .route(&api_path("/library/albums/complete"), get(complete_album))
         .route(&api_path("/library/usage"), get(library_usage))
         .route(&api_path("/library/usage/scan"), get(library_usage_scan))
+        .route(&api_path("/library/compilation"), post(album_compilation))
 }
 
 /// The last folder walk, kept for [`USAGE_SCAN_TTL`] (`usage._usage_scan`).
@@ -1000,6 +1007,161 @@ async fn library_usage_scan(
     Ok(Json(result))
 }
 
+/// `POST /api/library/compilation` — mark (`compilation: true`) or unmark a
+/// library album as a various-artists compilation (`API-08`).
+///
+/// Body `{files, compilation}` -> `{album, album_artist, compilation, changed,
+/// failed}`. Rewrites only the album-artist tag and the compilation flag of
+/// every file, keeps them where they are, and remembers the album for its later
+/// downloads (`downtify/tagging/compilation.py`). Files already in the asked
+/// state are only re-read into the Library's listing (`changed` is empty): the
+/// button is only offered from a listing that disagrees with the tags, so that
+/// listing is what's stale.
+///
+/// The marks store is always built (unlike Python's optional one), so the
+/// `500 "Library not ready"` has no path here.
+async fn album_compilation(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    request: Request,
+) -> ApiResult<Json<Value>> {
+    // Read what the activity log needs off the request before its body is taken.
+    let headers = request.headers().clone();
+    let ip = auth::request_ip(&state, &request);
+    let body = read_json(request).await;
+
+    let raw_files = body.get("files").and_then(Value::as_array);
+    if raw_files.is_none_or(|files| files.is_empty()) {
+        return Err(ApiError::BadRequest("files is required".into()));
+    }
+    let raw_files = raw_files.expect("checked above");
+    let Some(want) = body.get("compilation").and_then(Value::as_bool) else {
+        return Err(ApiError::BadRequest(
+            "compilation must be true or false".into(),
+        ));
+    };
+
+    let ctx = context(&state);
+    let mut files: Vec<(String, PathBuf)> = Vec::with_capacity(raw_files.len());
+    for raw in raw_files {
+        let file = normalise(raw.as_str().unwrap_or_default());
+        let full = if file.is_empty() {
+            None
+        } else {
+            resolve_library_file(&file, &ctx)
+        };
+        let Some(full) = full else {
+            return Err(ApiError::NotFound(format!("File not found: {file}")));
+        };
+        files.push((file, full));
+    }
+    // A rewrite can change a file's size, so its content key: whatever is keyed
+    // by it (owners, hidden rules, provider) follows it below.
+    let old_keys: Vec<String> = files
+        .iter()
+        .map(|(_, full)| file_content_key(full).unwrap_or_default())
+        .collect();
+
+    let marks = &state.stores.compilation_marks;
+    let result = match set_album_compilation(&files, want, marks).await {
+        Ok(result) => result,
+        Err(CompilationFailure::Already(result)) => {
+            for (file, full) in &files {
+                after_replacement(&state, file, full).await;
+            }
+            return Ok(Json(json!({
+                "album": result.album,
+                "album_artist": result.album_artist,
+                "compilation": result.compilation,
+                "changed": [],
+                "failed": [],
+            })));
+        }
+        Err(CompilationFailure::Rejected(err)) => {
+            return Err(ApiError::BadRequest(err.to_string()));
+        }
+        Err(CompilationFailure::Store(message)) => {
+            return Err(ApiError::Internal(message));
+        }
+    };
+
+    for (index, (file, full)) in files.iter().enumerate() {
+        if !result.changed.iter().any(|changed| changed == file) {
+            continue;
+        }
+        let new_key = file_content_key(full).unwrap_or_default();
+        rekey_file_owners(&state, &old_keys[index], &new_key, file).await;
+        after_replacement(&state, file, full).await;
+    }
+
+    let label = format!("{} - {}", result.album_artist, result.album);
+    activity_service::log_activity(
+        &state.stores,
+        &headers,
+        Some(&principal),
+        &ip,
+        "album_compilation",
+        label.trim_matches(|c| c == ' ' || c == '-'),
+        Some(json!({
+            "album": result.album,
+            "compilation": result.compilation,
+            "files": result.changed.len(),
+        })),
+    )
+    .await;
+
+    Ok(Json(json!({
+        "album": result.album,
+        "album_artist": result.album_artist,
+        "compilation": result.compilation,
+        "changed": result.changed,
+        "failed": result.failed,
+    })))
+}
+
+/// Point a rewritten file's keyed rows at its new content key
+/// (`services.ownership.rekey_file_owners`). A failure of any one store is
+/// logged and ignored, as the Python best-effort pass does. The
+/// playlist-hidden and YouTube-upgrade stores it also rekeys are not ported.
+async fn rekey_file_owners(state: &AppState, old_key: &str, new_key: &str, file: &str) {
+    if old_key.is_empty() || new_key.is_empty() || new_key == old_key {
+        return;
+    }
+    if let Err(err) = state
+        .stores
+        .track_owners
+        .rekey(old_key, new_key, file)
+        .await
+    {
+        tracing::debug!(%err, file, "could not rekey owners");
+    }
+    if let Err(err) = state.visibility.rekey_track(old_key, new_key, file).await {
+        tracing::debug!(%err, file, "could not rekey a hidden track");
+    }
+    if let Err(err) = state
+        .stores
+        .file_providers
+        .rekey(old_key, new_key, file)
+        .await
+    {
+        tracing::debug!(%err, file, "could not rekey the provider");
+    }
+}
+
+/// The caches that describe `file` by its contents catch up after a rewrite
+/// (`library_tools.after_replacement`). The metadata-cache refresh needs a
+/// context carrying a cache (this route's has none), and the library-listing
+/// refresh and `invalidate_library_paths_cache` are not ported, so what is left
+/// is the track index picking the file up again under its (possibly new) size.
+async fn after_replacement(state: &AppState, file: &str, full: &Path) {
+    if let Ok(Some(spotify_id)) = state.track_index.spotify_id_for_filename(file).await {
+        let _ = state
+            .track_index
+            .register(&spotify_id, file, Some(full))
+            .await;
+    }
+}
+
 /// The current instant as RFC-3339 (`datetime.now(timezone.utc).isoformat()`).
 fn now_rfc3339() -> String {
     Utc::now().to_rfc3339()
@@ -1516,5 +1678,179 @@ mod tests {
         assert_eq!(cached["leftovers"]["files"], 1);
         let Json(again) = run_scan(&state, Some("true")).await.unwrap();
         assert_eq!(again["leftovers"]["files"], 0);
+    }
+
+    // ---- `POST /api/library/compilation` (`API-08`) ----
+
+    use axum::body::Body;
+    use axum::http::Request as HttpRequest;
+
+    /// A `POST` request whose body is *value*.
+    fn json_request(value: Value) -> Request {
+        HttpRequest::builder()
+            .method("POST")
+            .uri("/api/library/compilation")
+            .header("content-type", "application/json")
+            .body(Body::from(value.to_string()))
+            .unwrap()
+    }
+
+    /// Call the compilation handler for *value* as a caller who may manage the
+    /// library.
+    async fn run_album_compilation(state: &AppState, value: Value) -> ApiResult<Json<Value>> {
+        album_compilation(
+            State(state.clone()),
+            Extension(Principal::public()),
+            json_request(value),
+        )
+        .await
+    }
+
+    /// A minimal but valid FLAC: a `fLaC` marker, a STREAMINFO block (so
+    /// `lofty` reads a length), and a trailing PADDING block, with no audio
+    /// frames. The tag writers add the comments.
+    fn flac_fixture(seconds: u32) -> Vec<u8> {
+        let sample_rate: u32 = 44_100;
+        let total_samples: u32 = sample_rate * seconds;
+        let mut out = Vec::new();
+        out.extend_from_slice(b"fLaC");
+        // STREAMINFO: not the last block (a PADDING block follows), 34-byte
+        // body.
+        out.push(0x00);
+        out.extend_from_slice(&[0x00, 0x00, 0x22]);
+        out.extend_from_slice(&4096u16.to_be_bytes()); // min block size
+        out.extend_from_slice(&4096u16.to_be_bytes()); // max block size
+        out.extend_from_slice(&[0, 0, 0, 0, 0, 0]); // min / max frame size
+        // sample rate (20 bits) | channels-1 (3) | bits-1 (5) | total samples
+        // (36 bits), packed into the eight bytes that follow.
+        let packed: u64 = (u64::from(sample_rate) << 44)
+            | (1u64 << 41) // channels - 1 = 1 (stereo)
+            | (15u64 << 36) // bits per sample - 1 = 15 (16-bit)
+            | u64::from(total_samples);
+        out.extend_from_slice(&packed.to_be_bytes());
+        out.extend_from_slice(&[0u8; 16]); // MD5 of the (absent) samples
+        // PADDING: the last metadata block, 256 zero bytes.
+        out.push(0x81);
+        out.extend_from_slice(&[0x00, 0x01, 0x00]);
+        out.extend_from_slice(&[0u8; 256]);
+        out
+    }
+
+    /// Write a FLAC at *path* tagged with *album* / *album_artist* / *title*.
+    fn write_album_file(path: &Path, title: &str, album: &str, album_artist: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, flac_fixture(10)).unwrap();
+        let fields = downtify_tagging::tags::TagFields {
+            title: title.to_string(),
+            artists: vec![album_artist.to_string()],
+            album_artist: Some(album_artist.to_string()),
+            album: album.to_string(),
+            ..Default::default()
+        };
+        downtify_tagging::tags::embed_metadata(path, &fields).unwrap();
+    }
+
+    #[tokio::test]
+    async fn album_compilation_needs_files_and_a_flag() {
+        let (state, _temp) = state("album-compilation-bad").await;
+
+        let err = run_album_compilation(&state, json!({ "compilation": true }))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ApiError::BadRequest(ref m) if m == "files is required"));
+
+        // An empty list is the same as none.
+        let err = run_album_compilation(&state, json!({ "files": [] }))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ApiError::BadRequest(ref m) if m == "files is required"));
+
+        // The flag is checked before the files are resolved.
+        let err = run_album_compilation(&state, json!({ "files": ["a.flac"] }))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ApiError::BadRequest(ref m) if m == "compilation must be true or false")
+        );
+    }
+
+    #[tokio::test]
+    async fn album_compilation_is_a_404_for_a_file_not_in_the_library() {
+        let (state, _temp) = state("album-compilation-404").await;
+        let err = run_album_compilation(
+            &state,
+            json!({ "files": ["Coldplay/Gone.flac"], "compilation": true }),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, ApiError::NotFound(ref m) if m == "File not found: Coldplay/Gone.flac")
+        );
+    }
+
+    #[tokio::test]
+    async fn album_compilation_marks_then_unmarks_and_remembers_it() {
+        let (state, _temp) = state("album-compilation").await;
+        let download_dir = state.paths.download_dir.clone();
+        let yellow = download_dir.join("Coldplay/Parachutes/Yellow.flac");
+        let trouble = download_dir.join("Coldplay/Parachutes/Trouble.flac");
+        write_album_file(&yellow, "Yellow", "Parachutes", "Coldplay");
+        write_album_file(&trouble, "Trouble", "Parachutes", "Coldplay");
+        let files = json!([
+            "Coldplay/Parachutes/Yellow.flac",
+            "Coldplay/Parachutes/Trouble.flac"
+        ]);
+
+        // Mark it a compilation: both files get the album artist and flag.
+        let Json(body) =
+            run_album_compilation(&state, json!({ "files": files, "compilation": true }))
+                .await
+                .unwrap();
+        assert_eq!(body["compilation"], true);
+        assert_eq!(body["album"], "Parachutes");
+        assert_eq!(body["album_artist"], "Various Artists");
+        assert_eq!(body["changed"].as_array().unwrap().len(), 2);
+        assert_eq!(body["failed"].as_array().unwrap().len(), 0);
+        let meta = downtify_library::metadata::read_audio_metadata(&yellow);
+        assert_eq!(meta.album_artist, "Various Artists");
+        assert!(meta.compilation);
+
+        // The mark is kept for the album's later downloads.
+        let remembered = state
+            .stores
+            .compilation_marks
+            .marked_albums("Parachutes")
+            .await
+            .unwrap();
+        assert_eq!(remembered.len(), 1);
+        assert_eq!(remembered[0].album_artist, "Various Artists");
+
+        // Asking for the state it is already in rewrites nothing.
+        let Json(again) =
+            run_album_compilation(&state, json!({ "files": files, "compilation": true }))
+                .await
+                .unwrap();
+        assert_eq!(again["changed"].as_array().unwrap().len(), 0);
+
+        // Unmark it: the album artist comes back from the mark.
+        let Json(back) =
+            run_album_compilation(&state, json!({ "files": files, "compilation": false }))
+                .await
+                .unwrap();
+        assert_eq!(back["compilation"], false);
+        assert_eq!(back["album_artist"], "Coldplay");
+        assert_eq!(back["changed"].as_array().unwrap().len(), 2);
+        let meta = downtify_library::metadata::read_audio_metadata(&yellow);
+        assert_eq!(meta.album_artist, "Coldplay");
+        assert!(!meta.compilation);
+        assert!(
+            state
+                .stores
+                .compilation_marks
+                .marked_albums("Parachutes")
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }
