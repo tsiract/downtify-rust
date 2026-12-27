@@ -162,6 +162,7 @@ pub async fn serve(cli_port: Option<u16>, cli_host: Option<String>) -> anyhow::R
     routes::maintenance::spawn_loop(state.clone());
     routes::navidrome_ratings::spawn_schedule_loop(state.clone());
     routes::backups::spawn_schedule_loop(state.clone());
+    routes::notifications::spawn_loop(state.clone());
     let app = build_router(state);
 
     let listener = tokio::net::TcpListener::bind(config.bind_addr()).await?;
@@ -187,6 +188,8 @@ async fn shutdown_signal() {
         // Python route gets from `asyncio.CancelledError`: flip its cancel flag
         // so the worker records the run as `interrupted` instead of `done`.
         routes::navidrome_ratings::cancel_on_shutdown();
+        // Stop the notifications dispatcher loop (`run`'s `finally`).
+        routes::notifications::cancel_on_shutdown();
     }
 }
 
@@ -300,12 +303,8 @@ fn spawn_monitor_watch(state: &AppState) {
     ));
     let engine = MonitorEngine::new(state);
     // The `watch_done` / `watch_failing` events go to the notification channels
-    // (`notifications.emit`). Those are not ported yet (`RG-STEP-10`), so the
-    // event is logged — exactly what a Python server whose channels are all off
-    // does with it (nothing else).
-    let emit: Emit = Arc::new(|event: &str, title: &str, body: &str| {
-        tracing::info!("notification {event}: {title} — {body}");
-    });
+    // (`notifications.emit`), which do nothing while every channel is off.
+    let emit: Emit = Arc::new(crate::notifications::emit);
     tokio::spawn(async move {
         monitor_loop(
             &store,
@@ -524,6 +523,11 @@ pub fn build_router(state: AppState) -> Router {
         // guard; the rule table already classifies `/api/backups(/.*)?` as
         // admin-only, so the handlers never re-check the role.
         .merge(routes::backups::router())
+        // The notifications settings (`API-12`) answer from the settings file
+        // and the live dispatcher only, so they carry no `library_only` guard;
+        // the rule table already classifies `/api/notifications(/.*)?` as
+        // admin-only, so the handlers never re-check the role.
+        .merge(routes::notifications::router())
         .merge(routes::files::router())
         .merge(routes::stream::router())
         // The Subsonic bridge answers at `/rest/<method>`, the one prefix the

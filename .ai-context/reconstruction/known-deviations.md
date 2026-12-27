@@ -826,6 +826,35 @@ form does. `app_version` is `AppState::version`.
 readiness guards (their subjects always exist); keep the filesystem work on
 `spawn_blocking`.
 
+## DEV-35 — The notifications route's data directory, bot view and sources
+
+**Observed (upstream):** `downtify/web/routes/notifications.py` finds its data
+directory as `Path(state.settings_path).parent` (else `/data`) and reads/writes
+`notifications.json` there. `_view()` includes a `bot` key from
+`discord_bot.DiscordBot.status()` — `{state, error, user, invite_url, commands}`
+— and `setup()` registers eight task sources (`doctor, ratings, wanted, upgrade,
+loudness, low_bitrate, youtube_upgrade, covers`) on the dispatcher plus
+`bot.apply` as a config hook.
+
+**Deviation (reconstruction):** `crates/downtify-server/src/routes/notifications.rs`
+resolves the settings file as `state.paths.database_dir.join("notifications.json")`
+— the same directory in every real deployment, since the settings file is always
+`data_dir/settings.json` (the `DEV-34` situation). The Discord bot
+(`discord_bot.py`) is not ported yet, so `_view`'s `bot` key reports the off state
+(`state: "off"`, empty `error`/`user`/`invite_url`) with the command names — the
+exact shape Python answers while the bot is off, which is the default for a
+webhook-only or disabled Discord channel. The task sources belong to the Doctor,
+Library-upgrade, low-bitrate and YouTube-upgrade route modules, which are not
+ported yet, so no source is registered and the page's task list stays empty (the
+coordinator still reads the dispatcher, so this is consistent); the `answer`
+helpers behind the Discord commands come with those modules. The two refusals
+that carry text use a new `ApiError::CodedMessage` variant so the body keeps the
+exact Python shape `{"detail": {"code": …, "message": …}}`.
+
+**Rebuild rule:** keep the settings file at `data_dir/notifications.json`; report
+the bot's off state until `discord_bot.py` lands; register the task sources only
+once their route modules exist.
+
 ## Doc-vs-code items that were checked and found consistent
 
 Recorded so the rebuild team does not chase them:

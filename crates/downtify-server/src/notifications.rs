@@ -8,8 +8,8 @@
 //! the settings live in `notifications.json` beside `settings.json`, never in
 //! a backup, and never carry their secrets back to the page.
 //!
-//! Still to come: the [`Dispatcher`](https://) loop (`notifications.py`) and
-//! the Discord bot (`discord_bot.py`).
+//! Still to come: the Discord bot (`discord_bot.py`). The [`Dispatcher`] loop
+//! is here; `routes/notifications.rs` loads the settings and runs it.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -1458,6 +1458,12 @@ impl Dispatcher {
     /// `Dispatcher.errors`.
     pub fn errors(&self) -> HashMap<String, String> {
         self.inner.lock().unwrap().errors.clone()
+    }
+
+    /// `Dispatcher.cfg`: the effective settings in force (what `configure`
+    /// installed).
+    pub fn cfg(&self) -> Value {
+        self.inner.lock().unwrap().cfg.clone()
     }
 
     fn now(&self) -> f64 {

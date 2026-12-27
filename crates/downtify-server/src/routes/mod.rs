@@ -21,6 +21,7 @@ pub mod maintenance;
 pub mod monitor;
 pub mod music_video;
 pub mod navidrome_ratings;
+pub mod notifications;
 pub mod playlists;
 pub mod queue;
 pub mod radio;

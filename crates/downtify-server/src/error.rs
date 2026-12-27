@@ -46,6 +46,18 @@ pub enum ApiError {
         /// The machine-readable code the client branches on.
         code: &'static str,
     },
+    /// A status whose body is `{"detail": {"code": …, "message": …}}` — the
+    /// coded refusal that also carries text (`web/routes/notifications.py`'s
+    /// `save_failed` and `send_failed`), which the SPA reads at
+    /// `error.response.data.detail.code` and shows `message` when it has one.
+    CodedMessage {
+        /// The HTTP status (`500` on a save failure, `400` on a send failure).
+        status: StatusCode,
+        /// The machine-readable code the client branches on.
+        code: &'static str,
+        /// The human-readable text Python puts beside the code.
+        message: String,
+    },
     /// `413` — a selection bigger than the documented cap.
     PayloadTooLarge(String),
     /// `507` — the account has no space left for another download
@@ -102,6 +114,7 @@ impl std::fmt::Display for ApiError {
             | ApiError::InsufficientStorage(m) => f.write_str(m),
             ApiError::Conflict { detail, .. } => f.write_str(detail),
             ApiError::Coded { code, .. } => f.write_str(code),
+            ApiError::CodedMessage { message, .. } => f.write_str(message),
             ApiError::TooManyRequests { detail, .. } => f.write_str(detail),
         }
     }
@@ -133,6 +146,14 @@ impl IntoResponse for ApiError {
                 },
             ),
             ApiError::Coded { status, code } => (status, json!({ "detail": { "code": code } })),
+            ApiError::CodedMessage {
+                status,
+                code,
+                message,
+            } => (
+                status,
+                json!({ "detail": { "code": code, "message": message } }),
+            ),
             ApiError::PayloadTooLarge(m) => (StatusCode::PAYLOAD_TOO_LARGE, json!({ "detail": m })),
             ApiError::InsufficientStorage(m) => {
                 (StatusCode::INSUFFICIENT_STORAGE, json!({ "detail": m }))
