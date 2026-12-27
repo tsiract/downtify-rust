@@ -32,6 +32,7 @@ use downtify_core::env::Paths;
 use downtify_core::paths::ResolvedLibraryRoots;
 use downtify_core::settings::Settings;
 use downtify_db::DownloadJob;
+use downtify_db::store::CompilationMarks;
 use downtify_download::driver::{Acquire, AcquireRequest};
 use downtify_download::progress::{ProgressBus, ProgressEvent, STATUS_DOWNLOADING};
 use downtify_download::queue::{JobFuture, JobOutcome, JobRunner, QueueOptions};
@@ -155,6 +156,10 @@ pub struct DownloadRunner {
     /// The recoverable music trash (`API-21`), when one is configured: a song
     /// held back there is an exclusion, not a failed attempt.
     trash: Option<Arc<LibraryTrash>>,
+    /// The albums an admin marked (or unmarked) as compilations by hand
+    /// (`API-08`), when one is configured: a song of such an album is tagged
+    /// with the album artist and caption the mark remembers.
+    compilation_marks: Option<CompilationMarks>,
 }
 
 impl DownloadRunner {
@@ -173,6 +178,7 @@ impl DownloadRunner {
             paths,
             policy: None,
             trash: None,
+            compilation_marks: None,
         }
     }
 
@@ -189,6 +195,15 @@ impl DownloadRunner {
     /// as Python's `Downloader.download_policy` wraps `_download_inner`.
     pub fn with_policy(mut self, policy: DownloadPolicy) -> Self {
         self.policy = Some(policy);
+        self
+    }
+
+    /// Attach the hand-set compilation marks (`API-08`): a song whose album an
+    /// admin marked or unmarked gets the same album artist and compilation flag
+    /// as the album's already-downloaded tracks, exactly as Python wires
+    /// `Downloader.album_override` to `compilation.CompilationMarks.override_for`.
+    pub fn with_compilation_marks(mut self, marks: CompilationMarks) -> Self {
+        self.compilation_marks = Some(marks);
         self
     }
 
@@ -274,6 +289,32 @@ impl DownloadRunner {
         result
     }
 
+    /// Apply a remembered compilation mark to *song* (`album_override`): the
+    /// album artist and compilation flag an admin set for its album by hand.
+    /// A store error is logged and the song keeps its source's values, exactly
+    /// as Python's `_with_album_override` swallows a failing hook.
+    async fn apply_album_override(&self, song: &mut Song) {
+        let Some(marks) = self.compilation_marks.as_ref() else {
+            return;
+        };
+        let album = song.album_name.as_str();
+        let album_artist = song.album_artist.as_deref().unwrap_or("");
+        let compilation = song.compilation.unwrap_or(false);
+        match marks
+            .override_for(album, album_artist, &song.artists, compilation)
+            .await
+        {
+            Ok(Some(over)) => {
+                song.album_artist = Some(over.album_artist);
+                song.compilation = Some(over.compilation);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%error, name = %song.name, "the album override failed");
+            }
+        }
+    }
+
     /// One job's whole work, from the on-disk skip to delivery. `attempt` is
     /// the policy attempt the caller began; it is checked again here right
     /// before the download may publish.
@@ -297,6 +338,14 @@ impl DownloadRunner {
                 message: "library_trash_excluded".to_string(),
             });
         }
+
+        // 0b. What an admin set for this album by hand wins over the source
+        //     (`album_override`), applied before the skip check so both the
+        //     destination path and the tags use it — Python's
+        //     `_with_album_override` after enrichment.
+        let mut overridden = song.clone();
+        self.apply_album_override(&mut overridden).await;
+        let song = &overridden;
 
         // 1. Already in the library and overwriting is off: skip (RULE-14).
         if !config.overwrite_existing_files
@@ -1051,5 +1100,93 @@ mod tests {
                 })
             })
         }
+    }
+
+    /// A compilation-marks store over its own scratch database.
+    async fn marks_under(dir: &Path) -> CompilationMarks {
+        let db = Db::new(DatabaseSettings::resolve(dir.join("marks"), |_| None).unwrap());
+        let marks = CompilationMarks::new(db);
+        marks.ensure_schema().await.unwrap();
+        marks
+    }
+
+    #[tokio::test]
+    async fn an_album_mark_is_applied_to_the_song() {
+        // Mirror of `test_compilation.py::
+        // test_downloader_applies_the_album_override`: a song of an album an
+        // admin marked gets the album artist and compilation flag the mark
+        // remembers, from the store, before its path and tags are worked out.
+        let dir = temp("album-override");
+        let paths = paths_under(&dir);
+        let settings = Arc::new(Settings::load(&dir));
+        let marks = marks_under(&dir).await;
+        marks
+            .set(
+                "Novelist",
+                "Southpaw",
+                true,
+                downtify_core::naming::VARIOUS_ARTISTS,
+            )
+            .await
+            .unwrap();
+        let runner = DownloadRunner::new(
+            Arc::new(HttpClient::new()),
+            Arc::new(UnusedAcquire),
+            settings,
+            paths,
+        )
+        .with_compilation_marks(marks);
+
+        let mut song = Song {
+            name: "Track".to_string(),
+            artist: "Novelist".to_string(),
+            artists: vec!["Novelist".to_string()],
+            album_name: "Southpaw".to_string(),
+            album_artist: Some("Novelist".to_string()),
+            ..Song::default()
+        };
+        runner.apply_album_override(&mut song).await;
+        assert_eq!(
+            song.album_artist.as_deref(),
+            Some(downtify_core::naming::VARIOUS_ARTISTS)
+        );
+        assert_eq!(song.compilation, Some(true));
+
+        // A song of an album with no mark keeps its source's values.
+        let mut other = Song {
+            name: "Other".to_string(),
+            artist: "Novelist".to_string(),
+            artists: vec!["Novelist".to_string()],
+            album_name: "Elsewhere".to_string(),
+            album_artist: Some("Novelist".to_string()),
+            ..Song::default()
+        };
+        runner.apply_album_override(&mut other).await;
+        assert_eq!(other.album_artist.as_deref(), Some("Novelist"));
+        assert_eq!(other.compilation, None);
+    }
+
+    #[tokio::test]
+    async fn a_runner_without_marks_leaves_the_song_alone() {
+        // Python's `album_override` hook being unset (`None`): the song is
+        // returned exactly as it came.
+        let dir = temp("album-override-off");
+        let paths = paths_under(&dir);
+        let settings = Arc::new(Settings::load(&dir));
+        let runner = DownloadRunner::new(
+            Arc::new(HttpClient::new()),
+            Arc::new(UnusedAcquire),
+            settings,
+            paths,
+        );
+        let mut song = Song {
+            name: "Track".to_string(),
+            album_name: "Southpaw".to_string(),
+            album_artist: Some("Novelist".to_string()),
+            ..Song::default()
+        };
+        runner.apply_album_override(&mut song).await;
+        assert_eq!(song.album_artist.as_deref(), Some("Novelist"));
+        assert_eq!(song.compilation, None);
     }
 }

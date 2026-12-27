@@ -885,10 +885,10 @@ sequential vs parallel is a latency choice only. Use whatever library context th
 other catalogue routes use, so "in your library" means the same thing across the
 API.
 
-## DEV-37 — Compilation marks: duration tolerance, unsupported containers, and the unported downloader hook
+## DEV-37 — Compilation marks: duration tolerance and unsupported containers
 
 **Observed (upstream):** `downtify/tagging/compilation.py` rewrites an album's
-tracks to mark it a various-artists compilation by hand. Three details differ in
+tracks to mark it a various-artists compilation by hand. Three details matter in
 the reconstruction:
 
 1. `retag_file` (`:254`) verifies the rewritten copy with its own
@@ -909,14 +909,17 @@ the reconstruction:
    container unchanged instead of raising, so such a track is reported in
    `changed` rather than `failed`. No library audio file is an unsupported
    container.
-3. The `album_override` downloader hook is not ported, so
-   `CompilationMarks::override_for` currently has no production caller (only its
-   store tests). The mark is still written and read back; the download-time
-   application is the open piece.
+3. The `album_override` downloader hook **is now ported**
+   (`crates/downtify-server/src/downloader.rs`: `DownloadRunner::with_compilation_marks`
+   + `apply_album_override`, wired in `state.rs`), applied at the top of the job
+   body before the skip check so both the destination path and the tags use the
+   mark, mirroring Python's `_with_album_override` after enrichment. No deviation
+   remains here.
 
 **Rebuild rule:** the mark/unmark result (the album artist and flag on every
-track, and the remembered mark) must match exactly. Wire `override_for` into the
-downloader before claiming the compilation feature complete.
+track, and the remembered mark) must match exactly, and a later download of the
+same album must be tagged with the mark — the downloader reads
+`CompilationMarks::override_for` before it names or tags the file.
 
 ## Doc-vs-code items that were checked and found consistent
 

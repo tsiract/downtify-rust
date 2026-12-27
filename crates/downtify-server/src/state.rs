@@ -193,7 +193,8 @@ impl AppState {
                 paths.clone(),
             )
             .with_policy(monitor.download_policy().clone())
-            .with_trash(library_trash.clone()),
+            .with_trash(library_trash.clone())
+            .with_compilation_marks(stores.compilation_marks.clone()),
         );
         let auth_disabled = crate::auth::auth_disabled_from_env();
         // The queue asks this guard before every job starts, so a quota that
